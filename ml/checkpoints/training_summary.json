@@ -1,0 +1,402 @@
+{
+  "total_minutes": 113.81,
+  "best_epoch": 28,
+  "params": 1885056,
+  "held_out_clean": {
+    "greedy_cer": 1.52,
+    "greedy_wer": 7.08,
+    "beam_cer": 1.42,
+    "beam_wer": 6.46,
+    "pen_f1": 92.38
+  },
+  "held_out_noisy": {
+    "greedy_cer": 1.71,
+    "greedy_wer": 7.87,
+    "beam_cer": 1.63,
+    "beam_wer": 7.27,
+    "pen_f1": 92.33
+  },
+  "held_out_unseen_phrases": {
+    "count": 169,
+    "greedy_cer": 15.36,
+    "greedy_wer": 49.23,
+    "beam_cer": 15.25,
+    "beam_wer": 48.66,
+    "samples": [
+      [
+        "a d epg mawgan",
+        "s d bpg mawgan",
+        "a d rpg mawgan"
+      ],
+      [
+        "oomgar rye hg",
+        "oongar byje hg",
+        "oongar byje hg"
+      ],
+      [
+        "titmarsh's boy g",
+        "titmarsh's bay g",
+        "titmarsh's bay g"
+      ],
+      [
+        "playful wax a p",
+        "playful wax a d",
+        "playful wax a d"
+      ],
+      [
+        "regula ly basaltic",
+        "regula ly basaltic",
+        "regula ly basaltic"
+      ],
+      [
+        "c liketv bt",
+        "c wketv bt",
+        "c wke tv bt"
+      ]
+    ]
+  },
+  "samples": [
+    [
+      "qualms politics a",
+      "qualms politics a",
+      "qualms politics a"
+    ],
+    [
+      "islington hamlin",
+      "islington hamlin",
+      "islington hamlin"
+    ],
+    [
+      "drawcansir holroyd",
+      "drawcansir holroyd",
+      "drawcansir holroyd"
+    ],
+    [
+      "singleness symbol",
+      "singleness symbol",
+      "singleness symbol"
+    ],
+    [
+      "postponed wait",
+      "postponed wait",
+      "postponed wait"
+    ],
+    [
+      "chudleigh rejected",
+      "chudleigh rejected",
+      "chudleigh rejected"
+    ]
+  ],
+  "history": [
+    {
+      "epoch": 1,
+      "loss": 4.1342,
+      "ctc": 4.0035,
+      "pen": 0.4357,
+      "val_clean_cer": 44.1,
+      "val_clean_wer": 92.12,
+      "val_noisy_cer": 50.13,
+      "pen_f1": 89.86,
+      "sec": 245.7
+    },
+    {
+      "epoch": 2,
+      "loss": 1.5195,
+      "ctc": 1.4246,
+      "pen": 0.3164,
+      "val_clean_cer": 23.49,
+      "val_clean_wer": 68.6,
+      "val_noisy_cer": 31.18,
+      "pen_f1": 89.69,
+      "sec": 229.1
+    },
+    {
+      "epoch": 3,
+      "loss": 1.0728,
+      "ctc": 0.985,
+      "pen": 0.2928,
+      "val_clean_cer": 15.86,
+      "val_clean_wer": 54.0,
+      "val_noisy_cer": 23.2,
+      "pen_f1": 90.39,
+      "sec": 231.7
+    },
+    {
+      "epoch": 4,
+      "loss": 0.8172,
+      "ctc": 0.7334,
+      "pen": 0.2792,
+      "val_clean_cer": 12.64,
+      "val_clean_wer": 43.85,
+      "val_noisy_cer": 19.58,
+      "pen_f1": 90.46,
+      "sec": 236.8
+    },
+    {
+      "epoch": 5,
+      "loss": 0.6768,
+      "ctc": 0.5954,
+      "pen": 0.2713,
+      "val_clean_cer": 8.47,
+      "val_clean_wer": 33.0,
+      "val_noisy_cer": 13.46,
+      "pen_f1": 90.75,
+      "sec": 229.0
+    },
+    {
+      "epoch": 6,
+      "loss": 0.5812,
+      "ctc": 0.5017,
+      "pen": 0.265,
+      "val_clean_cer": 7.28,
+      "val_clean_wer": 28.57,
+      "val_noisy_cer": 11.71,
+      "pen_f1": 91.25,
+      "sec": 227.2
+    },
+    {
+      "epoch": 7,
+      "loss": 0.5188,
+      "ctc": 0.4412,
+      "pen": 0.2586,
+      "val_clean_cer": 6.42,
+      "val_clean_wer": 25.13,
+      "val_noisy_cer": 10.8,
+      "pen_f1": 91.05,
+      "sec": 232.1
+    },
+    {
+      "epoch": 8,
+      "loss": 0.4783,
+      "ctc": 0.4019,
+      "pen": 0.2547,
+      "val_clean_cer": 5.29,
+      "val_clean_wer": 21.34,
+      "val_noisy_cer": 9.15,
+      "pen_f1": 91.35,
+      "sec": 234.3
+    },
+    {
+      "epoch": 9,
+      "loss": 0.4349,
+      "ctc": 0.3595,
+      "pen": 0.2512,
+      "val_clean_cer": 4.64,
+      "val_clean_wer": 19.35,
+      "val_noisy_cer": 7.82,
+      "pen_f1": 91.49,
+      "sec": 237.7
+    },
+    {
+      "epoch": 10,
+      "loss": 0.4097,
+      "ctc": 0.3359,
+      "pen": 0.2461,
+      "val_clean_cer": 4.37,
+      "val_clean_wer": 19.25,
+      "val_noisy_cer": 7.51,
+      "pen_f1": 91.16,
+      "sec": 241.8
+    },
+    {
+      "epoch": 11,
+      "loss": 0.3807,
+      "ctc": 0.3074,
+      "pen": 0.2442,
+      "val_clean_cer": 3.86,
+      "val_clean_wer": 16.23,
+      "val_noisy_cer": 6.67,
+      "pen_f1": 91.82,
+      "sec": 238.8
+    },
+    {
+      "epoch": 12,
+      "loss": 0.3658,
+      "ctc": 0.2932,
+      "pen": 0.2418,
+      "val_clean_cer": 3.92,
+      "val_clean_wer": 16.2,
+      "val_noisy_cer": 6.98,
+      "pen_f1": 91.75,
+      "sec": 238.4
+    },
+    {
+      "epoch": 13,
+      "loss": 0.341,
+      "ctc": 0.2694,
+      "pen": 0.2387,
+      "val_clean_cer": 3.3,
+      "val_clean_wer": 14.22,
+      "val_noisy_cer": 5.62,
+      "pen_f1": 91.78,
+      "sec": 253.1
+    },
+    {
+      "epoch": 14,
+      "loss": 0.3259,
+      "ctc": 0.2552,
+      "pen": 0.2356,
+      "val_clean_cer": 2.99,
+      "val_clean_wer": 12.73,
+      "val_noisy_cer": 5.11,
+      "pen_f1": 91.7,
+      "sec": 244.9
+    },
+    {
+      "epoch": 15,
+      "loss": 0.3118,
+      "ctc": 0.2416,
+      "pen": 0.2339,
+      "val_clean_cer": 3.02,
+      "val_clean_wer": 12.95,
+      "val_noisy_cer": 5.38,
+      "pen_f1": 91.97,
+      "sec": 241.7
+    },
+    {
+      "epoch": 16,
+      "loss": 0.2977,
+      "ctc": 0.2283,
+      "pen": 0.2315,
+      "val_clean_cer": 2.56,
+      "val_clean_wer": 11.15,
+      "val_noisy_cer": 4.36,
+      "pen_f1": 92.18,
+      "sec": 243.4
+    },
+    {
+      "epoch": 17,
+      "loss": 0.2764,
+      "ctc": 0.2074,
+      "pen": 0.23,
+      "val_clean_cer": 2.29,
+      "val_clean_wer": 10.15,
+      "val_noisy_cer": 4.02,
+      "pen_f1": 91.94,
+      "sec": 253.0
+    },
+    {
+      "epoch": 18,
+      "loss": 0.268,
+      "ctc": 0.1997,
+      "pen": 0.2278,
+      "val_clean_cer": 2.25,
+      "val_clean_wer": 10.07,
+      "val_noisy_cer": 3.99,
+      "pen_f1": 92.09,
+      "sec": 250.4
+    },
+    {
+      "epoch": 19,
+      "loss": 0.2543,
+      "ctc": 0.1865,
+      "pen": 0.2259,
+      "val_clean_cer": 1.96,
+      "val_clean_wer": 8.9,
+      "val_noisy_cer": 3.61,
+      "pen_f1": 92.07,
+      "sec": 253.2
+    },
+    {
+      "epoch": 20,
+      "loss": 0.2447,
+      "ctc": 0.1776,
+      "pen": 0.2236,
+      "val_clean_cer": 1.92,
+      "val_clean_wer": 8.71,
+      "val_noisy_cer": 3.44,
+      "pen_f1": 92.22,
+      "sec": 253.2
+    },
+    {
+      "epoch": 21,
+      "loss": 0.2359,
+      "ctc": 0.1693,
+      "pen": 0.2219,
+      "val_clean_cer": 1.86,
+      "val_clean_wer": 8.27,
+      "val_noisy_cer": 3.42,
+      "pen_f1": 92.22,
+      "sec": 252.9
+    },
+    {
+      "epoch": 22,
+      "loss": 0.2284,
+      "ctc": 0.1622,
+      "pen": 0.2204,
+      "val_clean_cer": 1.77,
+      "val_clean_wer": 8.2,
+      "val_noisy_cer": 3.26,
+      "pen_f1": 92.34,
+      "sec": 253.0
+    },
+    {
+      "epoch": 23,
+      "loss": 0.2188,
+      "ctc": 0.1529,
+      "pen": 0.2196,
+      "val_clean_cer": 1.65,
+      "val_clean_wer": 7.41,
+      "val_noisy_cer": 3.05,
+      "pen_f1": 92.35,
+      "sec": 239.7
+    },
+    {
+      "epoch": 24,
+      "loss": 0.2179,
+      "ctc": 0.1522,
+      "pen": 0.2191,
+      "val_clean_cer": 1.6,
+      "val_clean_wer": 7.33,
+      "val_noisy_cer": 2.9,
+      "pen_f1": 92.28,
+      "sec": 233.8
+    },
+    {
+      "epoch": 25,
+      "loss": 0.2087,
+      "ctc": 0.1431,
+      "pen": 0.2188,
+      "val_clean_cer": 1.58,
+      "val_clean_wer": 7.31,
+      "val_noisy_cer": 2.86,
+      "pen_f1": 92.37,
+      "sec": 252.0
+    },
+    {
+      "epoch": 26,
+      "loss": 0.2122,
+      "ctc": 0.1468,
+      "pen": 0.2179,
+      "val_clean_cer": 1.54,
+      "val_clean_wer": 7.19,
+      "val_noisy_cer": 2.75,
+      "pen_f1": 92.36,
+      "sec": 243.5
+    },
+    {
+      "epoch": 27,
+      "loss": 0.2115,
+      "ctc": 0.1464,
+      "pen": 0.217,
+      "val_clean_cer": 1.53,
+      "val_clean_wer": 7.09,
+      "val_noisy_cer": 2.77,
+      "pen_f1": 92.41,
+      "sec": 246.7
+    },
+    {
+      "epoch": 28,
+      "loss": 0.2142,
+      "ctc": 0.1487,
+      "pen": 0.2183,
+      "val_clean_cer": 1.52,
+      "val_clean_wer": 7.08,
+      "val_noisy_cer": 2.77,
+      "pen_f1": 92.38,
+      "sec": 253.2,
+      "val_beam_cer": 1.42,
+      "val_beam_wer": 6.46
+    }
+  ]
+}

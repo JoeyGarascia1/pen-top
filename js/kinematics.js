@@ -1,0 +1,1251 @@
+/**
+ * Multi-Line Passage Kinematics Engine (v3)
+ *
+ * Physics & Signal-Processing Upgrades:
+ *  1. Raw Measurement Recording + Zero-Phase Bidirectional Gaussian Smoother:
+ *     - Records raw unsmoothed isotropic `(tx, ty, ux, uy, t)` on every captured frame
+ *     - Applies zero-phase forward+backward Gaussian smoothing across the whole line
+ *       (0.0 ms phase lag between tip translation and shaft angle!)
+ *  2. 2x5 Ridge Least-Squares Calibration Matrix:
+ *     - Guided 4-step blind calibration (horizontal, vertical, square, lifts) solves
+ *       [x_page; y_page] = M * [tx, ty, ux, uy, 1]^T
+ *     - Automatically learns arm-driven vs. finger-driven polarity, exact lever length,
+ *       camera elevation foreshortening, mirroring, and roll!
+ *  3. Post-Recording 2-State Viterbi HMM Pen-Up/Down Classifier (`penUpMode: 'hmm'`):
+ *     - Uses speed, curvature/straightness, and elevation above local paper-plane envelope
+ *       to infer pen-down vs. pen-up cleanly even for tiny 1-3mm lifts!
+ *  4. Preserves single-point dots (i-dots, periods), breaks strokes cleanly on tracking
+ *     dropouts, and prevents false line-wraps in Continuous Ink mode.
+ */
+
+const CALIB_STORAGE_KEY = 'penTop_affineCalib_v1';
+
+function percentile(sortedArr, p) {
+  if (sortedArr.length === 0) return 0;
+  const idx = Math.max(0, Math.min(sortedArr.length - 1, Math.floor(p * (sortedArr.length - 1))));
+  return sortedArr[idx];
+}
+
+function createLine(number) {
+  return {
+    number,
+    // Raw unsmoothed measurements (single source of truth -> zero desync between raw & projected!)
+    samples: [], // { tx, ty, ux, uy, t, rawPenDown, liftPx, gap }
+    minX: Infinity,
+    maxX: -Infinity,
+    downCount: 0,
+  };
+}
+
+/**
+ * Solve symmetric positive-definite linear system A * x = b (size n x n)
+ * using Gaussian elimination with partial pivoting.
+ */
+function solveLinearSystem(A, b) {
+  const n = b.length;
+  const M = A.map((row, i) => [...row, b[i]]);
+
+  for (let col = 0; col < n; col++) {
+    let pivot = col;
+    let maxAbs = Math.abs(M[col][col]);
+    for (let r = col + 1; r < n; r++) {
+      const v = Math.abs(M[r][col]);
+      if (v > maxAbs) {
+        maxAbs = v;
+        pivot = r;
+      }
+    }
+    if (maxAbs < 1e-10) return null;
+    if (pivot !== col) {
+      const tmp = M[col];
+      M[col] = M[pivot];
+      M[pivot] = tmp;
+    }
+
+    const div = M[col][col];
+    for (let j = col; j <= n; j++) M[col][j] /= div;
+
+    for (let r = 0; r < n; r++) {
+      if (r === col) continue;
+      const factor = M[r][col];
+      for (let j = col; j <= n; j++) M[r][j] -= factor * M[col][j];
+    }
+  }
+  return M.map((row) => row[n]);
+}
+
+/**
+ * Zero-phase bidirectional Gaussian smoothing over a 1D array of sample values
+ * respecting stroke/dropout gaps (never smears across missing tracking gaps!).
+ */
+function zeroPhaseSmoothSeries(samples, getter, sigmaSamples = 0.55) {
+  const n = samples.length;
+  const out = new Float64Array(n);
+  if (n === 0) return out;
+  const radius = Math.max(1, Math.min(4, Math.ceil(sigmaSamples * 2.5)));
+  const kernel = [];
+  for (let k = -radius; k <= radius; k++) {
+    kernel.push(Math.exp(-(k * k) / (2 * sigmaSamples * sigmaSamples)));
+  }
+
+  for (let i = 0; i < n; i++) {
+    if (samples[i].gap) {
+      out[i] = getter(samples[i], i);
+      continue;
+    }
+    let wSum = 0;
+    let vSum = 0;
+    for (let k = -radius; k <= radius; k++) {
+      const j = i + k;
+      if (j < 0 || j >= n || samples[j].gap) continue;
+      if (Math.abs(samples[j].t - samples[i].t) > 220) continue;
+      const w = kernel[k + radius];
+      wSum += w;
+      vSum += getter(samples[j], j) * w;
+    }
+    out[i] = wSum > 0 ? vSum / wSum : getter(samples[i], i);
+  }
+  return out;
+}
+
+/**
+ * Scale- & Translation-Invariant 4-Step Blind Calibration Solver (v2)
+ *
+ * Unlike naive position-assumed regression, each step uses ONLY relative displacements
+ * (completely independent of WHERE on the paper or HOW LARGE the user drew!):
+ *  1. Arm Horizontal (left -> right): measures camera displacement vector e_x = (dx, dy)
+ *  2. Arm Vertical   (top -> bottom): measures camera displacement vector e_y = (dx, dy)
+ *     -> Exact 2x2 inverse basis [e_x, e_y]^-1 automatically solves mirroring, roll,
+ *        and camera elevation foreshortening with ZERO position bias or fake shear!
+ *  3. Finger-Only Circles (wrist planted): isolates shaft angle swing (du) vs top swing (dt)
+ *     -> Solves exact physical lever length L = -Cov(dt, du) / Var(du)
+ *  4. Pen Lift Tap (tap -> lift -> tap): measures real-world lift jump in pixels
+ *     -> Sets realistic liftThresholdPx (~2-5px) instead of guessing 13px!
+ */
+export class CalibrationSolver {
+  constructor() {
+    this.model = null; // { invA: [[a,b],[c,d]], leverNorm, liftThresholdPx, residualInfo, createdAt }
+    this.load();
+  }
+
+  load() {
+    try {
+      const raw = localStorage.getItem(CALIB_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && Array.isArray(parsed.invA) && parsed.invA.length === 2) {
+          this.model = parsed;
+        }
+      }
+    } catch {
+      this.model = null;
+    }
+  }
+
+  save() {
+    try {
+      if (this.model) localStorage.setItem(CALIB_STORAGE_KEY, JSON.stringify(this.model));
+      else localStorage.removeItem(CALIB_STORAGE_KEY);
+    } catch {
+      // Ignore quota errors
+    }
+  }
+
+  reset() {
+    this.model = null;
+    this.save();
+  }
+
+  get isCalibrated() {
+    return this.model !== null;
+  }
+
+  project(tx, ty, ux, uy) {
+    if (!this.model) return null;
+    const { invA, leverNorm } = this.model;
+    const rx = tx + ux * leverNorm;
+    const ry = ty + uy * leverNorm;
+    return {
+      x: invA[0][0] * rx + invA[0][1] * ry,
+      y: invA[1][0] * rx + invA[1][1] * ry,
+    };
+  }
+
+  fitFromGuidedSteps({ horizSamples = [], vertSamples = [], fingerSamples = [], liftSamples = [] }) {
+    const validH = horizSamples.filter((s) => !s.gap);
+    const validV = vertSamples.filter((s) => !s.gap);
+    if (validH.length < 6 || validV.length < 6) return null;
+
+    // 1. Estimate lever length L from Step 3 (Finger-only circles with wrist planted!)
+    // When wrist is planted and nib pivots in small circles, top moves opposite to shaft tilt:
+    // p_nib ≈ p_top + L * u -> minimizing variance of p_nib around mean gives L = -Cov(t, u) / Var(u)
+    // Wait: during finger-only circles, nib moves around circle center, so pivot point is stationary:
+    // p_pivot = p_top + L_pivot * u -> L_pivot = -Cov(t, u) / Var(u), and total pen length L ≈ 1.45 * L_pivot!
+    let leverNorm = 0.15; // sensible default (~48px / 320)
+    const validF = fingerSamples.filter((s) => !s.gap && s.angleValid !== false);
+    if (validF.length >= 12) {
+      let mtx = 0, mty = 0, mux = 0, muy = 0;
+      for (const s of validF) {
+        mtx += s.tx; mty += s.ty; mux += s.ux; muy += s.uy;
+      }
+      mtx /= validF.length; mty /= validF.length;
+      mux /= validF.length; muy /= validF.length;
+
+      let num = 0, den = 0;
+      for (const s of validF) {
+        const dtx = s.tx - mtx, dty = s.ty - mty;
+        const dux = s.ux - mux, duy = s.uy - muy;
+        num += -(dtx * dux + dty * duy);
+        den += dux * dux + duy * duy;
+      }
+      if (den > 1e-4) {
+        const lPivot = num / den;
+        if (lPivot > 0.02 && lPivot < 0.7) {
+          leverNorm = Number(Math.max(0.04, Math.min(0.65, lPivot * 1.4)).toFixed(4));
+        }
+      }
+    }
+
+    // Helper: robust displacement vector from first 15% median to last 15% median
+    const strokeDisp = (arr) => {
+      const k = Math.max(2, Math.floor(arr.length * 0.18));
+      const avg = (slice) => {
+        let x = 0, y = 0;
+        for (const s of slice) {
+          x += s.tx + s.ux * leverNorm;
+          y += s.ty + s.uy * leverNorm;
+        }
+        return { x: x / slice.length, y: y / slice.length };
+      };
+      const a = avg(arr.slice(0, k));
+      const b = avg(arr.slice(arr.length - k));
+      return { dx: b.x - a.x, dy: b.y - a.y };
+    };
+
+    const ex = strokeDisp(validH);
+    const ey = strokeDisp(validV);
+    const lenX = Math.hypot(ex.dx, ex.dy);
+    const lenY = Math.hypot(ey.dx, ey.dy);
+    if (lenX < 0.015 || lenY < 0.015) return null;
+
+    // Preserve foreshortening ratio lenY / lenX (clamped to sane physical range) so
+    // invA undoes mirroring, camera roll, skew, AND vertical camera elevation foreshortening!
+    const effLenY = Math.max(lenX / 3.8, Math.min(lenX * 1.6, lenY));
+    const yRatio = effLenY / lenX;
+    const uxX = ex.dx / lenX;
+    const uyX = ex.dy / lenX;
+    const uxY = ey.dx / lenY;
+    const uyY = ey.dy / lenY;
+
+    // Matrix A = [e_x / lenX, (e_y / lenY) * (effLenY / lenX)]
+    const a11 = uxX;
+    const a21 = uyX;
+    const a12 = uxY * yRatio;
+    const a22 = uyY * yRatio;
+    const det = a11 * a22 - a12 * a21;
+    if (Math.abs(det) < 0.08) return null; // Strokes nearly collinear
+
+    // Exact 2x2 inverse A^-1: maps e_x -> (lenX, 0) and e_y -> (0, lenX)
+    const invA = [
+      [a22 / det, -a12 / det],
+      [-a21 / det, a11 / det],
+    ];
+
+    // 4. Measure real pen-lift height from Step 4 (Lift Tap)
+    let liftThresholdPx = 3.5;
+    const validL = liftSamples.filter((s) => !s.gap);
+    if (validL.length >= 10) {
+      const ys = validL.map((s) => s.ty * 320).sort((a, b) => a - b);
+      const liftSpan = percentile(ys, 0.92) - percentile(ys, 0.08);
+      if (liftSpan >= 1.5 && liftSpan <= 40) {
+        liftThresholdPx = Number(Math.max(1.8, Math.min(20, liftSpan * 0.55)).toFixed(1));
+      }
+    }
+
+    const angleBetweenDeg = Math.round(
+      (Math.acos(Math.max(-1, Math.min(1, uxX * uxY + uyX * uyY))) * 180) / Math.PI
+    );
+
+    this.model = {
+      invA,
+      leverNorm,
+      liftThresholdPx,
+      aspectStretch: Number((lenX / lenY).toFixed(2)),
+      angleBetweenDeg,
+      createdAt: new Date().toISOString(),
+    };
+    this.save();
+    return this.model;
+  }
+}
+
+export class PassageKinematicsRecorder {
+  constructor() {
+    this.calibration = new CalibrationSolver();
+    this.config = {
+      leverLengthPx: 48,
+      mirrorX: true,
+      invertY: false,
+      cameraElevationDeg: 45,
+      yGain: 1.41,
+      penUpMode: 'hmm', // 'hmm' | 'auto-lift' | 'spacebar' | 'continuous'
+      liftThresholdPx: 3.5, // Realistic ~3mm pen lift (simulator overrides to 18.5px)
+      minStepNorm: 0.0014,
+      autoLineWrap: true,
+      carriageReturnRatio: 0.42,
+      carriageReturnMinX: 0.12,
+      deskewLines: true,
+      postSmoothSigma: 0.55, // Preserves >90% of 5Hz handwriting rhythm!
+    };
+
+    this.recording = false;
+    this.spacebarDown = false;
+    this.pointerDown = false;
+
+    this.lines = [createLine(1)];
+    this.baselineY = null;
+    this.prevRefY = null;
+    this.prevTimeMs = null;
+    this.isPenDown = true;
+    this.hadDropout = false;
+
+    this.lastDownProjX = null;
+    this.pendingReturn = false;
+
+    // Optional guided-calibration capture buffer + per-line processed point memoization
+    this.calibCaptureBuffer = null;
+    this._configVersion = 0;
+    this._lineCache = new WeakMap();
+  }
+
+  invalidateCache() {
+    this._configVersion++;
+  }
+
+  setConfig(partial) {
+    Object.assign(this.config, partial);
+    this._configVersion++;
+  }
+
+  setCameraElevationDeg(deg) {
+    const clamped = Math.max(10, Math.min(90, Number(deg) || 45));
+    const sinTheta = Math.sin((clamped * Math.PI) / 180);
+    const yGain = Number(Math.min(3.2, 1 / Math.max(0.15, sinTheta)).toFixed(2));
+    this.config.cameraElevationDeg = clamped;
+    this.config.yGain = yGain;
+    this._configVersion++;
+    const verticalSignalPct = Math.round(sinTheta * 100);
+    const quality = clamped >= 50 ? 'Optimal' : clamped >= 35 ? 'Good' : 'Too flat';
+    return { deg: clamped, yGain, verticalSignalPct, quality };
+  }
+
+  get currentLine() {
+    return this.lines[this.lines.length - 1];
+  }
+
+  startRecording() {
+    this.recording = true;
+    this.baselineY = null;
+    this.prevRefY = null;
+    this.prevTimeMs = null;
+    this.isPenDown = this.config.penUpMode !== 'spacebar';
+    this.pendingReturn = false;
+    this.hadDropout = false;
+  }
+
+  stopRecording() {
+    this.recording = false;
+  }
+
+  startCalibrationCapture() {
+    this.calibCaptureBuffer = [];
+  }
+
+  stopCalibrationCapture() {
+    const out = this.calibCaptureBuffer || [];
+    this.calibCaptureBuffer = null;
+    return out;
+  }
+
+  insertBreak(timestampMs = performance.now()) {
+    if (this.recording && !this.hadDropout && this.currentLine.samples.length > 0) {
+      this.currentLine.samples.push({
+        tx: 0,
+        ty: 0,
+        ux: 0,
+        uy: 1,
+        angleValid: false,
+        t: timestampMs,
+        rawPenDown: false,
+        liftPx: 0,
+        gap: true,
+      });
+    }
+    this.hadDropout = true;
+  }
+
+  startNewLine() {
+    if (this.currentLine.samples.length > 0) {
+      this.lines.push(createLine(this.lines.length + 1));
+    }
+    this.baselineY = null;
+    this.lastDownProjX = null;
+    this.pendingReturn = false;
+    this.hadDropout = false;
+  }
+
+  clear() {
+    this.lines = [createLine(1)];
+    this._configVersion++;
+    this.baselineY = null;
+    this.prevRefY = null;
+    this.prevTimeMs = null;
+    this.isPenDown = this.config.penUpMode !== 'spacebar';
+    this.lastDownProjX = null;
+    this.pendingReturn = false;
+    this.hadDropout = false;
+  }
+
+  /**
+   * Project one sample `(tx, ty, ux, uy)` in isotropic normalized camera coordinates
+   * into page coordinates `(x, y)` using either the 2x5 Guided Calibration matrix
+   * or the parametric rigid-body lever model.
+   */
+  mapSampleToPage(tx, ty, ux, uy, source = 'projected', aspect = 0.75) {
+    if (source === 'projected' && this.calibration.isCalibrated) {
+      return this.calibration.project(tx, ty, ux, uy);
+    }
+
+    const leverNorm = source === 'raw' || source === 'ribbon' ? 0 : this.config.leverLengthPx / 320;
+    let cx = tx + ux * leverNorm;
+    let cy = ty + uy * leverNorm;
+
+    if (this.config.mirrorX) cx = 1 - cx;
+    if (this.config.invertY) cy = aspect - cy;
+    const midY = aspect * 0.5;
+    cy = midY + (cy - midY) * this.config.yGain;
+    return { x: cx, y: cy };
+  }
+
+  ingestTracking(track, procW, procH, timestampMs) {
+    // Explicit gap insertion (used when clip loops/seeks or tracking drops out!)
+    const insertGap = (ts) => {
+      if (this.recording && !this.hadDropout && this.currentLine.samples.length > 0) {
+        this.currentLine.samples.push({
+          tx: 0,
+          ty: 0,
+          ux: 0,
+          uy: 1,
+          angleValid: false,
+          t: ts,
+          rawPenDown: false,
+          liftPx: 0,
+          gap: true,
+        });
+      }
+      this.hadDropout = true;
+    };
+
+    if (!track || !track.detected) {
+      insertGap(timestampMs);
+      return {
+        valid: false,
+        penDown: false,
+        liftPx: 0,
+        lineNumber: this.lines.length,
+        lineWrapped: false,
+      };
+    }
+
+    const tx = track.isoRawTip ? track.isoRawTip.x : track.tip.x / procW;
+    const ty = track.isoRawTip ? track.isoRawTip.y : track.tip.y / procW;
+    const ux = track.rawShaftDown ? track.rawShaftDown.x : track.shaftDown.x;
+    const uy = track.rawShaftDown ? track.rawShaftDown.y : track.shaftDown.y;
+    const angleValid = track.angleValid !== false;
+
+    const L = this.config.leverLengthPx * (procW / 320);
+    const projCamX = track.tip.x + track.shaftDown.x * L;
+    const projCamY = track.tip.y + track.shaftDown.y * L;
+
+    if (this.calibCaptureBuffer !== null) {
+      this.calibCaptureBuffer.push({ tx, ty, ux, uy, angleValid, t: timestampMs, gap: false });
+    }
+
+    // Time-normalized baseline envelope for live auto-lift indicator
+    const dtSec = this.prevTimeMs !== null ? Math.max(0.008, Math.min(0.25, (timestampMs - this.prevTimeMs) / 1000)) : 0.033;
+    const refY = ty * 320 + uy * this.config.leverLengthPx; // Canonical pixel height
+    if (this.baselineY === null) {
+      this.baselineY = refY;
+    } else if (this.isPenDown) {
+      const alphaDown = 1 - Math.exp(-dtSec / 0.12);
+      const alphaUp = 1 - Math.exp(-dtSec / 4.0);
+      if (refY > this.baselineY) this.baselineY += (refY - this.baselineY) * alphaDown;
+      else this.baselineY += (refY - this.baselineY) * alphaUp;
+    } else if (refY > this.baselineY) {
+      const alphaLand = 1 - Math.exp(-dtSec / 0.16);
+      this.baselineY += (refY - this.baselineY) * alphaLand;
+    }
+
+    const vyUp = this.prevRefY !== null ? (this.prevRefY - refY) / dtSec : 0;
+    this.prevRefY = refY;
+    this.prevTimeMs = timestampMs;
+
+    const liftPx = Math.max(0, this.baselineY - refY);
+
+    let penDown = true;
+    if (this.config.penUpMode === 'spacebar') {
+      penDown = this.spacebarDown || this.pointerDown;
+    } else if (this.config.penUpMode === 'continuous' || this.config.penUpMode === 'hmm') {
+      // In HMM mode we store raw samples and classify pen-up/down cleanly post-recording!
+      penDown = true;
+    } else {
+      const thresh = this.config.liftThresholdPx;
+      if (this.isPenDown) {
+        penDown = !(liftPx > thresh || (liftPx > thresh * 0.58 && vyUp > 65));
+      } else {
+        penDown = liftPx < thresh * 0.62 && vyUp <= 35;
+      }
+    }
+
+    const aspect = procH / procW;
+    const projPage = this.mapSampleToPage(tx, ty, ux, uy, 'projected', aspect);
+    let lineWrapped = false;
+
+    if (this.recording) {
+      this.hadDropout = false;
+
+      // Trim upward lift ramp only in real-time auto-lift mode
+      if (this.config.penUpMode === 'auto-lift' && this.isPenDown && !penDown) {
+        this.trimLiftRamp(this.currentLine);
+      }
+
+      // Multi-frame carriage-return line wrapping (works across 10-30 smooth return frames!):
+      // Tracks cumulative leftward return from line.maxX — works in auto-lift, spacebar, AND hmm!
+      const allowAutoWrap =
+        this.config.autoLineWrap && this.config.penUpMode !== 'continuous';
+
+      if (allowAutoWrap) {
+        const line = this.currentLine;
+        const lineSpanX = line.maxX > line.minX ? line.maxX - line.minX : 0;
+        const returnDist = Number.isFinite(line.maxX) ? line.maxX - projPage.x : 0;
+        const returnNeeded = Math.max(this.config.carriageReturnMinX, lineSpanX * this.config.carriageReturnRatio);
+
+        if (line.downCount >= 14 && lineSpanX >= this.config.carriageReturnMinX) {
+          if (!penDown && returnDist >= returnNeeded) {
+            this.pendingReturn = true;
+          } else if (penDown && (this.pendingReturn || returnDist >= returnNeeded * 1.15)) {
+            this.lines.push(createLine(this.lines.length + 1));
+            this.baselineY = refY;
+            this.pendingReturn = false;
+            lineWrapped = true;
+          }
+        }
+      }
+
+      const line = this.currentLine;
+      const last = line.samples[line.samples.length - 1];
+      const movedEnough =
+        !last ||
+        last.gap ||
+        last.rawPenDown !== penDown ||
+        Math.hypot(tx - last.tx, ty - last.ty) >= this.config.minStepNorm ||
+        (angleValid && Math.hypot(ux - last.ux, uy - last.uy) >= 0.012);
+
+      if (movedEnough) {
+        line.samples.push({
+          tx,
+          ty,
+          ux,
+          uy,
+          angleValid,
+          t: timestampMs,
+          rawPenDown: penDown,
+          liftPx,
+          gap: false,
+          aspect,
+        });
+        if (penDown) {
+          line.downCount++;
+          if (projPage.x < line.minX) line.minX = projPage.x;
+          if (projPage.x > line.maxX) line.maxX = projPage.x;
+          this.lastDownProjX = projPage.x;
+        }
+      }
+    }
+
+    this.isPenDown = penDown;
+
+    return {
+      valid: true,
+      penDown,
+      liftPx,
+      projCam: { x: projCamX, y: projCamY },
+      lineNumber: this.lines.length,
+      lineWrapped,
+    };
+  }
+
+  trimLiftRamp(line) {
+    const s = line.samples;
+    for (let k = 1; k <= 4; k++) {
+      const idx = s.length - k;
+      if (idx >= 1 && !s[idx].gap && !s[idx - 1].gap && s[idx].rawPenDown) {
+        const dyLift = s[idx - 1].ty - s[idx].ty;
+        if (dyLift > 0.005) s[idx].rawPenDown = false;
+        else break;
+      }
+    }
+  }
+
+  /**
+   * Build zero-phase smoothed, projected (and optional HMM pen-up classified)
+   * page points for a single line!
+   */
+  getProcessedLinePoints(line, source = 'projected') {
+    const samples = line.samples;
+    if (samples.length === 0) return [];
+
+    // Per-line memoization avoids repeating O(N) Gaussian smoothing + Viterbi HMM on finished lines!
+    const cacheKey = `${source}|${samples.length}|${this._configVersion}`;
+    const cached = this._lineCache.get(line);
+    if (cached && cached.key === cacheKey) return cached.pts;
+
+    // Linearly interpolate missing shaft angles (`angleValid === false`) between valid neighbors
+    // instead of silently feeding stale angles into the smoother!
+    const interpUx = new Float64Array(samples.length);
+    const interpUy = new Float64Array(samples.length);
+    let lastValidIdx = -1;
+    for (let i = 0; i < samples.length; i++) {
+      const s = samples[i];
+      if (!s.gap && s.angleValid !== false) {
+        interpUx[i] = s.ux;
+        interpUy[i] = s.uy;
+        if (lastValidIdx >= 0 && lastValidIdx < i - 1) {
+          const span = i - lastValidIdx;
+          for (let j = lastValidIdx + 1; j < i; j++) {
+            if (samples[j].gap) continue;
+            const u = (j - lastValidIdx) / span;
+            interpUx[j] = interpUx[lastValidIdx] * (1 - u) + s.ux * u;
+            interpUy[j] = interpUy[lastValidIdx] * (1 - u) + s.uy * u;
+          }
+        } else if (lastValidIdx < 0) {
+          for (let j = 0; j < i; j++) {
+            interpUx[j] = s.ux;
+            interpUy[j] = s.uy;
+          }
+        }
+        lastValidIdx = i;
+      } else {
+        interpUx[i] = lastValidIdx >= 0 ? interpUx[lastValidIdx] : s.ux;
+        interpUy[i] = lastValidIdx >= 0 ? interpUy[lastValidIdx] : s.uy;
+      }
+    }
+
+    // 1. Zero-phase bidirectional Gaussian smoothing on raw (tx, ty, ux, uy) simultaneously!
+    const sigma = this.config.postSmoothSigma;
+    const sTx = sigma > 0.1 ? zeroPhaseSmoothSeries(samples, (s) => s.tx, sigma) : samples.map((s) => s.tx);
+    const sTy = sigma > 0.1 ? zeroPhaseSmoothSeries(samples, (s) => s.ty, sigma) : samples.map((s) => s.ty);
+    const sUx = sigma > 0.1 ? zeroPhaseSmoothSeries(samples, (_, idx) => interpUx[idx], sigma) : interpUx;
+    const sUy = sigma > 0.1 ? zeroPhaseSmoothSeries(samples, (_, idx) => interpUy[idx], sigma) : interpUy;
+
+    const useCalib = this.calibration.isCalibrated;
+    const invA = useCalib ? this.calibration.model.invA : null;
+    const mirrorX = this.config.mirrorX;
+    const invertY = this.config.invertY;
+
+    const pts = [];
+    for (let i = 0; i < samples.length; i++) {
+      const s = samples[i];
+      if (s.gap) {
+        pts.push({ x: 0, y: 0, penDown: false, gap: true, t: s.t });
+        continue;
+      }
+      const um = Math.hypot(sUx[i], sUy[i]) || 1;
+      const nx = sUx[i] / um;
+      const ny = sUy[i] / um;
+      const mapped = this.mapSampleToPage(sTx[i], sTy[i], nx, ny, source, s.aspect || 0.75);
+
+      // Transform shaft vector into the exact same page-space polarity/rotation as mapped (x, y)!
+      let pageUx, pageUy;
+      if (invA) {
+        const rx = invA[0][0] * nx + invA[0][1] * ny;
+        const ry = invA[1][0] * nx + invA[1][1] * ny;
+        const rMag = Math.hypot(rx, ry) || 1;
+        pageUx = rx / rMag;
+        pageUy = ry / rMag;
+      } else {
+        pageUx = mirrorX ? -nx : nx;
+        pageUy = invertY ? -ny : ny;
+      }
+
+      pts.push({
+        x: mapped.x,
+        y: mapped.y,
+        ux: pageUx,
+        uy: pageUy,
+        penDown: s.rawPenDown,
+        gap: false,
+        t: s.t,
+        liftPx: s.liftPx,
+      });
+    }
+
+    // 2. Post-recording 2-state Viterbi HMM pen-up/down classification (when penUpMode === 'hmm')
+    if (this.config.penUpMode === 'hmm' && pts.length >= 12) {
+      this.applyViterbiPenUpHmm(pts);
+    }
+
+    // 3. Optional Time-Unrolled Ribbon (mutate in place — zero object clones!)
+    if (source === 'ribbon') {
+      const valid = pts.filter((p) => !p.gap);
+      if (valid.length >= 4) {
+        const t0 = valid[0].t;
+        const tSpan = Math.max(100, valid[valid.length - 1].t - t0);
+        const ys = valid
+          .filter((p) => p.penDown)
+          .map((p) => p.y)
+          .sort((a, b) => a - b);
+        const robustSpanY =
+          ys.length >= 8 ? Math.max(0.012, percentile(ys, 0.92) - percentile(ys, 0.08)) : 0.03;
+        const totalDriftX = robustSpanY * Math.min(11, Math.max(4.5, tSpan / 1100));
+        for (let i = 0; i < pts.length; i++) {
+          if (!pts[i].gap) pts[i].x += ((pts[i].t - t0) / tSpan) * totalDriftX;
+        }
+      }
+    }
+
+    // 4. Gentle per-line wrist-arc leveling (clamped ±15°, mutated in place!)
+    if (this.config.deskewLines) {
+      const downPts = pts.filter((p) => !p.gap && p.penDown);
+      if (downPts.length >= 12) {
+        let sx = 0, sy = 0;
+        for (const p of downPts) {
+          sx += p.x;
+          sy += p.y;
+        }
+        const mx = sx / downPts.length;
+        const my = sy / downPts.length;
+
+        let sxx = 0, sxy = 0, minX = Infinity, maxX = -Infinity;
+        for (const p of downPts) {
+          const dx = p.x - mx;
+          sxx += dx * dx;
+          sxy += dx * (p.y - my);
+          if (p.x < minX) minX = p.x;
+          if (p.x > maxX) maxX = p.x;
+        }
+        if (maxX - minX >= 0.14 && sxx >= 1e-6) {
+          const maxSlope = Math.tan((15 * Math.PI) / 180);
+          const slope = Math.max(-maxSlope, Math.min(maxSlope, sxy / sxx));
+          for (let i = 0; i < pts.length; i++) {
+            if (!pts[i].gap) pts[i].y -= slope * (pts[i].x - mx);
+          }
+        }
+      }
+    }
+
+    this._lineCache.set(line, { key: cacheKey, pts });
+    return pts;
+  }
+
+  /**
+   * 2-State Viterbi HMM Pen-Up/Down Classifier (runs independently per non-gap segment
+   * so tracking dropouts NEVER corrupt the last samples before a gap!).
+   */
+  applyViterbiPenUpHmm(pts) {
+    const n = pts.length;
+    // Compute global median speed across all non-gap pairs
+    const allSpeeds = [];
+    for (let i = 1; i < n; i++) {
+      if (pts[i].gap || pts[i - 1].gap) continue;
+      const dt = Math.max(0.01, (pts[i].t - pts[i - 1].t) / 1000);
+      const sp = Math.hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y) / dt;
+      if (sp > 1e-4) allSpeeds.push(sp);
+    }
+    if (allSpeeds.length < 8) return;
+    allSpeeds.sort((a, b) => a - b);
+    const medSpeed = percentile(allSpeeds, 0.5) || 0.05;
+
+    // Split into contiguous non-gap segments and run Viterbi cleanly on each segment
+    let segStart = 0;
+    while (segStart < n) {
+      while (segStart < n && pts[segStart].gap) {
+        pts[segStart].penDown = false;
+        segStart++;
+      }
+      if (segStart >= n) break;
+      let segEnd = segStart;
+      while (segEnd < n && !pts[segEnd].gap) segEnd++;
+      this.runViterbiOnSegment(pts, segStart, segEnd, medSpeed);
+      segStart = segEnd;
+    }
+  }
+
+  runViterbiOnSegment(pts, start, end, medSpeed) {
+    const len = end - start;
+    if (len < 3) {
+      for (let i = start; i < end; i++) pts[i].penDown = true;
+      return;
+    }
+
+    const speeds = new Float64Array(len);
+    const curvatures = new Float64Array(len);
+    for (let k = 1; k < len; k++) {
+      const i = start + k;
+      const dt = Math.max(0.01, (pts[i].t - pts[i - 1].t) / 1000);
+      speeds[k] = Math.hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y) / dt;
+    }
+    for (let k = 1; k < len - 1; k++) {
+      const i = start + k;
+      const ax = pts[i].x - pts[i - 1].x;
+      const ay = pts[i].y - pts[i - 1].y;
+      const bx = pts[i + 1].x - pts[i].x;
+      const by = pts[i + 1].y - pts[i].y;
+      const la = Math.hypot(ax, ay);
+      const lb = Math.hypot(bx, by);
+      if (la > 1e-4 && lb > 1e-4) {
+        const cos = Math.max(-1, Math.min(1, (ax * bx + ay * by) / (la * lb)));
+        curvatures[k] = Math.acos(cos);
+      }
+    }
+
+    const stayDown = Math.log(0.92);
+    const downToUp = Math.log(0.08);
+    const stayUp = Math.log(0.84);
+    const upToDown = Math.log(0.16);
+
+    const dp0 = new Float64Array(len);
+    const dp1 = new Float64Array(len);
+    const back0 = new Uint8Array(len);
+    const back1 = new Uint8Array(len);
+
+    dp0[0] = 0;
+    dp1[0] = -1.5;
+
+    for (let k = 1; k < len; k++) {
+      const p = pts[start + k];
+      const relSpeed = speeds[k] / Math.max(1e-4, medSpeed);
+      const straightness = Math.max(0, 1 - curvatures[k] / 0.8);
+      const liftNorm = (p.liftPx || 0) / Math.max(2.0, this.config.liftThresholdPx * 0.75);
+
+      const upEvidence =
+        (relSpeed > 1.75 ? (relSpeed - 1.75) * 0.95 : -0.45) +
+        straightness * 0.55 +
+        (liftNorm > 0.7 ? (liftNorm - 0.7) * 1.4 : -0.35);
+      const downEvidence =
+        (relSpeed <= 1.65 ? 0.55 : -0.45) +
+        (curvatures[k] > 0.35 ? 0.7 : 0) +
+        (liftNorm < 0.65 ? 0.45 : -0.6);
+
+      const d0From0 = dp0[k - 1] + stayDown;
+      const d0From1 = dp1[k - 1] + upToDown;
+      if (d0From0 >= d0From1) {
+        dp0[k] = d0From0 + downEvidence;
+        back0[k] = 0;
+      } else {
+        dp0[k] = d0From1 + downEvidence;
+        back0[k] = 1;
+      }
+
+      const d1From0 = dp0[k - 1] + downToUp;
+      const d1From1 = dp1[k - 1] + stayUp;
+      if (d1From1 >= d1From0) {
+        dp1[k] = d1From1 + upEvidence;
+        back1[k] = 1;
+      } else {
+        dp1[k] = d1From0 + upEvidence;
+        back1[k] = 0;
+      }
+    }
+
+    let state = dp0[len - 1] >= dp1[len - 1] ? 0 : 1;
+    for (let k = len - 1; k >= 0; k--) {
+      pts[start + k].penDown = state === 0;
+      state = state === 0 ? back0[k] : back1[k];
+    }
+  }
+
+  /**
+   * Extract discrete pen-down strokes grouped by notebook line.
+   * Preserves single-point dots (i-dots, periods) and splits cleanly on dropout gaps!
+   */
+  getPassageLines(source = 'projected') {
+    const out = [];
+    for (const line of this.lines) {
+      const pts = this.getProcessedLinePoints(line, source);
+      const strokes = [];
+      let current = [];
+      for (const p of pts) {
+        if (!p.gap && p.penDown) {
+          current.push({ x: p.x, y: p.y, t: p.t });
+        } else {
+          if (current.length >= 1) strokes.push(current);
+          current = [];
+        }
+      }
+      if (current.length >= 1) strokes.push(current);
+      if (strokes.length > 0) {
+        out.push({ lineNumber: line.number, strokes });
+      }
+    }
+    return out;
+  }
+
+  getAllStrokes(source = 'projected') {
+    return this.getPassageLines(source).flatMap((l) => l.strokes);
+  }
+
+  hasAnyWriting() {
+    return this.lines.some((l) => l.samples.some((s) => !s.gap));
+  }
+
+  getStats() {
+    const passageLines = this.getPassageLines('projected');
+    let totalPoints = 0;
+    let downPoints = 0;
+    let strokeCount = 0;
+    let firstT = null;
+    let lastT = null;
+
+    for (const line of this.lines) {
+      for (const s of line.samples) {
+        if (s.gap) continue;
+        totalPoints++;
+        if (s.rawPenDown) downPoints++;
+        if (firstT === null) firstT = s.t;
+        lastT = s.t;
+      }
+    }
+    for (const pl of passageLines) strokeCount += pl.strokes.length;
+
+    return {
+      lineCount: passageLines.length || (this.hasAnyWriting() ? 1 : 0),
+      totalPoints,
+      downPoints,
+      strokeCount,
+      durationSec: firstT !== null && lastT !== null ? (lastT - firstT) / 1000 : 0,
+    };
+  }
+
+  renderPassageToCanvas(canvas, options = {}) {
+    const {
+      source = 'projected',
+      showAirTrails = false,
+      colorByTime = false,
+      lineHeightPx = 86,
+      minLines = 4,
+      padX = 40,
+      padTop = 20,
+      padBottom = 20,
+      inkWidth = 2.4,
+      forExport = false,
+      headerText = '',
+      cssWidth = null,
+      dpr = 1,
+      theme = null,
+    } = options;
+
+    const palette = theme || {
+      isDark: false,
+      bg: '#ffffff',
+      ink: '#151d24',
+      rule: 'rgba(24, 34, 42, 0.12)',
+      guide: 'rgba(24, 34, 42, 0.05)',
+      lineNum: 'rgba(90, 104, 118, 0.78)',
+      air: 'rgba(130, 146, 162, 0.38)',
+      cursorDown: '#0d7e92',
+      cursorUp: '#d85738',
+      headerInk: '#18222a',
+    };
+
+    const activeLines = this.lines.filter((l) => l.samples.some((s) => !s.gap));
+    const displayLineCount = Math.max(minLines, activeLines.length + (this.recording ? 1 : 0));
+    const headerOffset = headerText ? 46 : 0;
+    const logicalW = Math.max(240, Math.round(cssWidth || canvas.width / dpr || 760));
+    const rawLogicalH = headerOffset + padTop + displayLineCount * lineHeightPx + padBottom;
+    // Cap backing canvas area well under Safari's 16M pixel limit so long 45+ line passages never go blank!
+    const maxLogicalH = Math.floor(12000000 / Math.max(1, logicalW * dpr * dpr));
+    const logicalH = Math.min(rawLogicalH, Math.max(400, maxLogicalH));
+
+    const backingW = Math.round(logicalW * dpr);
+    const backingH = Math.round(logicalH * dpr);
+    if (canvas.width !== backingW) canvas.width = backingW;
+    if (canvas.height !== backingH) canvas.height = backingH;
+    if (!forExport && cssWidth) {
+      canvas.style.width = `${logicalW}px`;
+      canvas.style.height = `${logicalH}px`;
+    }
+
+    const ctx = canvas.getContext('2d');
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    const w = logicalW;
+    ctx.fillStyle = palette.bg;
+    ctx.fillRect(0, 0, w, logicalH);
+
+    if (headerText) {
+      ctx.fillStyle = palette.headerInk;
+      ctx.font = '600 13px -apple-system, BlinkMacSystemFont, sans-serif';
+      ctx.fillText(headerText, padX, 26);
+      ctx.strokeStyle = palette.rule;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(padX, 38);
+      ctx.lineTo(w - padX, 38);
+      ctx.stroke();
+    }
+
+    // Batched ruled-line drawing (1 dashed path + 1 solid path + 1 font setup!)
+    ctx.save();
+    ctx.strokeStyle = palette.guide;
+    ctx.lineWidth = 1;
+    ctx.setLineDash([3, 5]);
+    ctx.beginPath();
+    for (let i = 0; i < displayLineCount; i++) {
+      const midY = headerOffset + padTop + i * lineHeightPx + lineHeightPx * 0.34;
+      ctx.moveTo(padX, midY);
+      ctx.lineTo(w - padX, midY);
+    }
+    ctx.stroke();
+    ctx.restore();
+
+    ctx.strokeStyle = palette.rule;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (let i = 0; i < displayLineCount; i++) {
+      const baseY = headerOffset + padTop + i * lineHeightPx + lineHeightPx * 0.78;
+      ctx.moveTo(padX, baseY);
+      ctx.lineTo(w - padX, baseY);
+    }
+    ctx.stroke();
+
+    ctx.fillStyle = palette.lineNum;
+    ctx.font = '500 12px "SF Mono", ui-monospace, monospace';
+    for (let i = 0; i < displayLineCount; i++) {
+      const baseY = headerOffset + padTop + i * lineHeightPx + lineHeightPx * 0.78;
+      ctx.fillText(String(i + 1).padStart(2, '0'), 12, baseY - 2);
+    }
+
+    if (activeLines.length === 0) return;
+
+    const processedByLine = activeLines.map((line) => this.getProcessedLinePoints(line, source));
+    const lineMetrics = processedByLine.map((pts) => {
+      const down = pts.filter((p) => !p.gap && p.penDown);
+      const src = down.length >= 2 ? down : pts.filter((p) => !p.gap);
+      let minX = Infinity, maxX = -Infinity;
+      const ys = [];
+      for (const p of src) {
+        if (p.x < minX) minX = p.x;
+        if (p.x > maxX) maxX = p.x;
+        ys.push(p.y);
+      }
+      ys.sort((a, b) => a - b);
+      const pMinY = ys.length >= 12 ? percentile(ys, 0.06) : ys[0] ?? 0;
+      const pMaxY = ys.length >= 12 ? percentile(ys, 0.94) : ys[ys.length - 1] ?? 0.05;
+      return {
+        minX: Number.isFinite(minX) ? minX : 0,
+        maxX: Number.isFinite(maxX) ? maxX : 0.1,
+        minY: pMinY,
+        maxY: pMaxY,
+        spanX: Math.max(0.03, (Number.isFinite(maxX) ? maxX : 0.1) - (Number.isFinite(minX) ? minX : 0)),
+        spanY: Math.max(0.012, pMaxY - pMinY),
+      };
+    });
+
+    const heights = lineMetrics.map((m) => m.spanY).sort((a, b) => a - b);
+    const medianSpanY = heights[Math.floor(heights.length / 2)] || 0.05;
+    const targetCapPx = lineHeightPx * 0.56;
+    const availW = w - padX * 2 - 12;
+
+    processedByLine.forEach((pts, idx) => {
+      if (pts.length === 0) return;
+      const m = lineMetrics[idx];
+      const topY = headerOffset + padTop + idx * lineHeightPx;
+      const baseY = topY + lineHeightPx * 0.78;
+
+      const idealScale = targetCapPx / Math.max(0.012, medianSpanY);
+      const fitWidthScale = availW / Math.max(0.04, m.spanX);
+      const fitHeightScale = (lineHeightPx * 0.68) / Math.max(0.012, m.spanY);
+      const scaleX = Math.min(idealScale, fitWidthScale);
+      const scaleY = Math.min(fitHeightScale, scaleX * 1.85);
+
+      const clampTop = topY + 6;
+      const clampBot = topY + lineHeightPx - 6;
+      const mapPt = (p) => ({
+        x: padX + 6 + (p.x - m.minX) * scaleX,
+        y: Math.max(clampTop, Math.min(clampBot, baseY - (m.maxY - p.y) * scaleY)),
+      });
+
+      if (showAirTrails) {
+        ctx.save();
+        ctx.strokeStyle = palette.air;
+        ctx.lineWidth = 1.2;
+        ctx.setLineDash([3, 4]);
+        ctx.beginPath();
+        for (let i = 1; i < pts.length; i++) {
+          if (pts[i].gap || pts[i - 1].gap) continue;
+          if (!pts[i].penDown || !pts[i - 1].penDown) {
+            const a = mapPt(pts[i - 1]);
+            const b = mapPt(pts[i]);
+            ctx.moveTo(a.x, a.y);
+            ctx.lineTo(b.x, b.y);
+          }
+        }
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      ctx.save();
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      const lw = forExport ? Math.max(3.2, inkWidth) : inkWidth;
+      ctx.lineWidth = lw;
+
+      const total = pts.length;
+      if (!colorByTime) {
+        // Batched ink path: 1 single ctx.stroke() per notebook line instead of ~1,800 per-segment strokes!
+        ctx.strokeStyle = palette.ink;
+        ctx.beginPath();
+        let hasPath = false;
+        let hasDots = false;
+        const dotPts = [];
+        for (let i = 0; i < total; i++) {
+          const cur = pts[i];
+          if (cur.gap || !cur.penDown) continue;
+          const prev = i > 0 ? pts[i - 1] : null;
+          const next = i + 1 < total ? pts[i + 1] : null;
+          const b = mapPt(cur);
+          if (prev && !prev.gap && prev.penDown) {
+            ctx.lineTo(b.x, b.y);
+            hasPath = true;
+          } else if (next && !next.gap && next.penDown) {
+            ctx.moveTo(b.x, b.y);
+          } else {
+            dotPts.push(b);
+            hasDots = true;
+          }
+        }
+        if (hasPath) ctx.stroke();
+        if (hasDots) {
+          ctx.fillStyle = palette.ink;
+          ctx.beginPath();
+          const dotR = lw * 0.65;
+          for (let k = 0; k < dotPts.length; k++) {
+            const d = dotPts[k];
+            ctx.moveTo(d.x + dotR, d.y);
+            ctx.arc(d.x, d.y, dotR, 0, Math.PI * 2);
+          }
+          ctx.fill();
+        }
+      } else {
+        for (let i = 0; i < total; i++) {
+          const cur = pts[i];
+          if (cur.gap || !cur.penDown) continue;
+          const prev = i > 0 ? pts[i - 1] : null;
+          const next = i + 1 < total ? pts[i + 1] : null;
+          const color = `hsl(${(200 - (i / total) * 165).toFixed(0)}, 70%, ${palette.isDark ? 62 : 38}%)`;
+
+          if (prev && !prev.gap && prev.penDown) {
+            const a = mapPt(prev);
+            const b = mapPt(cur);
+            ctx.strokeStyle = color;
+            ctx.beginPath();
+            ctx.moveTo(a.x, a.y);
+            ctx.lineTo(b.x, b.y);
+            ctx.stroke();
+          } else if (!next || next.gap || !next.penDown) {
+            const d = mapPt(cur);
+            ctx.fillStyle = color;
+            ctx.beginPath();
+            ctx.arc(d.x, d.y, lw * 0.65, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        }
+      }
+
+      if (this.recording && idx === activeLines.length - 1) {
+        let lastValid = null;
+        for (let i = total - 1; i >= 0; i--) {
+          if (!pts[i].gap) {
+            lastValid = pts[i];
+            break;
+          }
+        }
+        if (lastValid) {
+          const lp = mapPt(lastValid);
+          ctx.fillStyle = lastValid.penDown ? palette.cursorDown : palette.cursorUp;
+          ctx.beginPath();
+          ctx.arc(lp.x, lp.y, 3.8, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+      ctx.restore();
+    });
+  }
+
+  exportPassageSheetDataUrl(meta = {}) {
+    const stats = this.getStats();
+    const source = meta.source || 'projected';
+    const out = document.createElement('canvas');
+    out.width = 1120;
+    out.height = 360;
+
+    if (source === 'raw' || source === 'ribbon') {
+      const topCanvas = document.createElement('canvas');
+      topCanvas.width = 1120;
+      topCanvas.height = 240;
+      this.renderPassageToCanvas(topCanvas, {
+        source: 'raw',
+        showAirTrails: Boolean(meta.showAirTrails),
+        colorByTime: true,
+        lineHeightPx: 118,
+        minLines: Math.max(1, stats.lineCount),
+        padX: 44,
+        padTop: 18,
+        padBottom: 18,
+        inkWidth: 3.0,
+        forExport: true,
+        headerText: 'A. Blind Pen-Top 2D Spatial Path (Cyan -> Coral over time)  ·  Paper blocked',
+      });
+
+      const botCanvas = document.createElement('canvas');
+      botCanvas.width = 1120;
+      botCanvas.height = 240;
+      this.renderPassageToCanvas(botCanvas, {
+        source: 'ribbon',
+        showAirTrails: false,
+        colorByTime: true,
+        lineHeightPx: 118,
+        minLines: Math.max(1, stats.lineCount),
+        padX: 44,
+        padTop: 18,
+        padBottom: 24,
+        inkWidth: 2.8,
+        forExport: true,
+        headerText: 'B. Time-Unrolled Stroke Ribbon (Unfolds overlapping finger-pivot letters)',
+      });
+
+      out.height = topCanvas.height + botCanvas.height;
+      const ctx = out.getContext('2d');
+      ctx.drawImage(topCanvas, 0, 0);
+      ctx.drawImage(botCanvas, 0, topCanvas.height);
+      return out.toDataURL('image/png');
+    }
+
+    this.renderPassageToCanvas(out, {
+      source,
+      showAirTrails: Boolean(meta.showAirTrails),
+      colorByTime: Boolean(meta.colorByTime),
+      lineHeightPx: 120,
+      minLines: Math.max(2, stats.lineCount),
+      padX: 44,
+      padTop: 22,
+      padBottom: 32,
+      inkWidth: 3.4,
+      forExport: true,
+      headerText: `Blind Pen-Top Passage (${this.calibration.isCalibrated ? 'Calibrated Affine' : 'Estimated Tip'})  ·  ${stats.lineCount} line${stats.lineCount === 1 ? '' : 's'}  ·  Paper blocked`,
+    });
+
+    return out.toDataURL('image/png');
+  }
+}

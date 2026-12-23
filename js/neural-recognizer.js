@@ -1,0 +1,330 @@
+/**
+ * PenTop Neural Passage Recognizer — Zero-Jank, Zero-Copy Web Worker Client
+ *
+ * Offloads ONNX Runtime Web WASM (FP16-storage -> FP32 SIMD, 2-4 threads when COOP/COEP)
+ * + Blank-Pruned Prefix-Trie Bigram Beam Search + Passage-Level Auto-Lever Search
+ * to `js/neural-worker.js` using Transferable Float32Arrays.
+ *
+ * Supports `dispose()` to terminate the worker and immediately reclaim ~400 MB RAM
+ * when offline neural decoding is toggled off.
+ */
+
+function percentileSorted(sorted, q) {
+  if (sorted.length === 0) return 0;
+  const idx = (sorted.length - 1) * q;
+  const lo = Math.floor(idx);
+  const hi = Math.min(sorted.length - 1, lo + 1);
+  const w = idx - lo;
+  return sorted[lo] * (1 - w) + sorted[hi] * w;
+}
+
+/**
+ * Shared 8-feature / 11-feature continuous-ink extractor (for headless Node parity tests).
+ */
+export function extractContinuousLineFeatures(pts, stepRatio = 0.19, maxSteps = 288, inFeatures = 11) {
+  const valid = pts.filter((p) => !p.gap && Number.isFinite(p.x) && Number.isFinite(p.y));
+  const N = valid.length;
+  if (N < 4) return null;
+
+  const xs = new Float32Array(N);
+  const ys = new Float32Array(N);
+  const ts = new Float32Array(N);
+  const uxs = new Float32Array(N);
+  const uys = new Float32Array(N);
+  let hasShaft = false;
+
+  const t0 = valid[0].t || 0;
+  for (let i = 0; i < N; i++) {
+    xs[i] = valid[i].x;
+    ys[i] = valid[i].y;
+    ts[i] = ((valid[i].t || 0) - t0) / 1000;
+    if (Number.isFinite(valid[i].ux) && Number.isFinite(valid[i].uy)) {
+      uxs[i] = valid[i].ux;
+      uys[i] = valid[i].uy;
+      hasShaft = true;
+    } else {
+      uxs[i] = 0;
+      uys[i] = 1;
+    }
+  }
+
+  const downYs = [];
+  for (let i = 0; i < N; i++) {
+    if (valid[i].penDown) downYs.push(ys[i]);
+  }
+  const scaleYs = downYs.length >= Math.max(8, N * 0.25) ? downYs : Array.from(ys);
+  scaleYs.sort((a, b) => a - b);
+  const yMed = percentileSorted(scaleYs, 0.5);
+  let H = percentileSorted(scaleYs, 0.9) - percentileSorted(scaleYs, 0.1);
+  if (H < 1e-5) {
+    let minX = Infinity, maxX = -Infinity;
+    for (let i = 0; i < N; i++) {
+      if (xs[i] < minX) minX = xs[i];
+      if (xs[i] > maxX) maxX = xs[i];
+    }
+    H = Math.max(1e-4, (maxX - minX) * 0.15);
+  }
+
+  const cumS = new Float32Array(N);
+  const vSpeed = new Float32Array(N);
+  cumS[0] = 0;
+  for (let i = 1; i < N; i++) {
+    const segLen = Math.hypot(xs[i] - xs[i - 1], ys[i] - ys[i - 1]);
+    const dt = Math.max(1e-3, ts[i] - ts[i - 1]);
+    cumS[i] = cumS[i - 1] + segLen;
+    vSpeed[i] = segLen / dt;
+  }
+  vSpeed[0] = vSpeed[1];
+
+  const totalS = cumS[N - 1];
+  if (totalS < H * 0.1) return null;
+
+  const targetStep = Math.max(H * stepRatio, totalS / maxSteps);
+  const nSteps = Math.max(16, Math.min(maxSteps, Math.round(totalS / targetStep) + 1));
+
+  const rx = new Float32Array(nSteps);
+  const ry = new Float32Array(nSteps);
+  const rspeed = new Float32Array(nSteps);
+  const rux = new Float32Array(nSteps);
+  const ruy = new Float32Array(nSteps);
+
+  let segIdx = 0;
+  for (let k = 0; k < nSteps; k++) {
+    const s = nSteps > 1 ? (k / (nSteps - 1)) * totalS : 0;
+    while (segIdx < N - 2 && cumS[segIdx + 1] < s) segIdx++;
+    const s0 = cumS[segIdx];
+    const s1 = cumS[segIdx + 1];
+    const w = s1 > s0 ? Math.max(0, Math.min(1, (s - s0) / (s1 - s0))) : 0;
+    rx[k] = xs[segIdx] + (xs[segIdx + 1] - xs[segIdx]) * w;
+    ry[k] = ys[segIdx] + (ys[segIdx + 1] - ys[segIdx]) * w;
+    rspeed[k] = vSpeed[segIdx] + (vSpeed[segIdx + 1] - vSpeed[segIdx]) * w;
+    rux[k] = uxs[segIdx] + (uxs[segIdx + 1] - uxs[segIdx]) * w;
+    ruy[k] = uys[segIdx] + (uys[segIdx + 1] - uys[segIdx]) * w;
+  }
+
+  const dx = new Float32Array(nSteps);
+  const dy = new Float32Array(nSteps);
+  for (let k = 1; k < nSteps; k++) {
+    dx[k] = rx[k] - rx[k - 1];
+    dy[k] = ry[k] - ry[k - 1];
+  }
+  dx[0] = dx[1];
+  dy[0] = dy[1];
+
+  const cosT = new Float32Array(nSteps);
+  const sinT = new Float32Array(nSteps);
+  for (let k = 0; k < nSteps; k++) {
+    const mag = Math.max(1e-6, Math.hypot(dx[k], dy[k]));
+    cosT[k] = dx[k] / mag;
+    sinT[k] = dy[k] / mag;
+  }
+
+  const cosDt = new Float32Array(nSteps);
+  const sinDt = new Float32Array(nSteps);
+  cosDt[0] = 1;
+  sinDt[0] = 0;
+  for (let k = 1; k < nSteps; k++) {
+    cosDt[k] = Math.max(-1, Math.min(1, cosT[k - 1] * cosT[k] + sinT[k - 1] * sinT[k]));
+    sinDt[k] = Math.max(-1, Math.min(1, cosT[k - 1] * sinT[k] - sinT[k - 1] * cosT[k]));
+  }
+
+  const posSpeeds = [];
+  for (let k = 0; k < nSteps; k++) {
+    if (rspeed[k] > 1e-6) posSpeeds.push(rspeed[k]);
+  }
+  posSpeeds.sort((a, b) => a - b);
+  const medSpeed = posSpeeds.length > 0 ? percentileSorted(posSpeeds, 0.5) : 1.0;
+
+  let uxMed = 0;
+  let uyMed = 1;
+  let dTheta = null;
+  if (inFeatures >= 11 && hasShaft) {
+    const sux = Array.from(rux).sort((a, b) => a - b);
+    const suy = Array.from(ruy).sort((a, b) => a - b);
+    uxMed = percentileSorted(sux, 0.5);
+    uyMed = percentileSorted(suy, 0.5);
+    dTheta = new Float32Array(nSteps);
+    for (let k = 1; k < nSteps; k++) {
+      const th0 = Math.atan2(rux[k - 1], ruy[k - 1]);
+      const th1 = Math.atan2(rux[k], ruy[k]);
+      let d = th1 - th0;
+      if (d > Math.PI) d -= 2 * Math.PI;
+      if (d < -Math.PI) d += 2 * Math.PI;
+      dTheta[k] = Math.max(-2, Math.min(2, d * 5.0));
+    }
+    dTheta[0] = dTheta[1];
+  }
+
+  const F = inFeatures >= 11 ? 11 : 8;
+  const data = new Float32Array(nSteps * F);
+  for (let k = 0; k < nSteps; k++) {
+    const base = k * F;
+    data[base] = Math.max(-2, Math.min(2, dx[k] / H));
+    data[base + 1] = Math.max(-2, Math.min(2, dy[k] / H));
+    data[base + 2] = Math.max(-2.5, Math.min(2.5, (ry[k] - yMed) / H));
+    data[base + 3] = cosT[k];
+    data[base + 4] = sinT[k];
+    data[base + 5] = cosDt[k];
+    data[base + 6] = sinDt[k];
+    data[base + 7] = Math.max(0, Math.min(3, Math.log1p(rspeed[k] / Math.max(1e-6, medSpeed)))) / 3;
+    if (F >= 11 && hasShaft) {
+      data[base + 8] = Math.max(-2, Math.min(2, (rux[k] - uxMed) * 4.0));
+      data[base + 9] = Math.max(-2, Math.min(2, (ruy[k] - uyMed) * 4.0));
+      data[base + 10] = dTheta[k];
+    }
+  }
+
+  return { data, steps: nSteps, inFeatures: F };
+}
+
+function packLinePoints(pts) {
+  const n = pts.length;
+  const buf = new Float32Array(n * 6);
+  for (let i = 0; i < n; i++) {
+    const p = pts[i];
+    const b = i * 6;
+    buf[b] = p.x || 0;
+    buf[b + 1] = p.y || 0;
+    buf[b + 2] = Number.isFinite(p.ux) ? p.ux : 0;
+    buf[b + 3] = Number.isFinite(p.uy) ? p.uy : 1;
+    buf[b + 4] = p.t || 0;
+    buf[b + 5] = (p.penDown ? 1 : 0) | (p.gap ? 2 : 0);
+  }
+  return buf;
+}
+
+export class NeuralPassageRecognizer {
+  constructor() {
+    this.worker = null;
+    this.reqId = 0;
+    this.pending = new Map();
+    this.meta = null;
+    this.threads = 1;
+    this.crossOriginIsolated = false;
+    this.lexiconSize = 0;
+    this.bigramSize = 0;
+    this.useLexicon = true;
+    this.ready = false;
+    this.loadingPromise = null;
+    this.loadError = null;
+  }
+
+  _ensureWorker() {
+    if (this.worker) return;
+    if (typeof Worker === 'undefined') {
+      throw new Error('Web Workers unavailable in this environment');
+    }
+    this.worker = new Worker('/js/neural-worker.js', { type: 'module' });
+    this.worker.addEventListener('message', (ev) => {
+      const { id, ok, result, error } = ev.data || {};
+      const entry = this.pending.get(id);
+      if (!entry) return;
+      this.pending.delete(id);
+      if (ok) entry.resolve(result);
+      else entry.reject(new Error(error || 'Worker error'));
+    });
+    this.worker.addEventListener('error', (err) => {
+      for (const [, entry] of this.pending.entries()) {
+        entry.reject(new Error(err.message || 'Neural worker crashed'));
+      }
+      this.pending.clear();
+    });
+  }
+
+  _callWorker(type, payload, transfer = []) {
+    this._ensureWorker();
+    const id = ++this.reqId;
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, { resolve, reject });
+      this.worker.postMessage({ id, type, payload }, transfer);
+    });
+  }
+
+  /** Terminate the Worker and reclaim ~350-400 MB of WASM RAM on low-RAM laptops. */
+  dispose() {
+    if (this.worker) {
+      this.worker.terminate();
+      this.worker = null;
+    }
+    for (const [, entry] of this.pending.entries()) {
+      entry.reject(new Error('Neural worker disposed'));
+    }
+    this.pending.clear();
+    this.ready = false;
+    this.loadingPromise = null;
+  }
+
+  async init({ loadLexicon = false } = {}) {
+    if (this.ready && (!loadLexicon || this.lexiconSize > 0)) return true;
+    if (this.loadingPromise) return this.loadingPromise;
+
+    this.loadingPromise = (async () => {
+      try {
+        const info = await this._callWorker('init', { loadLexicon });
+        this.meta = info.meta;
+        this.threads = info.threads || 1;
+        this.crossOriginIsolated = Boolean(info.crossOriginIsolated);
+        this.lexiconSize = info.lexiconSize || 0;
+        this.bigramSize = info.bigramSize || 0;
+        this.ready = true;
+        this.loadError = null;
+        return true;
+      } catch (err) {
+        this.loadError = err.message;
+        this.ready = false;
+        return false;
+      } finally {
+        this.loadingPromise = null;
+      }
+    })();
+
+    return this.loadingPromise;
+  }
+
+  /**
+   * Prepare packed zero-copy Float32Array line candidates (including raw L=0!)
+   * and offload all ONNX + Prefix-Trie Bigram Beam Search to the Web Worker.
+   */
+  async decodeKinematics(kinematics) {
+    if (!this.ready) {
+      const ok = await this.init({ loadLexicon: this.useLexicon });
+      if (!ok) return null;
+    }
+
+    const savedLever = kinematics.config.leverLengthPx;
+    const hasLongLine = kinematics.lines.some((l) => l.samples?.length >= 16);
+    const runAutoLever = !kinematics.calibration?.isCalibrated && hasLongLine;
+
+    // Always include raw pen-top (0 px) in uncalibrated sweep so real monocular 2D unit-shaft
+    // finger-pivoting never gets trapped in the bad lever regime! Keep savedLever first for early-exit.
+    const candidateLevers = runAutoLever
+      ? [savedLever, ...[0, 110].filter((v) => v !== savedLever)]
+      : [savedLever];
+
+    const lineCandidates = [];
+    const transfers = [];
+    try {
+      for (const line of kinematics.lines) {
+        if (!line.samples || line.samples.length < 4) continue;
+        const candidates = [];
+        for (const candL of candidateLevers) {
+          kinematics.config.leverLengthPx = candL;
+          const pts = kinematics.getProcessedLinePoints(line, 'projected');
+          const packed = packLinePoints(pts);
+          transfers.push(packed.buffer);
+          candidates.push({ leverPx: candL, packed });
+        }
+        lineCandidates.push({ lineNumber: line.number, candidates });
+      }
+    } finally {
+      kinematics.config.leverLengthPx = savedLever;
+    }
+
+    if (lineCandidates.length === 0) return null;
+    return this._callWorker(
+      'decode',
+      { lineCandidates, useLexicon: this.useLexicon },
+      transfers
+    );
+  }
+}

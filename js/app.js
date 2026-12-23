@@ -1,0 +1,2005 @@
+/**
+ * PenTop — Main Studio Controller
+ *
+ * Includes:
+ *  - Full Retina DPR canvas sizing (optical lens + ruled passage sheet)
+ *  - Live CSS-variable canvas theming (Light & Dark mode sync)
+ *  - Accessible inert drawer + focus management + touch-friendly horizon dragging
+ *  - Camera-to-paper elevation angle compensation (1 / sin(theta))
+ *  - Honest decoding state (skeleton shimmer while Neon reads; offline only as quiet baseline)
+ *  - Direct Native-HD Click-to-Lock tracker + HD Edge RANSAC + Clip Replay + Gemini 4 Neon
+ */
+
+import { PlainPenVisionEngine } from './vision-engine.js';
+import { DirectHdTipTracker } from './direct-hd-tracker.js';
+import { PassageKinematicsRecorder } from './kinematics.js';
+import { SyntheticPenSimulator } from './simulator.js';
+import { LocalPassageRecognizer, decodePassageWithNeon } from './recognizer.js';
+import { NeuralPassageRecognizer } from './neural-recognizer.js';
+import { ExperimentLogger } from './experiment-log.js';
+
+const THEME_STORAGE_KEY = 'penTop_theme_v1';
+const API_HEADERS = { 'X-PenTop-Client': '1' };
+
+const PERSONAL_FT_PROMPTS = [
+  'i want to run with you',
+  'you are not cool',
+  'run up the hill',
+  'the quick brown fox',
+  'jumps over the lazy dog',
+  'pack my box with five',
+  'dozen liquor jugs',
+  'track only the top',
+  'never the paper',
+  'bright vixens jump',
+  'dozy fowl quack',
+  'how vexingly quick',
+  'daft zebras jump',
+  'we can build this fast',
+  'let me write a note',
+  'where did my pen go',
+  'this science project works',
+  'keep the notebook tilted',
+  'morning coffee tastes great',
+  'seven wizards quickly mixed',
+  'blue sky over quiet hills',
+  'she sells sea shells',
+  'just keep writing naturally',
+  'don\'t stop moving the pen',
+  'every letter has a rhythm',
+  'small strokes matter most',
+  'finger movement pivots top',
+  'arm motion shifts across',
+  'my cat watches the screen',
+  'rain falls on the roof',
+  'turn left at the corner',
+  'zero one two three four',
+  'five six seven eight nine',
+  'check the battery level',
+  'open the window please',
+  'light breeze through trees',
+  'music plays in the room',
+  'almost done with testing',
+  'great job training locally',
+  'ready for real sentences',
+];
+
+const $ = (id) => document.getElementById(id);
+
+class PenTopStudioApp {
+  constructor() {
+    this.procW = 320;
+    this.procH = 240;
+    this.vision = new PlainPenVisionEngine(this.procW, this.procH);
+    this.directHd = new DirectHdTipTracker();
+    this.kinematics = new PassageKinematicsRecorder();
+    this.simulator = new SyntheticPenSimulator(320, 240);
+    this.recognizer = new LocalPassageRecognizer();
+    this.neuralRecognizer = new NeuralPassageRecognizer();
+    this.logger = new ExperimentLogger();
+
+    this.procCanvas = document.createElement('canvas');
+    this.procCanvas.width = this.procW;
+    this.procCanvas.height = this.procH;
+    this.procCtx = this.procCanvas.getContext('2d', { willReadFrequently: true });
+
+    this.hdPatchCanvas = document.createElement('canvas');
+    this.hdPatchCanvas.width = 280;
+    this.hdPatchCanvas.height = 260;
+    this.hdPatchCtx = this.hdPatchCanvas.getContext('2d', { willReadFrequently: true });
+
+    this.maskCanvas = document.createElement('canvas');
+    this.maskCanvas.width = this.procW;
+    this.maskCanvas.height = this.procH;
+    this.maskCtx = this.maskCanvas.getContext('2d');
+    this.maskImgData = this.maskCtx.createImageData(this.procW, this.procH);
+
+    // State
+    this.source = 'webcam'; // 'webcam' | 'clip' | 'simulator'
+    this.selectedDeviceId = '';
+    this.stream = null;
+    this.running = false;
+    this.loopToken = 0; // Prevents duplicate concurrent tracking loops!
+    this.cameraStartToken = 0; // Prevents double-click Start Webcam stream leak!
+    this.decodeToken = 0; // Prevents stale in-flight Neon response from overwriting newer passage!
+    this.lastVideoMediaTime = -1;
+    this.lastPassageRenderMs = 0;
+    this.lastTelemetryMs = 0;
+    this.lastHasWriting = null;
+    this.lensDirty = true;
+    this.cachedCanvasTheme = null;
+    this.clipObjectUrl = null;
+    this.mediaRecorder = null;
+    this.discardNextClip = false;
+    this.clipChunks = [];
+    this.clipRecStartMs = 0;
+    this.clipRecTimer = null;
+
+    // Scale- & translation-invariant 4-step calibration wizard state
+    this.guidedCalib = {
+      active: false,
+      capturing: false,
+      step: 0, // 0=horiz, 1=vert, 2=finger circles, 3=lift tap
+      horizSamples: [],
+      vertSamples: [],
+      fingerSamples: [],
+      liftSamples: [],
+    };
+
+    this.traceView = 'projected'; // 'projected' | 'raw' | 'ribbon'
+    this.showMask = true;
+    this.showLever = true;
+    this.showAirTrails = false;
+    this.colorByTime = false;
+    this.draggingHorizon = false;
+    this.drawerOpen = false;
+    this.lastFocusedBeforeDrawer = null;
+
+    this.lastLocalResult = null;
+    this.lastAiResult = null;
+    this.ftPromptIdx = 0;
+    this.simPendingWrite = false;
+    this.simAutoDecoded = false;
+
+    this.initTheme();
+    this.bindElements();
+    this.bindEvents();
+    this.initResizeObserver();
+    this.syncInitialUI();
+    this.renderExperimentLog();
+    this.renderCustomTemplates();
+    this.updateActionButtons();
+    this.renderPassageCanvas();
+  }
+
+  initTheme() {
+    const saved = localStorage.getItem(THEME_STORAGE_KEY);
+    const prefersDark = window.matchMedia?.('(prefers-color-scheme: dark)').matches;
+    const theme = saved || (prefersDark ? 'dark' : 'light');
+    this.applyTheme(theme, false);
+  }
+
+  applyTheme(theme, persist = true) {
+    document.documentElement.setAttribute('data-theme', theme);
+    if (persist) localStorage.setItem(THEME_STORAGE_KEY, theme);
+    const isDark = theme === 'dark';
+    $('iconSun')?.classList.toggle('hidden', !isDark);
+    $('iconMoon')?.classList.toggle('hidden', isDark);
+    this.cachedCanvasTheme = this.computeCanvasTheme();
+    this.lensDirty = true;
+    if (this.traceCanvas) this.renderPassageCanvas();
+  }
+
+  /**
+   * Read live CSS theme custom properties (cached on theme change -> zero getComputedStyle in 60fps loop!).
+   */
+  getCanvasTheme() {
+    if (!this.cachedCanvasTheme) this.cachedCanvasTheme = this.computeCanvasTheme();
+    return this.cachedCanvasTheme;
+  }
+
+  computeCanvasTheme() {
+    const styles = getComputedStyle(document.documentElement);
+    const isDark = document.documentElement.getAttribute('data-theme') === 'dark';
+    const read = (name, fallback) => styles.getPropertyValue(name).trim() || fallback;
+    return {
+      isDark,
+      bg: read('--canvas-bg', isDark ? '#181d22' : '#ffffff'),
+      ink: read('--canvas-ink', isDark ? '#eef2f6' : '#151d24'),
+      rule: read('--canvas-rule', isDark ? '#2c343d' : '#d8e0e6'),
+      guide: read('--canvas-guide', isDark ? '#232a32' : '#edf1f4'),
+      lineNum: read('--canvas-linenum', isDark ? '#8b98a6' : '#647280'),
+      air: read('--canvas-air', isDark ? '#5a6672' : '#a4b0bc'),
+      cursorDown: read('--primary', '#1f8a9c'),
+      cursorUp: read('--accent', '#d85738'),
+      headerInk: read('--ink', isDark ? '#eef2f6' : '#151d24'),
+      blindfold: read('--canvas-blindfold', '#12151a'),
+      blindfoldText: read('--canvas-blindfold-text', '#e2e8f0'),
+      horizon: read('--canvas-horizon', '#e05c3e'),
+      ray: read('--canvas-ray', '#40c4d6'),
+    };
+  }
+
+  bindElements() {
+    this.video = $('webcamVideo');
+    this.clipVideo = $('clipVideo');
+    this.lensFrame = $('lensFrame');
+    this.opticalCanvas = $('opticalCanvas');
+    this.opticalCtx = this.opticalCanvas.getContext('2d');
+    this.traceCanvas = $('traceCanvas');
+    this.notebookScroll = $('notebookScroll');
+
+    this.statusDot = $('statusDot');
+    this.statusLabel = $('statusLabel');
+    this.cameraEmptyOverlay = $('cameraEmptyOverlay');
+    this.calibOverlay = $('calibOverlay');
+    this.calibText = $('calibText');
+    this.calibFill = $('calibFill');
+    this.traceEmptyHint = $('traceEmptyHint');
+    this.simControls = $('simControls');
+    this.clipControls = $('clipControls');
+
+    // Sync initial theme icons now that DOM is bound
+    const isDark = document.documentElement.getAttribute('data-theme') === 'dark';
+    $('iconSun').classList.toggle('hidden', !isDark);
+    $('iconMoon').classList.toggle('hidden', isDark);
+  }
+
+  initResizeObserver() {
+    if (typeof ResizeObserver === 'undefined') return;
+    let rafId = 0;
+    const ro = new ResizeObserver(() => {
+      cancelAnimationFrame(rafId);
+      rafId = requestAnimationFrame(() => {
+        this.resizeOpticalCanvas();
+        this.renderPassageCanvas();
+      });
+    });
+    ro.observe(this.lensFrame);
+    ro.observe(this.notebookScroll);
+    this.resizeOpticalCanvas();
+  }
+
+  resizeOpticalCanvas() {
+    const rect = this.lensFrame.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    const dpr = Math.min(2.5, window.devicePixelRatio || 1);
+    const bw = Math.round(rect.width * dpr);
+    const bh = Math.round(rect.height * dpr);
+    if (this.opticalCanvas.width !== bw || this.opticalCanvas.height !== bh) {
+      this.opticalCanvas.width = bw;
+      this.opticalCanvas.height = bh;
+    }
+    this.opticalLogicalW = rect.width;
+    this.opticalLogicalH = rect.height;
+    this.opticalDpr = dpr;
+    this.lensDirty = true;
+  }
+
+  syncInitialUI() {
+    this.vision.setConfig({ blindfoldRatio: 0.90 });
+    $('rngBlindfold').value = '90';
+    $('valBlindfold').textContent = '90%';
+
+    const angleInfo = this.kinematics.setCameraElevationDeg(45);
+    this.updateAngleUI(angleInfo);
+    const calLift = this.kinematics.calibration.model?.liftThresholdPx ?? 3.5;
+    this.kinematics.setConfig({
+      leverLengthPx: 48,
+      mirrorX: true,
+      invertY: false,
+      penUpMode: 'hmm',
+      liftThresholdPx: calLift,
+    });
+    $('selPenUpMode').value = 'hmm';
+    $('rngLiftThresh').value = String(calLift);
+    $('valLiftThresh').textContent = `${calLift.toFixed(1)} px`;
+    $('rngLever').value = '48';
+    $('valLever').textContent = '48 px';
+
+    fetch('/api/neon-status', { headers: API_HEADERS })
+      .then((r) => r.json())
+      .then((info) => {
+        $('neonStatusNote').textContent = info.available
+          ? 'Connected via local agy CLI (read-only sandbox)'
+          : 'agy CLI not found on server PATH';
+      })
+      .catch(() => {
+        $('neonStatusNote').textContent = 'Start via node server.mjs to enable Neon';
+      });
+
+    // Lazy-load local ONNX Neural CTC Worker on demand so idle page uses ~0 MB WASM RAM!
+    const note = $('neuralStatusNote');
+    if (note) {
+      note.textContent = 'Standby · Loads on demand (6.9 MB FP16)';
+    }
+    this.refreshPersonalSampleCount();
+    this.updateCalibrationStatusUI();
+  }
+
+  ensureNeuralReady() {
+    const useNeural = $('chkUseNeuralCtc')?.checked !== false;
+    const note = $('neuralStatusNote');
+    if (!useNeural) return Promise.resolve(false);
+    if (this.neuralRecognizer.ready) return Promise.resolve(true);
+    if (note) note.textContent = 'Loading local FP16 ONNX Worker…';
+    return this.neuralRecognizer.init({ loadLexicon: true }).then((ok) => {
+      if (!note) return ok;
+      if (ok && this.neuralRecognizer.meta) {
+        const m = this.neuralRecognizer.meta;
+        const lexK = this.neuralRecognizer.lexiconSize
+          ? `${(this.neuralRecognizer.lexiconSize / 1000).toFixed(1)}k words`
+          : 'greedy';
+        const bgK = this.neuralRecognizer.bigramSize
+          ? ` + ${(this.neuralRecognizer.bigramSize / 1000).toFixed(1)}k bigrams`
+          : '';
+        const featTag = m.inFeatures >= 11 ? '11ch shaft' : '8ch';
+        const mtTag = this.neuralRecognizer.crossOriginIsolated
+          ? `${this.neuralRecognizer.threads}T MT-WASM`
+          : 'WASM';
+        note.textContent = `Ready · ${m.sizeMB} MB (${featTag}, ${mtTag}) · ${lexK}${bgK}`;
+      } else {
+        note.textContent = 'Model not exported yet — using template fallback';
+      }
+      return ok;
+    });
+  }
+
+  /**
+   * Match processing buffer aspect ratio EXACTLY to ANY incoming video aspect ratio
+   * (4:3, 16:10, 16:9, vertical phone) -> 0.0% aspect squash!
+   */
+  syncProcessingDimensions(srcW, srcH, exact = false) {
+    if (!srcW || !srcH) return;
+    const aspect = srcW / srcH;
+    const targetW = exact
+      ? srcW
+      : aspect >= 1
+        ? 384
+        : Math.max(160, Math.round((320 * aspect) / 2) * 2);
+    const targetH = exact
+      ? srcH
+      : aspect >= 1
+        ? Math.max(120, Math.round((384 / aspect) / 2) * 2)
+        : 320;
+    if (targetW === this.procW && targetH === this.procH) return;
+
+    this.procW = targetW;
+    this.procH = targetH;
+    this.procCanvas.width = targetW;
+    this.procCanvas.height = targetH;
+    this.maskCanvas.width = targetW;
+    this.maskCanvas.height = targetH;
+    this.maskImgData = this.maskCtx.createImageData(targetW, targetH);
+    this.vision.resize(targetW, targetH);
+  }
+
+  updateCalibrationStatusUI() {
+    const cal = this.kinematics.calibration;
+    if (cal.isCalibrated) {
+      const m = cal.model;
+      $('calibMatrixStatus').textContent = `Calibrated · L=${Math.round(m.leverNorm * 320)}px · Lift ${m.liftThresholdPx}px`;
+      $('btnResetGuidedCalib').classList.remove('hidden');
+    } else {
+      $('calibMatrixStatus').textContent = 'Not calibrated';
+      $('btnResetGuidedCalib').classList.add('hidden');
+    }
+  }
+
+  updateAngleUI({ deg, yGain, verticalSignalPct, quality }) {
+    $('rngCameraAngle').value = String(deg);
+    $('valCameraAngle').textContent = `${deg}° · ${verticalSignalPct}% vertical`;
+    $('rngYGain').value = String(yGain);
+    $('valYGain').textContent = `${yGain.toFixed(2)}×`;
+    const advice =
+      quality === 'Optimal'
+        ? `Optimal angle (${verticalSignalPct}% vertical stroke signal) — vertical stretch set to ${yGain.toFixed(2)}×.`
+        : quality === 'Good'
+          ? `Good angle (${verticalSignalPct}% vertical signal) — auto-sets vertical stretch to ${yGain.toFixed(2)}×. Tilting closer to 55°–65° improves legibility further.`
+          : `Too flat (${verticalSignalPct}% vertical signal) — up/down strokes shrink into depth. Prop your notebook up or raise the camera toward 45°–60°.`;
+    $('angleAdvice').textContent = advice;
+  }
+
+  updateActionButtons(force = false) {
+    const hasWriting = this.kinematics.hasAnyWriting();
+    if (!force && hasWriting === this.lastHasWriting) return;
+    this.lastHasWriting = hasWriting;
+    $('btnClear').disabled = !hasWriting;
+    $('btnReadPassage').disabled = !hasWriting;
+    $('btnCopySheet').disabled = !hasWriting;
+    $('btnDownloadSheet').disabled = !hasWriting;
+  }
+
+  bindEvents() {
+    // Theme toggle
+    $('btnThemeToggle').addEventListener('click', () => {
+      const next = document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+      this.applyTheme(next, true);
+    });
+
+    // Source switch
+    $('btnSourceWebcam').addEventListener('click', () => this.switchSource('webcam'));
+    $('btnSourceClip').addEventListener('click', () => this.switchSource('clip'));
+    $('btnSourceSim').addEventListener('click', () => this.switchSource('simulator'));
+
+    // Clip controls
+    $('btnSaveClip').addEventListener('click', () => this.toggleRawClipRecording());
+    $('selSavedClip').addEventListener('change', (e) => {
+      if (e.target.value) this.loadClipUrl(e.target.value);
+    });
+    $('inpClipFile').addEventListener('change', (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      if (this.clipObjectUrl) URL.revokeObjectURL(this.clipObjectUrl);
+      this.clipObjectUrl = URL.createObjectURL(file);
+      this.loadClipUrl(this.clipObjectUrl, file.name);
+    });
+    $('btnClipPlayPause').addEventListener('click', () => this.toggleClipPlayback());
+    $('btnClipRestart').addEventListener('click', () => {
+      this.kinematics.insertBreak();
+      this.clipVideo.currentTime = 0;
+      this.clipVideo.play().catch(() => {});
+      $('btnClipPlayPause').textContent = 'Pause';
+    });
+    this.clipVideo.addEventListener('seeking', () => {
+      this.kinematics.insertBreak();
+      this.lastVideoMediaTime = -1;
+      this.lensDirty = true;
+    });
+    $('chkClipLoop').addEventListener('change', (e) => {
+      this.clipVideo.loop = e.target.checked;
+    });
+
+    // Drawer open / close with inert + focus restoration
+    $('btnOpenDrawer').addEventListener('click', () => this.setDrawer(true));
+    $('btnCloseDrawer').addEventListener('click', () => this.setDrawer(false));
+    $('drawerBackdrop').addEventListener('click', () => this.setDrawer(false));
+
+    document.querySelectorAll('[data-dtab]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('[data-dtab]').forEach((b) => {
+          b.classList.remove('active');
+          b.setAttribute('aria-selected', 'false');
+        });
+        document.querySelectorAll('.dtab-pane').forEach((p) => p.classList.remove('active'));
+        btn.classList.add('active');
+        btn.setAttribute('aria-selected', 'true');
+        $(`dtab-${btn.dataset.dtab}`).classList.add('active');
+      });
+    });
+
+    // Camera / Simulator triggers
+    $('btnStartCamera').addEventListener('click', () => this.toggleActiveSource());
+    $('btnEmptyStartCam').addEventListener('click', () => {
+      this.switchSource('webcam');
+      this.startWebcam();
+    });
+    $('btnEmptyStartSim').addEventListener('click', () => {
+      this.switchSource('simulator');
+      this.runSimulatedPassage();
+    });
+
+    $('btnSimRun').addEventListener('click', () => this.runSimulatedPassage());
+    document.querySelectorAll('[data-sim-passage]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        $('simPassageInput').value = btn.dataset.simPassage;
+        this.runSimulatedPassage();
+      });
+    });
+
+    // Core actions
+    $('btnCalibrate').addEventListener('click', () => this.startCalibration());
+    $('btnUnlockTarget').addEventListener('click', () => {
+      this.directHd.unlock();
+      this.vision.unlockTarget();
+      this.updateLockUI();
+      this.showToast('Target unlocked');
+    });
+    $('btnRecord').addEventListener('click', () => this.toggleRecording());
+    $('btnNewLine').addEventListener('click', () => {
+      this.kinematics.startNewLine();
+      this.updateLineCounter();
+      this.renderPassageCanvas();
+      this.showToast(`Started Line ${String(this.kinematics.lines.length).padStart(2, '0')}`);
+    });
+    $('btnClear').addEventListener('click', () => this.clearPassage());
+
+    // Read & Export
+    $('btnReadPassage').addEventListener('click', () => this.readPassage());
+    $('btnCopySheet').addEventListener('click', () => this.copySheetToClipboard());
+    $('btnDownloadSheet').addEventListener('click', () => this.downloadSheet());
+
+    // Passage Sheet view mode
+    document.querySelectorAll('[data-view]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('[data-view]').forEach((b) => b.classList.remove('active'));
+        btn.classList.add('active');
+        this.traceView = btn.dataset.view;
+        this.renderPassageCanvas();
+      });
+    });
+    $('chkAirTrails').addEventListener('change', (e) => {
+      this.showAirTrails = e.target.checked;
+      this.renderPassageCanvas();
+    });
+
+    // Touch-safe horizon dragging + Click-to-Lock on #opticalCanvas
+    const updateHorizonFromEvent = (clientY) => {
+      const rect = this.opticalCanvas.getBoundingClientRect();
+      const ratio = Math.max(0.25, Math.min(0.98, (clientY - rect.top) / rect.height));
+      this.vision.setConfig({ blindfoldRatio: ratio });
+      this.lensDirty = true;
+      const pct = Math.round(ratio * 100);
+      $('rngBlindfold').value = String(pct);
+      $('valBlindfold').textContent = `${pct}%`;
+    };
+
+    const isNearHorizon = (e) => {
+      const rect = this.opticalCanvas.getBoundingClientRect();
+      const horizonClientY = rect.top + this.vision.config.blindfoldRatio * rect.height;
+      const tol = e.pointerType === 'touch' ? 28 : 16;
+      return Math.abs(e.clientY - horizonClientY) <= tol;
+    };
+
+    this.opticalCanvas.addEventListener('pointerdown', (e) => {
+      if (!this.running) return;
+      e.preventDefault();
+      const rect = this.opticalCanvas.getBoundingClientRect();
+      if (isNearHorizon(e)) {
+        this.draggingHorizon = true;
+        this.opticalCanvas.setPointerCapture(e.pointerId);
+        updateHorizonFromEvent(e.clientY);
+        return;
+      }
+      const normX = (e.clientX - rect.left) / rect.width;
+      const normY = (e.clientY - rect.top) / rect.height;
+      if (normY < this.vision.config.blindfoldRatio - 0.01) {
+        const hdSampler = this.getActiveHdSampler();
+        const directLock = this.directHd.lockAt(normX, normY, this.vision.config.blindfoldRatio, hdSampler);
+        if (directLock) {
+          this.vision.unlockTarget();
+          this.lensDirty = true;
+          this.updateLockUI();
+          this.showToast('Locked onto pen top — room background ignored');
+        } else {
+          this.vision.lockTargetAtNormalized(normX, normY);
+          this.updateLockUI();
+          this.showToast('Locked onto pen top');
+        }
+      }
+    });
+
+    this.opticalCanvas.addEventListener('pointermove', (e) => {
+      if (this.draggingHorizon) {
+        e.preventDefault();
+        updateHorizonFromEvent(e.clientY);
+        return;
+      }
+      if (!this.running || e.pointerType === 'touch') return;
+      const rect = this.opticalCanvas.getBoundingClientRect();
+      if (isNearHorizon(e)) {
+        this.opticalCanvas.style.cursor = 'ns-resize';
+      } else if ((e.clientY - rect.top) / rect.height < this.vision.config.blindfoldRatio) {
+        this.opticalCanvas.style.cursor = 'crosshair';
+      } else {
+        this.opticalCanvas.style.cursor = 'default';
+      }
+    });
+
+    this.opticalCanvas.addEventListener('pointerup', () => {
+      this.draggingHorizon = false;
+    });
+    this.opticalCanvas.addEventListener('pointercancel', () => {
+      this.draggingHorizon = false;
+    });
+
+    // Settings Controls
+    $('selCameraDevice').addEventListener('change', (e) => {
+      this.selectedDeviceId = e.target.value;
+      if (this.source === 'webcam' && this.running) {
+        this.stopCurrentSource();
+        this.startWebcam();
+      }
+    });
+    $('rngCameraAngle').addEventListener('input', (e) => {
+      const info = this.kinematics.setCameraElevationDeg(Number(e.target.value));
+      this.updateAngleUI(info);
+    });
+    $('chkHdRansac').addEventListener('change', (e) => {
+      this.vision.setConfig({ enableHdRansac: e.target.checked });
+    });
+    $('selVisionMode').addEventListener('change', (e) => {
+      this.vision.setConfig({ mode: e.target.value });
+    });
+    $('rngSensitivity').addEventListener('input', (e) => {
+      const v = Number(e.target.value);
+      $('valSensitivity').textContent = String(v);
+      this.vision.setConfig({ sensitivity: v });
+    });
+    $('rngBlindfold').addEventListener('input', (e) => {
+      const pct = Number(e.target.value);
+      $('valBlindfold').textContent = `${pct}%`;
+      this.vision.setConfig({ blindfoldRatio: pct / 100 });
+    });
+    $('rngSmoothing').addEventListener('input', (e) => {
+      const pct = Number(e.target.value);
+      $('valSmoothing').textContent = `${pct}%`;
+      this.vision.setConfig({ smoothing: pct / 100 });
+      this.directHd.setSmoothing(pct / 100);
+    });
+    $('chkShowMask').addEventListener('change', (e) => {
+      this.showMask = e.target.checked;
+    });
+    $('chkShowLever').addEventListener('change', (e) => {
+      this.showLever = e.target.checked;
+    });
+    $('chkTimeColor').addEventListener('change', (e) => {
+      this.colorByTime = e.target.checked;
+      this.renderPassageCanvas();
+    });
+    $('rngLever').addEventListener('input', (e) => {
+      const v = Number(e.target.value);
+      $('valLever').textContent = `${v} px`;
+      this.kinematics.setConfig({ leverLengthPx: v });
+    });
+    $('rngYGain').addEventListener('input', (e) => {
+      const v = Number(e.target.value);
+      $('valYGain').textContent = `${v.toFixed(2)}×`;
+      this.kinematics.setConfig({ yGain: v });
+    });
+    $('chkMirrorX').addEventListener('change', (e) => {
+      this.kinematics.setConfig({ mirrorX: e.target.checked });
+    });
+    $('chkInvertY').addEventListener('change', (e) => {
+      this.kinematics.setConfig({ invertY: e.target.checked });
+    });
+    $('chkAutoWrap').addEventListener('change', (e) => {
+      this.kinematics.setConfig({ autoLineWrap: e.target.checked });
+    });
+    $('chkDeskew').addEventListener('change', (e) => {
+      this.kinematics.setConfig({ deskewLines: e.target.checked });
+      this.renderPassageCanvas();
+    });
+    $('selPenUpMode').addEventListener('change', (e) => {
+      this.kinematics.setConfig({ penUpMode: e.target.value });
+      this.renderPassageCanvas();
+    });
+    $('rngLiftThresh').addEventListener('input', (e) => {
+      const v = Number(e.target.value);
+      $('valLiftThresh').textContent = `${v.toFixed(1)} px`;
+      this.kinematics.setConfig({ liftThresholdPx: v });
+    });
+
+    // Scale- & translation-invariant 4-step calibration wizard
+    const GUIDED_PROMPTS = [
+      'Step 1/4: Draw a horizontal line left -> right (anywhere on paper)',
+      'Step 2/4: Draw a vertical line top -> bottom (same length)',
+      'Step 3/4: Plant your wrist still and draw 3 small circles with ONLY your fingers',
+      'Step 4/4: Tap paper, lift pen ~1 cm, and tap paper again',
+    ];
+    $('btnStartGuidedCalib').addEventListener('click', () => {
+      if (!this.running) {
+        this.showToast('Start your camera (and lock onto your pen top) first.');
+        return;
+      }
+      this.guidedCalib = {
+        active: true,
+        capturing: false,
+        step: 0,
+        horizSamples: [],
+        vertSamples: [],
+        fingerSamples: [],
+        liftSamples: [],
+      };
+      $('guidedCalibBox').classList.remove('hidden');
+      $('guidedCalibPrompt').textContent = GUIDED_PROMPTS[0];
+      $('btnGuidedAction').textContent = 'Start Step 1';
+    });
+    $('btnGuidedCancel').addEventListener('click', () => {
+      this.guidedCalib.active = false;
+      this.guidedCalib.capturing = false;
+      this.kinematics.stopCalibrationCapture();
+      $('guidedCalibBox').classList.add('hidden');
+    });
+    $('btnGuidedAction').addEventListener('click', () => {
+      const g = this.guidedCalib;
+      if (!g.active) return;
+      if (!g.capturing) {
+        g.capturing = true;
+        this.kinematics.startCalibrationCapture();
+        $('btnGuidedAction').textContent = 'Finish Step';
+        this.showToast('Recording calibration step… click Finish Step when done');
+      } else {
+        g.capturing = false;
+        const captured = this.kinematics.stopCalibrationCapture();
+        if (g.step === 0) g.horizSamples = captured;
+        else if (g.step === 1) g.vertSamples = captured;
+        else if (g.step === 2) g.fingerSamples = captured;
+        else g.liftSamples = captured;
+
+        if (g.step < 3) {
+          g.step++;
+          $('guidedCalibPrompt').textContent = GUIDED_PROMPTS[g.step];
+          $('btnGuidedAction').textContent = `Start Step ${g.step + 1}`;
+        } else {
+          const fit = this.kinematics.calibration.fitFromGuidedSteps(g);
+          g.active = false;
+          $('guidedCalibBox').classList.add('hidden');
+          if (fit) {
+            const calLeverPx = Math.max(0, Math.min(220, Math.round((fit.leverNorm || 0) * 320)));
+            this.kinematics.setConfig({
+              liftThresholdPx: fit.liftThresholdPx,
+              leverLengthPx: calLeverPx,
+            });
+            $('rngLiftThresh').value = String(fit.liftThresholdPx);
+            $('valLiftThresh').textContent = `${fit.liftThresholdPx.toFixed(1)} px`;
+            $('rngLever').value = String(calLeverPx);
+            $('valLever').textContent = `${calLeverPx} px`;
+            this.kinematics.invalidateCache();
+            this.updateCalibrationStatusUI();
+            this.showToast(`Calibrated! L=${calLeverPx}px · Stretch ${fit.aspectStretch}× · Lift ${fit.liftThresholdPx}px`);
+            this.renderPassageCanvas();
+          } else {
+            this.showToast('Not enough distinct pen movement — lock onto pen top and retry.');
+          }
+        }
+      }
+    });
+    $('btnResetGuidedCalib').addEventListener('click', () => {
+      this.kinematics.calibration.reset();
+      this.kinematics.invalidateCache();
+      this.updateCalibrationStatusUI();
+      this.renderPassageCanvas();
+      this.showToast('Desk calibration reset');
+    });
+
+    // Personal Fine-Tuning Deck
+    $('btnFtNextPrompt')?.addEventListener('click', () => {
+      this.ftPromptIdx = (this.ftPromptIdx + 1) % PERSONAL_FT_PROMPTS.length;
+      $('inpFtPrompt').value = PERSONAL_FT_PROMPTS[this.ftPromptIdx];
+      $('ftPromptIndex').textContent = `Prompt ${this.ftPromptIdx + 1} / ${PERSONAL_FT_PROMPTS.length}`;
+    });
+    $('btnFtSaveSample')?.addEventListener('click', () => this.savePersonalTrainingSample());
+
+    // Trainer & Log
+    $('chkUseNeuralCtc')?.addEventListener('change', (e) => {
+      if (!e.target.checked) {
+        this.neuralRecognizer.dispose();
+        const note = $('neuralStatusNote');
+        if (note) note.textContent = 'Disabled (Worker unloaded to save RAM)';
+      } else {
+        this.ensureNeuralReady();
+      }
+    });
+    $('chkUseLexicon').addEventListener('change', (e) => {
+      this.recognizer.useLexicon = e.target.checked;
+      this.neuralRecognizer.useLexicon = e.target.checked;
+    });
+    $('btnTrainSave').addEventListener('click', () => {
+      const label = $('inpTrainLabel').value.trim();
+      const strokes = this.kinematics.getAllStrokes('projected');
+      if (!label) return this.showToast('Enter a letter label first.');
+      if (strokes.length === 0) return this.showToast('Record a letter first.');
+      if (this.recognizer.addCustomTemplate(label, strokes)) {
+        $('inpTrainLabel').value = '';
+        this.renderCustomTemplates();
+        this.showToast(`Saved "${label.toUpperCase()}"`);
+      }
+    });
+    $('btnClearTemplates').addEventListener('click', () => {
+      this.recognizer.clearCustomTemplates();
+      this.renderCustomTemplates();
+      this.showToast('Saved letters cleared');
+    });
+    $('btnToggleTruth').addEventListener('click', () => {
+      const inp = $('secretTruthInput');
+      const hidden = inp.type === 'password';
+      inp.type = hidden ? 'text' : 'password';
+      $('btnToggleTruth').textContent = hidden ? 'Hide' : 'Show';
+    });
+    $('btnLogTrial').addEventListener('click', () => this.logCurrentTrial());
+    $('btnExportCsv').addEventListener('click', () => this.exportCsv());
+    $('btnClearLog').addEventListener('click', () => {
+      this.logger.clearAll();
+      this.renderExperimentLog();
+      this.showToast('Log cleared');
+    });
+
+    // Keyboard shortcuts (ignore Cmd/Ctrl/Alt combos AND key-hold auto-repeats!)
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && this.drawerOpen) {
+        this.setDrawer(false);
+        return;
+      }
+      if (e.repeat || e.metaKey || e.ctrlKey || e.altKey) return;
+      const tag = document.activeElement?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+
+      if (e.code === 'Space' && this.kinematics.config.penUpMode === 'spacebar') {
+        e.preventDefault();
+        this.kinematics.spacebarDown = true;
+      } else if (e.key === 'Enter' && this.kinematics.recording) {
+        e.preventDefault();
+        this.kinematics.startNewLine();
+        this.updateLineCounter();
+        this.renderPassageCanvas();
+      } else if (e.key === 'r' || e.key === 'R') {
+        if (!$('btnRecord').disabled) this.toggleRecording();
+      } else if (e.key === 'c' || e.key === 'C') {
+        if (!$('btnClear').disabled) this.clearPassage();
+      } else if (e.key === 'd' || e.key === 'D') {
+        if (!$('btnReadPassage').disabled) this.readPassage();
+      } else if (e.key === 'u' || e.key === 'U') {
+        if (this.directHd.active || this.vision.targetLock.active) {
+          this.directHd.unlock();
+          this.vision.unlockTarget();
+          this.lensDirty = true;
+          this.updateLockUI();
+          this.showToast('Target unlocked');
+        }
+      }
+    });
+
+    window.addEventListener('keyup', (e) => {
+      if (e.code === 'Space') this.kinematics.spacebarDown = false;
+    });
+  }
+
+  /**
+   * Accessible Drawer Open/Close:
+   * - Closed drawer has `inert` + `display: none` (never steals Tab focus, never widens phone page!)
+   * - Opening mounts it, removes `inert`, and moves focus cleanly inside.
+   * - Closing restores `inert` and returns focus to the Settings trigger button.
+   */
+  setDrawer(open) {
+    this.drawerOpen = open;
+    const drawer = $('labDrawer');
+    const backdrop = $('drawerBackdrop');
+    $('btnOpenDrawer').setAttribute('aria-expanded', String(open));
+    drawer.setAttribute('aria-hidden', String(!open));
+
+    if (open) {
+      this.lastFocusedBeforeDrawer = document.activeElement;
+      drawer.removeAttribute('inert');
+      drawer.classList.add('mounted');
+      backdrop.classList.remove('hidden');
+      requestAnimationFrame(() => {
+        backdrop.classList.add('open');
+        drawer.classList.add('open');
+        $('btnCloseDrawer').focus();
+      });
+    } else {
+      drawer.setAttribute('inert', '');
+      backdrop.classList.remove('open');
+      drawer.classList.remove('open');
+      setTimeout(() => {
+        if (!this.drawerOpen) {
+          backdrop.classList.add('hidden');
+          drawer.classList.remove('mounted');
+        }
+      }, 220);
+      if (this.lastFocusedBeforeDrawer && typeof this.lastFocusedBeforeDrawer.focus === 'function') {
+        this.lastFocusedBeforeDrawer.focus();
+      } else {
+        $('btnOpenDrawer').focus();
+      }
+    }
+  }
+
+  switchSource(nextSource) {
+    if (this.source === nextSource && this.running) return;
+    this.stopCurrentSource();
+    this.source = nextSource;
+
+    $('btnSourceWebcam').classList.toggle('active', nextSource === 'webcam');
+    $('btnSourceClip').classList.toggle('active', nextSource === 'clip');
+    $('btnSourceSim').classList.toggle('active', nextSource === 'simulator');
+    this.simControls.classList.toggle('hidden', nextSource !== 'simulator');
+    this.clipControls.classList.toggle('hidden', nextSource !== 'clip');
+    $('btnSaveClip').classList.toggle('hidden', nextSource !== 'webcam');
+
+    if (nextSource === 'simulator') {
+      $('chkMirrorX').checked = false;
+      this.kinematics.setConfig({
+        mirrorX: false,
+        leverLengthPx: 115,
+        yGain: 1.15,
+        liftThresholdPx: 18.5,
+        penUpMode: 'auto-lift',
+        autoLineWrap: true,
+        deskewLines: true,
+      });
+      $('selPenUpMode').value = 'auto-lift';
+      $('rngLever').value = '115';
+      $('valLever').textContent = '115 px';
+      $('rngYGain').value = '1.15';
+      $('valYGain').textContent = '1.15×';
+      $('rngLiftThresh').value = '18.5';
+      $('valLiftThresh').textContent = '18.5 px';
+      $('btnStartCamera').textContent = 'Run Demo';
+    } else if (nextSource === 'clip') {
+      $('chkMirrorX').checked = true;
+      this.vision.setConfig({ blindfoldRatio: 0.90 });
+      $('rngBlindfold').value = '90';
+      $('valBlindfold').textContent = '90%';
+      const info = this.kinematics.setCameraElevationDeg(Number($('rngCameraAngle').value) || 45);
+      this.updateAngleUI(info);
+      const lift = this.kinematics.calibration.model?.liftThresholdPx ?? 3.5;
+      this.kinematics.setConfig({ mirrorX: true, leverLengthPx: 48, penUpMode: 'hmm', liftThresholdPx: lift });
+      $('selPenUpMode').value = 'hmm';
+      $('rngLiftThresh').value = String(lift);
+      $('valLiftThresh').textContent = `${lift.toFixed(1)} px`;
+      $('rngLever').value = '48';
+      $('valLever').textContent = '48 px';
+      $('btnStartCamera').textContent = 'Play Clip';
+      this.refreshSavedClips(true);
+    } else {
+      $('chkMirrorX').checked = true;
+      this.vision.setConfig({ blindfoldRatio: 0.90 });
+      $('rngBlindfold').value = '90';
+      $('valBlindfold').textContent = '90%';
+      const info = this.kinematics.setCameraElevationDeg(Number($('rngCameraAngle').value) || 45);
+      this.updateAngleUI(info);
+      const lift = this.kinematics.calibration.model?.liftThresholdPx ?? 3.5;
+      this.kinematics.setConfig({ mirrorX: true, leverLengthPx: 48, penUpMode: 'hmm', liftThresholdPx: lift });
+      $('selPenUpMode').value = 'hmm';
+      $('rngLiftThresh').value = String(lift);
+      $('valLiftThresh').textContent = `${lift.toFixed(1)} px`;
+      $('rngLever').value = '48';
+      $('valLever').textContent = '48 px';
+      $('btnStartCamera').textContent = 'Start Webcam';
+    }
+  }
+
+  toggleActiveSource() {
+    if (this.source === 'simulator') {
+      this.runSimulatedPassage();
+    } else if (this.source === 'clip') {
+      if (this.running) {
+        this.toggleClipPlayback();
+      } else {
+        const selVal = $('selSavedClip').value;
+        if (selVal) this.loadClipUrl(selVal);
+        else this.showToast('Record a clip in Webcam mode or click Load Video.');
+      }
+    } else if (this.running) {
+      this.stopCurrentSource();
+    } else {
+      this.startWebcam();
+    }
+  }
+
+  updateLockUI() {
+    const locked = this.directHd.active || this.vision.targetLock.active;
+    $('btnUnlockTarget').classList.toggle('hidden', !locked);
+    $('lensHint').textContent = locked
+      ? 'Pen locked · Click pen again to re-lock'
+      : 'Click pen top to lock · Drag line to block paper';
+  }
+
+  getActiveHdSampler() {
+    if (this.source === 'webcam') return (req) => this.sampleVideoHdPatch(this.video, req);
+    if (this.source === 'clip') return (req) => this.sampleVideoHdPatch(this.clipVideo, req);
+    return (req) => this.simulator.sampleHdPatch(req);
+  }
+
+  stopCurrentSource() {
+    this.stopRawClipRecording(false);
+    this.cameraStartToken++; // Cancels any in-flight getUserMedia() stream!
+    this.running = false;
+    this.loopToken++; // Immediately cancels any pending rAF / rVFC loop!
+    this.lastVideoMediaTime = -1;
+    this.directHd.unlock();
+    this.vision.unlockTarget();
+    this.updateLockUI();
+    this.kinematics.stopRecording();
+    this.updateRecordState();
+    if (this.stream) {
+      this.stream.getTracks().forEach((t) => t.stop());
+      this.stream = null;
+    }
+    this.video.srcObject = null;
+    this.clipVideo.pause();
+    this.cameraEmptyOverlay.classList.remove('hidden');
+    this.calibOverlay.classList.add('hidden');
+    $('btnCalibrate').disabled = true;
+    $('btnSaveClip').disabled = true;
+    $('btnRecord').disabled = true;
+    $('btnNewLine').disabled = true;
+    $('btnStartCamera').textContent =
+      this.source === 'simulator' ? 'Run Demo' : this.source === 'clip' ? 'Play Clip' : 'Start Webcam';
+    $('quietTelemetry').textContent = 'Paper blocked · Ready';
+    this.setStatus('Ready', '');
+  }
+
+  async refreshSavedClips(autoLoadFirst = false) {
+    try {
+      const res = await fetch('/api/clips', { headers: API_HEADERS });
+      const data = await res.json();
+      const sel = $('selSavedClip');
+      const prev = sel.value;
+      if (!data.ok || !data.clips || data.clips.length === 0) {
+        sel.innerHTML = '<option value="">No saved clips yet — record one in Webcam mode</option>';
+        return;
+      }
+      sel.innerHTML = '';
+      for (const c of data.clips) {
+        const opt = document.createElement('option');
+        opt.value = c.url;
+        const mb = (c.sizeBytes / (1024 * 1024)).toFixed(1);
+        opt.textContent = `${c.name} (${mb} MB)`;
+        sel.appendChild(opt);
+      }
+      if (prev && data.clips.some((c) => c.url === prev)) sel.value = prev;
+      if (autoLoadFirst && sel.value) this.loadClipUrl(sel.value);
+    } catch {
+      // Ignore offline fetch
+    }
+  }
+
+  async loadClipUrl(url, displayName = '') {
+    try {
+      this.clipVideo.src = url;
+      this.clipVideo.loop = $('chkClipLoop').checked;
+      await this.clipVideo.play();
+
+      this.syncProcessingDimensions(this.clipVideo.videoWidth, this.clipVideo.videoHeight);
+      this.cameraEmptyOverlay.classList.add('hidden');
+      $('btnCalibrate').disabled = false;
+      $('btnRecord').disabled = false;
+      $('btnNewLine').disabled = false;
+      $('btnClipPlayPause').disabled = false;
+      $('btnClipRestart').disabled = false;
+      $('btnClipPlayPause').textContent = 'Pause';
+      $('btnStartCamera').textContent = 'Pause Clip';
+
+      this.resizeOpticalCanvas();
+      this.setStatus('Clip playing', 'ready');
+      this.showToast(`Loaded ${displayName || 'saved clip'} — click your pen top to lock`);
+      this.ensureNeuralReady();
+
+      this.startFrameLoop();
+    } catch (err) {
+      this.showToast(`Could not play clip: ${err.message}`);
+    }
+  }
+
+  toggleClipPlayback() {
+    if (!this.clipVideo.src) return;
+    if (this.clipVideo.paused) {
+      this.clipVideo.play().catch(() => {});
+      $('btnClipPlayPause').textContent = 'Pause';
+      $('btnStartCamera').textContent = 'Pause Clip';
+    } else {
+      this.clipVideo.pause();
+      $('btnClipPlayPause').textContent = 'Play';
+      $('btnStartCamera').textContent = 'Play Clip';
+    }
+  }
+
+  toggleRawClipRecording() {
+    if (this.mediaRecorder && this.mediaRecorder.state === 'recording') {
+      this.stopRawClipRecording(true);
+      return;
+    }
+    if (!this.stream) return this.showToast('Start your webcam first.');
+
+    const mimeCandidates = ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm', 'video/mp4'];
+    const mimeType = mimeCandidates.find((m) => window.MediaRecorder?.isTypeSupported?.(m)) || '';
+
+    try {
+      this.clipChunks = [];
+      this.mediaRecorder = new MediaRecorder(this.stream, mimeType ? { mimeType } : undefined);
+      this.mediaRecorder.ondataavailable = (e) => {
+        if (e.data && e.data.size > 0) this.clipChunks.push(e.data);
+      };
+      this.mediaRecorder.onstop = async () => {
+        clearInterval(this.clipRecTimer);
+        const btn = $('btnSaveClip');
+        btn.classList.remove('btn-saving-clip');
+        btn.textContent = 'Save Clip';
+        const shouldDiscard = this.discardNextClip;
+        this.discardNextClip = false;
+        if (shouldDiscard || this.clipChunks.length === 0) {
+          this.clipChunks = [];
+          return;
+        }
+
+        const blob = new Blob(this.clipChunks, { type: mimeType || 'video/webm' });
+        this.clipChunks = [];
+        try {
+          btn.disabled = true;
+          btn.textContent = 'Saving…';
+          const res = await fetch('/api/clips', {
+            method: 'POST',
+            headers: {
+              'Content-Type': blob.type || 'video/webm',
+              ...API_HEADERS,
+            },
+            body: blob,
+          });
+          const data = await res.json();
+          if (!res.ok || !data.ok) throw new Error(data.error || 'Upload failed');
+          this.showToast(`Saved ${data.name}`);
+        } catch (err) {
+          this.showToast(`Could not save clip: ${err.message}`);
+        } finally {
+          btn.disabled = !this.stream;
+          btn.textContent = 'Save Clip';
+        }
+      };
+
+      this.mediaRecorder.start(250);
+      this.clipRecStartMs = performance.now();
+      const btn = $('btnSaveClip');
+      btn.classList.add('btn-saving-clip');
+      btn.textContent = 'Stop 0s';
+      this.showToast('Recording raw clip (max 30s)');
+
+      this.clipRecTimer = setInterval(() => {
+        const sec = Math.floor((performance.now() - this.clipRecStartMs) / 1000);
+        btn.textContent = `Stop ${sec}s`;
+        if (sec >= 30) this.stopRawClipRecording(true);
+      }, 300);
+    } catch (err) {
+      this.showToast(`Clip recording unavailable: ${err.message}`);
+    }
+  }
+
+  stopRawClipRecording(save = true) {
+    clearInterval(this.clipRecTimer);
+    if (this.mediaRecorder && this.mediaRecorder.state === 'recording') {
+      this.discardNextClip = !save;
+      if (!save) this.clipChunks = [];
+      this.mediaRecorder.stop();
+    }
+  }
+
+  async refreshCameraList() {
+    if (!navigator.mediaDevices?.enumerateDevices) return;
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const cams = devices.filter((d) => d.kind === 'videoinput');
+      const sel = $('selCameraDevice');
+      const prev = this.selectedDeviceId;
+      sel.innerHTML = '<option value="">Default Webcam (HD 720p)</option>';
+      cams.forEach((cam, idx) => {
+        const opt = document.createElement('option');
+        opt.value = cam.deviceId;
+        opt.textContent = cam.label || `Camera ${idx + 1}`;
+        sel.appendChild(opt);
+      });
+      if (prev) sel.value = prev;
+    } catch {
+      // Ignore enumeration errors
+    }
+  }
+
+  async startWebcam() {
+    this.stopCurrentSource();
+    const myCamToken = ++this.cameraStartToken;
+    try {
+      this.setStatus('Starting camera…', '');
+      const videoConstraints = {
+        width: { ideal: 1280 },
+        height: { ideal: 720 },
+        frameRate: { ideal: 60 },
+      };
+      if (this.selectedDeviceId) videoConstraints.deviceId = { exact: this.selectedDeviceId };
+      else videoConstraints.facingMode = 'user';
+
+      const newStream = await navigator.mediaDevices.getUserMedia({ video: videoConstraints, audio: false });
+      // Guard against double-click or source-switch while getUserMedia was pending!
+      if (myCamToken !== this.cameraStartToken) {
+        newStream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+      this.stream = newStream;
+      this.video.srcObject = this.stream;
+      await this.video.play();
+      if (myCamToken !== this.cameraStartToken) {
+        this.stopCurrentSource();
+        return;
+      }
+      await this.refreshCameraList();
+
+      this.syncProcessingDimensions(this.video.videoWidth, this.video.videoHeight);
+      this.resizeOpticalCanvas();
+      this.cameraEmptyOverlay.classList.add('hidden');
+      $('btnCalibrate').disabled = false;
+      $('btnSaveClip').disabled = false;
+      $('btnRecord').disabled = false;
+      $('btnNewLine').disabled = false;
+      $('btnStartCamera').textContent = 'Stop Camera';
+      this.setStatus('Camera live', 'ready');
+      this.showToast('Click directly on your pen top to lock tracking');
+      this.ensureNeuralReady();
+      this.startFrameLoop();
+    } catch (err) {
+      this.setStatus('Camera blocked', '');
+      this.showToast(`Could not open webcam: ${err.message}`);
+    }
+  }
+
+  sampleVideoHdPatch(videoEl, { normX, normY, normW, normH, blindfoldRatio, maxW, maxH }) {
+    const hdW = videoEl.videoWidth;
+    const hdH = videoEl.videoHeight;
+    if (!hdW || !hdH || videoEl.readyState < 2) return null;
+
+    const blindfoldHdY = Math.floor(blindfoldRatio * hdH);
+    const srcX = Math.max(0, Math.floor(normX * hdW));
+    const srcY = Math.max(0, Math.floor(normY * hdH));
+    const srcX1 = Math.min(hdW, Math.ceil((normX + normW) * hdW));
+    const srcY1 = Math.min(blindfoldHdY, Math.ceil((normY + normH) * hdH));
+    const srcW = srcX1 - srcX;
+    const srcH = srcY1 - srcY;
+    if (srcW < 16 || srcH < 20) return null;
+
+    const scale = Math.min(1, maxW / srcW, maxH / srcH);
+    const pw = Math.max(16, Math.round(srcW * scale));
+    const ph = Math.max(20, Math.round(srcH * scale));
+
+    // Only grow hdPatchCanvas — never shrink! Eliminates 120×/sec backing-store reallocations.
+    if (pw > this.hdPatchCanvas.width) this.hdPatchCanvas.width = pw;
+    if (ph > this.hdPatchCanvas.height) this.hdPatchCanvas.height = ph;
+
+    this.hdPatchCtx.drawImage(videoEl, srcX, srcY, srcW, srcH, 0, 0, pw, ph);
+    return {
+      imageData: this.hdPatchCtx.getImageData(0, 0, pw, ph),
+      srcX,
+      srcY,
+      srcW,
+      srcH,
+      hdW,
+      hdH,
+    };
+  }
+
+  runSimulatedPassage() {
+    this.clearPassage();
+    this.syncProcessingDimensions(320, 240, true);
+    this.simulator.active = true;
+    this.simulator.phase = 'bg-blank';
+    this.simPendingWrite = true;
+    this.simAutoDecoded = false;
+
+    this.cameraEmptyOverlay.classList.add('hidden');
+    $('btnCalibrate').disabled = false;
+    $('btnRecord').disabled = false;
+    $('btnNewLine').disabled = false;
+    $('btnStartCamera').textContent = 'Restart Demo';
+
+    $('selVisionMode').value = 'bg-sub';
+    this.vision.setConfig({ mode: 'bg-sub', sensitivity: 18, blindfoldRatio: 0.58 });
+    $('rngSensitivity').value = '18';
+    $('valSensitivity').textContent = '18';
+    $('rngBlindfold').value = '58';
+    $('valBlindfold').textContent = '58%';
+
+    this.resizeOpticalCanvas();
+    this.ensureNeuralReady();
+    this.startCalibration(14);
+    this.startFrameLoop();
+  }
+
+  startCalibration(frames = 26) {
+    this.directHd.unlock();
+    this.vision.unlockTarget();
+    this.updateLockUI();
+    this.kinematics.stopRecording();
+    this.updateRecordState();
+    this.vision.startBackgroundCalibration(frames);
+    this.calibOverlay.classList.remove('hidden');
+    this.calibFill.style.width = '0%';
+    this.setStatus('Calibrating…', 'ready');
+  }
+
+  toggleRecording() {
+    if (this.kinematics.recording) {
+      this.kinematics.stopRecording();
+      this.setStatus('Paused', 'ready');
+      this.renderPassageCanvas();
+    } else {
+      // Invalidate any in-flight Neon decode & clear stale results!
+      this.decodeToken++;
+      this.lastAiResult = null;
+      this.lastLocalResult = null;
+      this.kinematics.startRecording();
+      this.setStatus('Recording', 'recording');
+    }
+    this.updateRecordState();
+  }
+
+  updateRecordState() {
+    const rec = this.kinematics.recording;
+    $('btnRecord').classList.toggle('recording', rec);
+    $('recordBtnLabel').textContent = rec ? 'Stop' : 'Record';
+  }
+
+  updateLineCounter() {
+    const count = this.kinematics.lines.length;
+    $('lineCounter').textContent = count === 1 ? 'Line 01' : `${count} lines`;
+  }
+
+  clearPassage() {
+    this.decodeToken++; // Discard any in-flight Neon reply!
+    this.kinematics.clear();
+    this.lastLocalResult = null;
+    this.lastAiResult = null;
+    this.ftPromptIdx = 0;
+    this.updateLineCounter();
+    this.updateActionButtons();
+    $('transcriptSourceBadge').classList.add('hidden');
+    $('transcriptMeta').textContent = 'Waiting for writing';
+    $('transcriptSkeleton').classList.add('hidden');
+    $('transcriptOutput').classList.remove('hidden');
+    $('transcriptOutput').textContent = 'Record your pen movement and click Read with Neon to transcribe what you wrote.';
+    $('transcriptOutput').classList.add('transcript-placeholder');
+    $('transcriptSecondary').classList.add('hidden');
+    $('transcriptSecondary').textContent = '';
+    this.renderPassageCanvas();
+  }
+
+  setStatus(text, tone) {
+    this.statusLabel.textContent = text;
+    this.statusDot.className = tone ? `status-dot ${tone}` : 'status-dot';
+  }
+
+  startFrameLoop() {
+    this.running = true;
+    this.lastVideoMediaTime = -1;
+    const token = ++this.loopToken;
+    this.scheduleNextFrame(token);
+  }
+
+  scheduleNextFrame(token) {
+    if (!this.running || token !== this.loopToken) return;
+    const videoEl =
+      this.source === 'webcam' ? this.video : this.source === 'clip' ? this.clipVideo : null;
+
+    // Prefer requestVideoFrameCallback with TRUE capture timestamps (`captureTime` for webcam,
+    // `mediaTime * 1000` for clips) so display refresh jitter never corrupts frame dt!
+    if (videoEl && typeof videoEl.requestVideoFrameCallback === 'function' && !videoEl.paused) {
+      videoEl.requestVideoFrameCallback((now, metadata) => {
+        if (!this.running || token !== this.loopToken) return;
+        let captureMs = now;
+        if (this.source === 'clip' && typeof metadata?.mediaTime === 'number') {
+          captureMs = metadata.mediaTime * 1000;
+        } else if (typeof metadata?.captureTime === 'number' && metadata.captureTime > 0) {
+          captureMs = metadata.captureTime;
+        } else if (typeof metadata?.mediaTime === 'number' && metadata.mediaTime > 0) {
+          captureMs = metadata.mediaTime * 1000;
+        }
+        this.processLoopTick(captureMs, token, metadata?.mediaTime ?? null);
+      });
+    } else {
+      requestAnimationFrame((ts) => {
+        if (!this.running || token !== this.loopToken) return;
+        this.processLoopTick(ts, token, null);
+      });
+    }
+  }
+
+  processLoopTick(timestampMs, token, mediaTimeSec) {
+    try {
+      let imageData = null;
+      let hasNewVideoFrame = false;
+      let simState = null;
+
+      if (this.source === 'webcam') {
+        if (this.video.readyState >= 2) {
+          this.syncProcessingDimensions(this.video.videoWidth, this.video.videoHeight);
+          const vTime = mediaTimeSec ?? this.video.currentTime;
+          const isNewFrame = vTime !== this.lastVideoMediaTime;
+          if (isNewFrame || this.lastVideoMediaTime < 0) {
+            this.lastVideoMediaTime = vTime;
+            hasNewVideoFrame = true;
+            // Skip dead full-frame procCtx readback when Direct HD tracker is active (~14 MB/s saved!)
+            if (!this.directHd.active) {
+              this.procCtx.drawImage(this.video, 0, 0, this.procW, this.procH);
+              imageData = this.procCtx.getImageData(0, 0, this.procW, this.procH);
+            }
+          }
+        }
+      } else if (this.source === 'clip') {
+        if (this.clipVideo.readyState >= 2) {
+          this.syncProcessingDimensions(this.clipVideo.videoWidth, this.clipVideo.videoHeight);
+          const vTime = mediaTimeSec ?? this.clipVideo.currentTime;
+          // Detect clip loop or backward seek -> insert a clean gap so we NEVER draw a fake line across the sheet!
+          if (this.lastVideoMediaTime >= 0 && vTime < this.lastVideoMediaTime - 0.05) {
+            this.kinematics.insertBreak(timestampMs);
+          }
+          const feedTracker = vTime !== this.lastVideoMediaTime;
+          if (feedTracker) {
+            $('clipTimeMeta').textContent = `${this.clipVideo.currentTime.toFixed(1)}s`;
+            this.lastVideoMediaTime = vTime;
+            hasNewVideoFrame = true;
+            if (!this.directHd.active) {
+              this.procCtx.drawImage(this.clipVideo, 0, 0, this.procW, this.procH);
+              imageData = this.procCtx.getImageData(0, 0, this.procW, this.procH);
+            }
+          } else if (this.clipVideo.paused && this.lensDirty && this.lastTrackSnapshot) {
+            // While paused, only redraw optical lens when UI/horizon changed (saves 60fps idle CPU!)
+            this.lensDirty = false;
+            this.drawOpticalLens(null, this.lastTrackSnapshot.track, this.lastTrackSnapshot.kin);
+          }
+        }
+      } else {
+        const hidePen = this.vision.calibrating || this.simulator.phase === 'bg-blank';
+        const frame = this.simulator.renderFrame({
+          hidePen,
+          blindfoldRatio: this.vision.config.blindfoldRatio,
+        });
+        imageData = frame.imageData;
+        simState = frame.simState;
+        hasNewVideoFrame = Boolean(imageData);
+      }
+
+      if (hasNewVideoFrame) {
+        const hdSampler = this.getActiveHdSampler();
+        const track = this.directHd.active
+          ? this.directHd.trackFrame(timestampMs, this.vision.config.blindfoldRatio, hdSampler, this.procW, this.procH)
+          : this.vision.processFrame(imageData, timestampMs, hdSampler);
+
+        if (track.calibrating) {
+          const pct = Math.round(track.calibrationProgress * 100);
+          this.calibFill.style.width = `${pct}%`;
+          this.calibText.textContent = `Calibrating background (${pct}%) — keep pen out of view`;
+        } else if (!this.calibOverlay.classList.contains('hidden')) {
+          this.calibOverlay.classList.add('hidden');
+          if (this.source === 'simulator' && this.simPendingWrite) {
+            this.simPendingWrite = false;
+            const wrapped = this.simulator.loadPassage($('simPassageInput').value);
+            $('secretTruthInput').value = wrapped.replace(/\n/g, ' ');
+            this.kinematics.startRecording();
+            this.updateRecordState();
+            this.setStatus('Recording demo', 'recording');
+          } else {
+            this.setStatus('Ready to record', 'ready');
+            this.showToast('Background calibrated');
+          }
+        }
+
+        const kin = this.kinematics.ingestTracking(track, this.procW, this.procH, timestampMs);
+        this.lastTrackSnapshot = { track, kin };
+
+        if (kin.lineWrapped) {
+          this.updateLineCounter();
+          this.notebookScroll.scrollTop = this.notebookScroll.scrollHeight;
+        }
+
+        if (this.source === 'simulator' && simState?.done && !this.simAutoDecoded) {
+          this.simAutoDecoded = true;
+          this.kinematics.stopRecording();
+          this.updateRecordState();
+          this.setStatus('Demo complete', 'ready');
+          this.updateActionButtons();
+          this.renderPassageCanvas();
+          this.readPassage();
+        }
+
+        this.drawOpticalLens(imageData, track, kin);
+
+        const nowUi = performance.now();
+        if (nowUi - this.lastTelemetryMs >= 120) {
+          this.lastTelemetryMs = nowUi;
+          if (track.detected) {
+            const msStr = track.computeMs ? `${track.computeMs.toFixed(1)} ms` : '';
+            const lockText = track.targetLocked
+              ? `Locked ${track.confidence}%`
+              : `Tracking ${track.confidence}%`;
+            $('quietTelemetry').textContent = `Paper blocked · ${lockText}${msStr ? ` · ${msStr}` : ''}`;
+          } else if (!track.calibrating) {
+            $('quietTelemetry').textContent = track.targetLocked
+              ? 'Paper blocked · Return pen to circle'
+              : 'Paper blocked · Click pen top to lock';
+          }
+        }
+
+        // Throttle live passage canvas redraws (~15fps) while recording to keep frame times tiny on long passages!
+        if (this.kinematics.recording) {
+          this.updateActionButtons();
+          if (nowUi - this.lastPassageRenderMs >= 66) {
+            this.lastPassageRenderMs = nowUi;
+            this.renderPassageCanvas();
+          }
+        }
+      }
+    } catch (err) {
+      // Never let a single-frame error silently kill the tracking loop!
+      console.error('PenTop frame error:', err);
+    } finally {
+      this.scheduleNextFrame(token);
+    }
+  }
+
+  /**
+   * Retina-sharp optical monitor drawing using live CSS theme colors and legible 13px text.
+   */
+  drawOpticalLens(imageData, track, kin) {
+    if (!this.opticalLogicalW || !this.opticalLogicalH) this.resizeOpticalCanvas();
+    const ctx = this.opticalCtx;
+    const cw = this.opticalLogicalW || 480;
+    const ch = this.opticalLogicalH || 360;
+    const dpr = this.opticalDpr || 1;
+    const theme = this.getCanvasTheme();
+
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    const sx = cw / this.procW;
+    const sy = ch / this.procH;
+    const { x0, y0, x1, y1, blindfoldY } = track.roi;
+    const horizonPx = Math.round(blindfoldY * sy);
+
+    ctx.clearRect(0, 0, cw, ch);
+
+    // Draw live video strictly above the blindfold line
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, 0, cw, horizonPx);
+    ctx.clip();
+
+    const activeVideo =
+      this.source === 'webcam' && this.video.readyState >= 2
+        ? this.video
+        : this.source === 'clip' && this.clipVideo.readyState >= 2
+          ? this.clipVideo
+          : null;
+
+    if (activeVideo) {
+      // Draw full native-HD crisp video directly onto Retina canvas (zero procCtx putImageData!)
+      ctx.drawImage(activeVideo, 0, 0, cw, ch);
+    } else if (imageData) {
+      this.procCtx.putImageData(imageData, 0, 0);
+      ctx.drawImage(this.procCanvas, 0, 0, cw, ch);
+    } else {
+      ctx.drawImage(this.procCanvas, 0, 0, cw, ch);
+    }
+
+    // Subtle detection mask overlay (unlocked mode)
+    if (this.showMask && track.mask && !track.calibrating) {
+      const mData = this.maskImgData.data;
+      mData.fill(0);
+      const winLabel = track.winningLabel || -1;
+      for (let y = y0; y < y1; y++) {
+        const row = y * this.procW;
+        for (let x = x0; x < x1; x++) {
+          const idx = row + x;
+          if (track.mask[idx] === 1 && this.vision.labels[idx] === winLabel) {
+            const p = idx * 4;
+            mData[p] = 28;
+            mData[p + 1] = 175;
+            mData[p + 2] = 196;
+            mData[p + 3] = 120;
+          }
+        }
+      }
+      this.maskCtx.putImageData(this.maskImgData, 0, 0);
+      ctx.drawImage(this.maskCanvas, 0, 0, cw, ch);
+    }
+    ctx.restore();
+
+    // Matte blindfold below horizon (theme-aware)
+    ctx.fillStyle = theme.blindfold;
+    ctx.fillRect(0, horizonPx, cw, ch - horizonPx);
+
+    // Crisp, legible 13px caption inside blindfold zone (readable on desktop & phone!)
+    const blindH = ch - horizonPx;
+    if (blindH >= 24) {
+      ctx.fillStyle = theme.blindfoldText;
+      ctx.font = '500 13px -apple-system, BlinkMacSystemFont, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('Paper blocked below this line', cw / 2, horizonPx + blindH * 0.54);
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'alphabetic';
+    }
+
+    // Crisp horizon line + touch-friendly drag pill
+    ctx.strokeStyle = theme.horizon;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(0, horizonPx);
+    ctx.lineTo(cw, horizonPx);
+    ctx.stroke();
+
+    ctx.fillStyle = theme.horizon;
+    ctx.beginPath();
+    ctx.roundRect(cw / 2 - 24, horizonPx - 3, 48, 6, 3);
+    ctx.fill();
+
+    // Target-Lock search gate circle
+    if (track.lockGate) {
+      const gx = track.lockGate.x * sx;
+      const gy = track.lockGate.y * sy;
+      const gr = track.lockGate.radius * sx;
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(0, 0, cw, horizonPx);
+      ctx.clip();
+      ctx.strokeStyle = track.lockGate.lost ? theme.horizon : theme.ray;
+      ctx.globalAlpha = track.lockGate.lost ? 0.85 : 0.55;
+      ctx.lineWidth = 1.5;
+      ctx.setLineDash([5, 5]);
+      ctx.beginPath();
+      ctx.arc(gx, gy, gr, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Tracked pen-top reticle + projected axis
+    if (track.detected) {
+      const tipX = track.tip.x * sx;
+      const tipY = track.tip.y * sy;
+
+      if (this.showLever && kin.valid) {
+        const projX = kin.projCam.x * sx;
+        const projY = kin.projCam.y * sy;
+        ctx.save();
+        ctx.strokeStyle = theme.ray;
+        ctx.globalAlpha = kin.penDown ? 0.8 : 0.35;
+        ctx.lineWidth = 1.75;
+        ctx.setLineDash([4, 5]);
+        ctx.beginPath();
+        ctx.moveTo(tipX, tipY);
+        ctx.lineTo(projX, projY);
+        ctx.stroke();
+        ctx.restore();
+
+        ctx.beginPath();
+        ctx.arc(projX, projY, 4.5, 0, Math.PI * 2);
+        ctx.fillStyle = theme.ray;
+        ctx.fill();
+      }
+
+      ctx.strokeStyle = theme.horizon;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(tipX, tipY, 7.5, 0, Math.PI * 2);
+      ctx.stroke();
+
+      ctx.fillStyle = theme.horizon;
+      ctx.beginPath();
+      ctx.arc(tipX, tipY, 2.4, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  renderPassageCanvas() {
+    const hasWriting = this.kinematics.hasAnyWriting();
+    this.traceEmptyHint.classList.toggle('hidden', hasWriting);
+    this.updateLineCounter();
+
+    const containerW = this.notebookScroll.clientWidth || 680;
+    const dpr = Math.min(2.5, window.devicePixelRatio || 1);
+    const theme = this.getCanvasTheme();
+
+    this.kinematics.renderPassageToCanvas(this.traceCanvas, {
+      source: this.traceView,
+      showAirTrails: this.showAirTrails,
+      colorByTime: this.colorByTime,
+      lineHeightPx: containerW < 460 ? 74 : 86,
+      minLines: 4,
+      padX: 40,
+      padTop: 20,
+      padBottom: 20,
+      inkWidth: 2.4,
+      cssWidth: containerW,
+      dpr,
+      theme,
+    });
+  }
+
+  async runLocalDecoder() {
+    const useNeural = $('chkUseNeuralCtc')?.checked !== false;
+    if (useNeural) {
+      await this.ensureNeuralReady();
+      const neuralRes = await this.neuralRecognizer.decodeKinematics(this.kinematics);
+      if (neuralRes) return neuralRes;
+    }
+    const passageLines = this.kinematics.getPassageLines('projected');
+    const legacy = this.recognizer.decodePassage(passageLines);
+    return { ...legacy, engine: 'template' };
+  }
+
+  async readPassage() {
+    if (!this.kinematics.hasAnyWriting()) return this.showToast('Record some writing first.');
+
+    const myDecodeToken = ++this.decodeToken;
+    const useNeon = $('chkUseNeon').checked;
+    const badgeEl = $('transcriptSourceBadge');
+    const metaEl = $('transcriptMeta');
+    const outEl = $('transcriptOutput');
+    const secEl = $('transcriptSecondary');
+    const skelEl = $('transcriptSkeleton');
+
+    if (!useNeon) {
+      const localRes = await this.runLocalDecoder();
+      if (myDecodeToken !== this.decodeToken) return;
+      this.lastLocalResult = localRes;
+      const isNeural = localRes.engine === 'neural-ctc';
+
+      skelEl.classList.add('hidden');
+      outEl.classList.remove('hidden', 'transcript-placeholder');
+      outEl.textContent = localRes.text || '(No letters detected)';
+      badgeEl.textContent = isNeural ? 'Local Neural CTC' : 'Offline Matcher';
+      badgeEl.classList.remove('hidden');
+      const msStr = isNeural && localRes.elapsedMs ? ` · ${localRes.elapsedMs}ms` : '';
+      metaEl.textContent = `${localRes.lineResults.length} line${localRes.lineResults.length === 1 ? '' : 's'} · ${localRes.confidence}%${msStr}`;
+      if (isNeural && localRes.rawText && localRes.rawText !== localRes.text) {
+        secEl.textContent = `Raw CTC (no word list): ${localRes.rawText.replace(/\n/g, ' / ')}`;
+        secEl.classList.remove('hidden');
+      } else {
+        secEl.classList.add('hidden');
+      }
+      return;
+    }
+
+    const btn = $('btnReadPassage');
+    btn.disabled = true;
+    btn.textContent = 'Reading…';
+    badgeEl.textContent = 'Gemini 4 Neon';
+    badgeEl.classList.remove('hidden');
+    metaEl.textContent = 'Analyzing strokes…';
+    outEl.classList.add('hidden');
+    secEl.classList.add('hidden');
+    skelEl.classList.remove('hidden');
+
+    // Run local neural CTC and Gemini 4 Neon IN PARALLEL so Neon never waits for the local Worker!
+    const localPromise = this.runLocalDecoder().catch(() => ({
+      text: '',
+      rawText: '',
+      confidence: 0,
+      lineResults: [],
+      engine: 'template',
+    }));
+
+    try {
+      const sheetUrl = this.kinematics.exportPassageSheetDataUrl({
+        source: this.traceView,
+        showAirTrails: this.showAirTrails,
+        colorByTime: this.colorByTime,
+        mode: this.vision.config.mode,
+      });
+      const [neonRes, localRes] = await Promise.all([
+        decodePassageWithNeon({
+          model: $('selNeonModel').value,
+          sheetDataUrl: sheetUrl,
+          stats: this.kinematics.getStats(),
+        }),
+        localPromise,
+      ]);
+      // Discard stale in-flight response if user started a newer recording, cleared, or decoded again!
+      if (myDecodeToken !== this.decodeToken) return;
+
+      this.lastLocalResult = localRes;
+      this.lastAiResult = neonRes;
+      const isNeural = localRes.engine === 'neural-ctc';
+      const secs = neonRes.durationSeconds ? ` · ${neonRes.durationSeconds.toFixed(1)}s` : '';
+      skelEl.classList.add('hidden');
+      outEl.classList.remove('hidden', 'transcript-placeholder');
+      outEl.textContent = neonRes.passage || '(Could not read strokes clearly)';
+      metaEl.textContent = `${neonRes.confidence}% confidence${secs}`;
+
+      const notes = [];
+      if (neonRes.notes) notes.push(neonRes.notes);
+      if (localRes.text) {
+        const prefix = isNeural ? `Local Neural CTC (${localRes.elapsedMs}ms)` : 'Offline baseline';
+        notes.push(`${prefix}: ${localRes.text.replace(/\n/g, ' / ')}`);
+      }
+      if (notes.length > 0) {
+        secEl.textContent = notes.join('\n');
+        secEl.classList.remove('hidden');
+      }
+    } catch (err) {
+      const localRes = await localPromise;
+      if (myDecodeToken !== this.decodeToken) return;
+      this.lastLocalResult = localRes;
+      const isNeural = localRes.engine === 'neural-ctc';
+      skelEl.classList.add('hidden');
+      outEl.classList.remove('hidden', 'transcript-placeholder');
+      badgeEl.textContent = isNeural ? 'Local Neural Fallback' : 'Offline Fallback';
+      metaEl.textContent = 'Neon unavailable';
+      outEl.textContent = localRes.text || '(No letters detected)';
+      secEl.textContent = err.message;
+      secEl.classList.remove('hidden');
+    } finally {
+      if (myDecodeToken === this.decodeToken) {
+        btn.disabled = !this.kinematics.hasAnyWriting();
+        btn.textContent = 'Read with Neon';
+      }
+    }
+  }
+
+  async copySheetToClipboard() {
+    if (!this.kinematics.hasAnyWriting()) return;
+    const dataUrl = this.kinematics.exportPassageSheetDataUrl({
+      source: this.traceView,
+      showAirTrails: this.showAirTrails,
+      colorByTime: this.colorByTime,
+      mode: this.vision.config.mode,
+    });
+    try {
+      const res = await fetch(dataUrl);
+      const blob = await res.blob();
+      await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+      this.showToast('Copied passage image');
+    } catch {
+      this.downloadSheet();
+    }
+  }
+
+  downloadSheet() {
+    if (!this.kinematics.hasAnyWriting()) return;
+    const dataUrl = this.kinematics.exportPassageSheetDataUrl({
+      source: this.traceView,
+      showAirTrails: this.showAirTrails,
+      colorByTime: this.colorByTime,
+      mode: this.vision.config.mode,
+    });
+    const a = document.createElement('a');
+    a.href = dataUrl;
+    a.download = `pentop-passage-${Date.now()}.png`;
+    a.click();
+    this.showToast('Saved passage PNG');
+  }
+
+  async refreshPersonalSampleCount() {
+    try {
+      const res = await fetch('/api/training-samples', { headers: API_HEADERS });
+      const data = await res.json();
+      if (data.ok && $('ftSavedCount')) {
+        $('ftSavedCount').textContent = `${data.count} personal sample${data.count === 1 ? '' : 's'} saved (aim for 20–50)`;
+      }
+    } catch {
+      // Ignore offline
+    }
+  }
+
+  async savePersonalTrainingSample() {
+    const text = ($('inpFtPrompt')?.value || '').trim();
+    if (!text) return this.showToast('Enter the sentence you wrote first.');
+    const lines = [];
+    for (const line of this.kinematics.lines) {
+      if (!line.samples || line.samples.length < 6) continue;
+      const pts = this.kinematics.getProcessedLinePoints(line, 'projected');
+      const compact = pts.map((p) => ({
+        x: Number(p.x.toFixed(5)),
+        y: Number(p.y.toFixed(5)),
+        ux: Number((p.ux ?? 0).toFixed(4)),
+        uy: Number((p.uy ?? 1).toFixed(4)),
+        t: Math.round(p.t),
+        penDown: Boolean(p.penDown),
+        gap: Boolean(p.gap),
+      }));
+      if (compact.length >= 6) lines.push(compact);
+    }
+    if (lines.length === 0) return this.showToast('Record yourself writing the prompt first.');
+
+    try {
+      const res = await fetch('/api/training-sample', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...API_HEADERS },
+        body: JSON.stringify({
+          text,
+          lines,
+          source: this.source,
+          calibrated: this.kinematics.calibration.isCalibrated,
+          leverLengthPx: this.kinematics.config.leverLengthPx,
+          cameraAngleDeg: this.kinematics.config.cameraElevationDeg,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.ok) throw new Error(data?.error || 'Save failed');
+      $('ftSavedCount').textContent = `${data.count} personal sample${data.count === 1 ? '' : 's'} saved (aim for 20–50)`;
+      this.showToast(`Saved personal sample #${data.count} ("${text}")`);
+      // Advance prompt & clear sheet for super smooth rapid capture!
+      this.ftPromptIdx = (this.ftPromptIdx + 1) % PERSONAL_FT_PROMPTS.length;
+      $('inpFtPrompt').value = PERSONAL_FT_PROMPTS[this.ftPromptIdx];
+      $('ftPromptIndex').textContent = `Prompt ${this.ftPromptIdx + 1} / ${PERSONAL_FT_PROMPTS.length}`;
+      this.clearPassage();
+    } catch (err) {
+      this.showToast(`Could not save sample: ${err.message}`);
+    }
+  }
+
+  async logCurrentTrial() {
+    const stats = this.kinematics.getStats();
+    if (stats.totalPoints < 2) return this.showToast('Record a passage first.');
+    if (!this.lastLocalResult) {
+      this.lastLocalResult = await this.runLocalDecoder();
+    }
+
+    const trial = this.logger.addTrial({
+      groundTruth: $('secretTruthInput').value,
+      localText: this.lastLocalResult ? (this.lastLocalResult.text ?? '') : null,
+      aiText: this.lastAiResult ? (this.lastAiResult.passage ?? '') : null,
+      sourceType: this.source,
+      visionMode: this.vision.config.mode,
+      penUpMode: this.kinematics.config.penUpMode,
+      leverLengthPx: this.kinematics.config.leverLengthPx,
+      calibrated: this.kinematics.calibration.isCalibrated,
+      lineCount: stats.lineCount,
+      strokeCount: stats.strokeCount,
+    });
+
+    this.renderExperimentLog();
+    const m = trial.neonMetrics || trial.offlineMetrics;
+    const accMsg = m ? `CER ${m.cer}% · WER ${m.wer}%` : 'unlabeled';
+    this.showToast(`Logged Trial #${trial.id} (${accMsg})`);
+  }
+
+  renderExperimentLog() {
+    const summary = this.logger.getSummary();
+    $('sumTrials').textContent = String(summary.totalTrials);
+    $('sumNeonRates').textContent = summary.neon
+      ? `${summary.neon.cer}% / ${summary.neon.wer}%`
+      : '—';
+    $('sumOfflineRates').textContent = summary.offline
+      ? `${summary.offline.cer}% / ${summary.offline.wer}%`
+      : '—';
+
+    const badge = $('drawerTrialBadge');
+    badge.textContent = String(summary.totalTrials);
+    badge.classList.toggle('hidden', summary.totalTrials === 0);
+
+    const list = $('trialList');
+    if (this.logger.trials.length === 0) {
+      list.innerHTML = '<p class="drawer-desc">No trials recorded yet.</p>';
+      return;
+    }
+
+    list.innerHTML = '';
+    for (const t of this.logger.trials) {
+      const card = document.createElement('div');
+      card.className = 'trial-item';
+      const neonStr = t.neonMetrics ? `Neon CER ${t.neonMetrics.cer}%` : '';
+      const offStr = t.offlineMetrics ? `Off CER ${t.offlineMetrics.cer}%` : '';
+      const rateStr = [neonStr, offStr].filter(Boolean).join(' · ') || 'unlabeled';
+      card.innerHTML = `
+        <div class="trial-top">
+          <span class="mono">#${t.id} · ${t.lineCount}L · ${t.sourceType}</span>
+          <span class="mono">${rateStr}</span>
+        </div>
+        <div class="trial-text"><strong>Truth:</strong> ${this.escapeHtml(t.groundTruth)}</div>
+        <div class="trial-text"><strong>Neon:</strong> ${this.escapeHtml(t.aiText)}</div>
+        <div class="trial-text"><strong>Offline:</strong> ${this.escapeHtml(t.localText)}</div>
+      `;
+      list.appendChild(card);
+    }
+  }
+
+  renderCustomTemplates() {
+    const list = $('customTplList');
+    const templates = this.recognizer.customTemplates;
+    $('customTplCount').textContent = `${templates.length} saved letter${templates.length === 1 ? '' : 's'}`;
+    list.innerHTML = '';
+    for (const tpl of templates) {
+      const chip = document.createElement('span');
+      chip.className = 'tpl-chip';
+      chip.innerHTML = `${this.escapeHtml(tpl.label)} <button type="button" aria-label="Delete">×</button>`;
+      chip.querySelector('button').addEventListener('click', () => {
+        this.recognizer.deleteCustomTemplate(tpl.id);
+        this.renderCustomTemplates();
+      });
+      list.appendChild(chip);
+    }
+  }
+
+  exportCsv() {
+    if (this.logger.trials.length === 0) return this.showToast('Log a trial first.');
+    const csv = this.logger.exportCsv();
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `pentop-passages-${Date.now()}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+    this.showToast('Exported CSV');
+  }
+
+  escapeHtml(str) {
+    return String(str)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
+  showToast(message) {
+    const el = $('toast');
+    el.textContent = message;
+    el.setAttribute('aria-hidden', 'false');
+    el.classList.add('visible');
+    clearTimeout(this.toastTimer);
+    this.toastTimer = setTimeout(() => {
+      el.classList.remove('visible');
+      el.setAttribute('aria-hidden', 'true');
+    }, 2800);
+  }
+}
+
+window.addEventListener('DOMContentLoaded', () => {
+  window.penTopApp = new PenTopStudioApp();
+});

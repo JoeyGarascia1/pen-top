@@ -1,0 +1,176 @@
+{
+  "version": "v3-11ch",
+  "total_minutes": 64.53,
+  "best_epoch": 10,
+  "params": 3592792,
+  "in_features": 11,
+  "held_out_unseen": {
+    "greedy_cer": 16.07,
+    "greedy_wer": 54.21,
+    "beam_cer": 15.7,
+    "beam_wer": 52.3,
+    "pen_f1": 91.88
+  },
+  "held_out_everyday": {
+    "greedy_cer": 16.88,
+    "greedy_wer": 55.93,
+    "beam_cer": 14.14,
+    "beam_wer": 41.79,
+    "pen_f1": 91.27,
+    "samples": [
+      [
+        "i want to run with you",
+        "i want to cun with yuw",
+        "i want to can with you"
+      ],
+      [
+        "you are not cool",
+        "you are not cool",
+        "you are not cool"
+      ],
+      [
+        "i now am",
+        "rhow am",
+        "r how am"
+      ],
+      [
+        "run up the hill",
+        "rah tf the hill",
+        "ran tf the hill"
+      ],
+      [
+        "track only the top",
+        "track only the top",
+        "track only the top"
+      ],
+      [
+        "never the paper",
+        "wever the paper",
+        "wever the paper"
+      ]
+    ]
+  },
+  "held_out_penpal": {
+    "greedy_cer": 4.09,
+    "greedy_wer": 15.16,
+    "beam_cer": 3.49,
+    "beam_wer": 12.03,
+    "pen_f1": 96.92
+  },
+  "lever_cliff_04x": {
+    "greedy_cer": 26.3,
+    "greedy_wer": 77.04,
+    "beam_cer": 24.84,
+    "beam_wer": 70.59,
+    "pen_f1": 90.75
+  },
+  "raw_pentop_00x": {
+    "greedy_cer": 29.24,
+    "greedy_wer": 81.21,
+    "beam_cer": 28.42,
+    "beam_wer": 78.75,
+    "pen_f1": 89.92
+  },
+  "history": [
+    {
+      "epoch": 1,
+      "loss": 1.0911,
+      "unseen_cer": 17.66,
+      "everyday_cer": 17.53,
+      "penpal_cer": 4.28,
+      "lever_cliff_04x_cer": 50.99,
+      "pen_f1": 90.33,
+      "sec": 414.2
+    },
+    {
+      "epoch": 2,
+      "loss": 1.1173,
+      "unseen_cer": 18.03,
+      "everyday_cer": 18.55,
+      "penpal_cer": 4.59,
+      "lever_cliff_04x_cer": 44.68,
+      "pen_f1": 90.23,
+      "sec": 423.7
+    },
+    {
+      "epoch": 3,
+      "loss": 1.1032,
+      "unseen_cer": 18.07,
+      "everyday_cer": 17.68,
+      "penpal_cer": 4.61,
+      "lever_cliff_04x_cer": 41.98,
+      "pen_f1": 90.41,
+      "sec": 424.1
+    },
+    {
+      "epoch": 4,
+      "loss": 1.083,
+      "unseen_cer": 16.99,
+      "everyday_cer": 18.08,
+      "penpal_cer": 4.33,
+      "lever_cliff_04x_cer": 37.94,
+      "pen_f1": 90.45,
+      "sec": 488.6
+    },
+    {
+      "epoch": 5,
+      "loss": 1.0679,
+      "unseen_cer": 17.74,
+      "everyday_cer": 18.3,
+      "penpal_cer": 4.44,
+      "lever_cliff_04x_cer": 33.67,
+      "pen_f1": 90.66,
+      "sec": 353.1
+    },
+    {
+      "epoch": 6,
+      "loss": 1.0203,
+      "unseen_cer": 17.14,
+      "everyday_cer": 17.43,
+      "penpal_cer": 4.25,
+      "lever_cliff_04x_cer": 29.24,
+      "pen_f1": 90.88,
+      "sec": 348.7
+    },
+    {
+      "epoch": 7,
+      "loss": 1.0129,
+      "unseen_cer": 16.85,
+      "everyday_cer": 16.83,
+      "penpal_cer": 4.04,
+      "lever_cliff_04x_cer": 29.75,
+      "pen_f1": 90.94,
+      "sec": 351.4
+    },
+    {
+      "epoch": 8,
+      "loss": 0.9804,
+      "unseen_cer": 16.18,
+      "everyday_cer": 16.31,
+      "penpal_cer": 4.2,
+      "lever_cliff_04x_cer": 28.21,
+      "pen_f1": 90.79,
+      "sec": 351.6
+    },
+    {
+      "epoch": 9,
+      "loss": 0.9752,
+      "unseen_cer": 16.22,
+      "everyday_cer": 16.71,
+      "penpal_cer": 4.12,
+      "lever_cliff_04x_cer": 26.48,
+      "pen_f1": 90.83,
+      "sec": 353.5
+    },
+    {
+      "epoch": 10,
+      "loss": 0.9638,
+      "unseen_cer": 16.07,
+      "everyday_cer": 16.88,
+      "penpal_cer": 4.09,
+      "lever_cliff_04x_cer": 26.3,
+      "pen_f1": 90.75,
+      "sec": 350.6
+    }
+  ]
+}

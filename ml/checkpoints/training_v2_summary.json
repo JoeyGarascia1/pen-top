@@ -1,0 +1,212 @@
+{
+  "version": "v2",
+  "total_minutes": 62.67,
+  "best_epoch": 26,
+  "params": 3590872,
+  "hidden": 288,
+  "num_blocks": 12,
+  "held_out_all": {
+    "greedy_cer": 5.96,
+    "greedy_wer": 23.23,
+    "beam_cer": 5.52,
+    "beam_wer": 20.68,
+    "pen_f1": 92.07
+  },
+  "held_out_unseen_phrases": {
+    "greedy_cer": 15.77,
+    "greedy_wer": 53.07,
+    "beam_cer": 15.14,
+    "beam_wer": 50.19,
+    "pen_f1": 92.06,
+    "samples": [
+      [
+        "a d epg mawgan",
+        "a d epe mawcan",
+        "a d epe mawcan"
+      ],
+      [
+        "oomgar rye hg",
+        "oongar pije hg",
+        "oongar pije hg"
+      ],
+      [
+        "titmarsh's boy g",
+        "titmarsh's bay g",
+        "titmarsh's bay g"
+      ],
+      [
+        "playful wax a p",
+        "playful wax a p",
+        "playful wax a p"
+      ],
+      [
+        "regula ly basaltic",
+        "regula ly basaltic",
+        "regula ly basaltic"
+      ],
+      [
+        "c liketv bt",
+        "a hketv bt",
+        "a hketv bt"
+      ],
+      [
+        "mckelway ayni u v",
+        "mokalway aym wv",
+        "mokalway aym uv"
+      ]
+    ]
+  },
+  "held_out_everyday_english": {
+    "greedy_cer": 15.49,
+    "greedy_wer": 52.59,
+    "beam_cer": 14.34,
+    "beam_wer": 45.24,
+    "pen_f1": 91.48,
+    "samples": [
+      [
+        "i want to run with you",
+        "i want to eun with yow",
+        "i want to eun with yow"
+      ],
+      [
+        "you are not cool",
+        "you are not cool",
+        "you are not cool"
+      ],
+      [
+        "i now am",
+        "rhow am1",
+        "rhow al"
+      ],
+      [
+        "run up the hill",
+        "rah wf the hill",
+        "rah wf the hill"
+      ],
+      [
+        "track only the top",
+        "track only the top",
+        "track only the top"
+      ],
+      [
+        "never the paper",
+        "mever the paper",
+        "mever the paper"
+      ],
+      [
+        "the quick brown fox",
+        "the quick brown fox",
+        "the quick brown fox"
+      ]
+    ]
+  },
+  "held_out_noisy_3d": {
+    "greedy_cer": 11.77,
+    "greedy_wer": 36.59,
+    "beam_cer": 11.17,
+    "beam_wer": 33.56,
+    "pen_f1": 90.6
+  },
+  "history": [
+    {
+      "epoch": 17,
+      "loss": 0.9917,
+      "unseen_cer": 17.96,
+      "everyday_eng_cer": 17.1,
+      "penpal_cer": 4.62,
+      "noisy_3d_cer": 15.4,
+      "pen_f1": 90.35,
+      "sec": 391.1
+    },
+    {
+      "epoch": 18,
+      "loss": 0.9714,
+      "unseen_cer": 17.37,
+      "everyday_eng_cer": 17.54,
+      "penpal_cer": 4.55,
+      "noisy_3d_cer": 15.18,
+      "pen_f1": 90.16,
+      "sec": 363.5
+    },
+    {
+      "epoch": 19,
+      "loss": 0.9558,
+      "unseen_cer": 17.22,
+      "everyday_eng_cer": 17.95,
+      "penpal_cer": 4.91,
+      "noisy_3d_cer": 14.9,
+      "pen_f1": 90.23,
+      "sec": 363.3
+    },
+    {
+      "epoch": 20,
+      "loss": 0.95,
+      "unseen_cer": 16.47,
+      "everyday_eng_cer": 17.3,
+      "penpal_cer": 4.3,
+      "noisy_3d_cer": 13.16,
+      "pen_f1": 90.28,
+      "sec": 366.0
+    },
+    {
+      "epoch": 21,
+      "loss": 0.9285,
+      "unseen_cer": 17.18,
+      "everyday_eng_cer": 16.58,
+      "penpal_cer": 4.24,
+      "noisy_3d_cer": 13.31,
+      "pen_f1": 90.42,
+      "sec": 368.9
+    },
+    {
+      "epoch": 22,
+      "loss": 0.8961,
+      "unseen_cer": 16.33,
+      "everyday_eng_cer": 16.45,
+      "penpal_cer": 4.08,
+      "noisy_3d_cer": 12.42,
+      "pen_f1": 90.58,
+      "sec": 399.6
+    },
+    {
+      "epoch": 23,
+      "loss": 0.8958,
+      "unseen_cer": 15.84,
+      "everyday_eng_cer": 15.85,
+      "penpal_cer": 4.19,
+      "noisy_3d_cer": 12.36,
+      "pen_f1": 90.44,
+      "sec": 363.8
+    },
+    {
+      "epoch": 24,
+      "loss": 0.8778,
+      "unseen_cer": 15.84,
+      "everyday_eng_cer": 15.65,
+      "penpal_cer": 4.04,
+      "noisy_3d_cer": 11.86,
+      "pen_f1": 90.47,
+      "sec": 364.3
+    },
+    {
+      "epoch": 25,
+      "loss": 0.879,
+      "unseen_cer": 15.77,
+      "everyday_eng_cer": 15.57,
+      "penpal_cer": 4.02,
+      "noisy_3d_cer": 12.08,
+      "pen_f1": 90.56,
+      "sec": 367.4
+    },
+    {
+      "epoch": 26,
+      "loss": 0.8648,
+      "unseen_cer": 15.77,
+      "everyday_eng_cer": 15.49,
+      "penpal_cer": 4.01,
+      "noisy_3d_cer": 11.77,
+      "pen_f1": 90.6,
+      "sec": 378.5
+    }
+  ]
+}

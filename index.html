@@ -1,0 +1,495 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PenTop — Blind Pen-Top Writing Tracker</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <!-- Full-bleed Top Bar -->
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="topbar-left">
+        <h1 class="brand-title">PenTop</h1>
+        <span class="status-inline" role="status" aria-live="polite">
+          <span id="statusDot" class="status-dot" aria-hidden="true"></span>
+          <span id="statusLabel">Ready</span>
+        </span>
+      </div>
+
+      <nav class="segmented" aria-label="Input Source">
+        <button id="btnSourceWebcam" class="seg-btn active" type="button">Webcam</button>
+        <button id="btnSourceClip" class="seg-btn" type="button">Clip</button>
+        <button id="btnSourceSim" class="seg-btn" type="button">Demo</button>
+      </nav>
+
+      <div class="topbar-right">
+        <button id="btnThemeToggle" class="btn btn-icon" type="button" aria-label="Toggle dark mode" title="Toggle light or dark theme">
+          <svg id="iconSun" class="theme-icon hidden" width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <circle cx="8" cy="8" r="3.2" stroke="currentColor" stroke-width="1.4"/>
+            <path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+          </svg>
+          <svg id="iconMoon" class="theme-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M13.2 9.6A5.6 5.6 0 0 1 6.4 2.8a5.6 5.6 0 1 0 6.8 6.8Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>
+          </svg>
+        </button>
+
+        <button id="btnOpenDrawer" class="btn btn-secondary" type="button" aria-controls="labDrawer" aria-expanded="false">
+          <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M2.5 4h11M2.5 8h11M2.5 12h11" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+            <circle cx="5.5" cy="4" r="1.4" fill="var(--surface-raised)" stroke="currentColor" stroke-width="1.3"/>
+            <circle cx="10.5" cy="8" r="1.4" fill="var(--surface-raised)" stroke="currentColor" stroke-width="1.3"/>
+            <circle cx="7" cy="12" r="1.4" fill="var(--surface-raised)" stroke="currentColor" stroke-width="1.3"/>
+          </svg>
+          <span>Settings</span>
+          <span id="drawerTrialBadge" class="count-pill hidden">0</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="studio-main">
+    <div class="workspace">
+      <!-- LEFT COLUMN: Blindfolded Camera Card -->
+      <section class="card lens-column" aria-labelledby="headingCamera">
+        <div class="card-head">
+          <h2 id="headingCamera">Camera View</h2>
+          <span id="lensHint" class="meta-caption">Click pen top to lock · Drag line to block paper</span>
+        </div>
+
+        <div class="lens-bezel">
+          <div class="lens-frame" id="lensFrame">
+            <video id="webcamVideo" playsinline muted hidden></video>
+            <video id="clipVideo" playsinline muted loop hidden></video>
+            <canvas id="opticalCanvas" aria-label="Blindfolded camera feed with pen-top lock"></canvas>
+
+            <div id="cameraEmptyOverlay" class="lens-empty">
+              <p class="lens-empty-title">Paper stays out of sight</p>
+              <p class="lens-empty-body">
+                Aim your camera so only the top of your pen appears above the red line.
+              </p>
+              <div class="lens-empty-actions">
+                <button id="btnEmptyStartCam" class="btn btn-primary" type="button">Start Webcam</button>
+                <button id="btnEmptyStartSim" class="btn btn-dark-subtle" type="button">Try Guided Demo</button>
+              </div>
+            </div>
+
+            <div id="calibOverlay" class="calib-pill hidden" role="status" aria-live="polite">
+              <span id="calibText">Calibrating background…</span>
+              <div class="calib-bar"><div id="calibFill" class="calib-fill"></div></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="lens-footer">
+          <div class="btn-row">
+            <button id="btnStartCamera" class="btn btn-secondary btn-sm" type="button">Start Webcam</button>
+            <button id="btnCalibrate" class="btn btn-secondary btn-sm" type="button" disabled title="Capture empty room background with pen out of view">
+              Calibrate
+            </button>
+            <button id="btnSaveClip" class="btn btn-secondary btn-sm" type="button" disabled title="Record a raw webcam clip (up to 30s) for replay and tuning">
+              Save Clip
+            </button>
+            <button id="btnUnlockTarget" class="btn btn-secondary btn-sm hidden" type="button" title="Release locked pen target (Shortcut: U)">
+              Unlock
+            </button>
+          </div>
+          <span id="quietTelemetry" class="status-mono">Paper blocked · Ready</span>
+        </div>
+
+        <!-- Recorded Clip Replay Sub-Panel -->
+        <div id="clipControls" class="sub-panel hidden">
+          <div class="sub-panel-head">
+            <span class="sub-label">Saved Clips</span>
+            <label class="text-link">
+              Load Video
+              <input id="inpClipFile" type="file" accept="video/*" hidden />
+            </label>
+          </div>
+          <select id="selSavedClip" class="select" aria-label="Saved clips">
+            <option value="">No saved clips yet — record one in Webcam mode</option>
+          </select>
+          <div class="sub-panel-row">
+            <div class="btn-row">
+              <button id="btnClipPlayPause" class="btn btn-primary btn-sm" type="button" disabled>Play</button>
+              <button id="btnClipRestart" class="btn btn-secondary btn-sm" type="button" disabled>Restart</button>
+              <label class="toggle-control">
+                <input id="chkClipLoop" type="checkbox" checked />
+                <span class="toggle-track" aria-hidden="true"></span>
+                <span>Loop</span>
+              </label>
+            </div>
+            <span id="clipTimeMeta" class="status-mono">0.0s</span>
+          </div>
+        </div>
+
+        <!-- Guided Demo Sub-Panel -->
+        <div id="simControls" class="sub-panel hidden">
+          <div class="sub-panel-head">
+            <span class="sub-label">Simulated Passage</span>
+            <div class="btn-row">
+              <button class="text-link" data-sim-passage="TRACK ONLY THE TOP&#10;NEVER THE PAPER" type="button">2 lines</button>
+              <button class="text-link" data-sim-passage="SCIENCE PROJECT TEST&#10;ONLY THE PEN TOP MOVES&#10;BLIND READING WORKS" type="button">3 lines</button>
+            </div>
+          </div>
+          <textarea id="simPassageInput" class="textarea mono" rows="3" aria-label="Passage to simulate">TRACK ONLY THE TOP
+NEVER THE PAPER</textarea>
+          <div class="sub-panel-row">
+            <button id="btnSimRun" class="btn btn-primary btn-sm" type="button">Write Blind Demo</button>
+            <span class="meta-caption">Auto-wraps lines on return</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- RIGHT COLUMN: Hero Decoded Transcript + Ruled Passage Sheet -->
+      <div class="output-column">
+        <!-- HERO RESULT CARD (Above the fold!) -->
+        <section class="card transcript-card" aria-labelledby="headingTranscript" aria-live="polite">
+          <div class="card-head">
+            <div class="head-left">
+              <h2 id="headingTranscript">Decoded Passage</h2>
+              <span id="transcriptSourceBadge" class="meta-badge hidden">Gemini 4 Neon</span>
+            </div>
+            <span id="transcriptMeta" class="status-mono">Waiting for writing</span>
+          </div>
+
+          <div id="transcriptSkeleton" class="skeleton-wrap hidden" aria-hidden="true">
+            <div class="skeleton-line skeleton-w80"></div>
+            <div class="skeleton-line skeleton-w55"></div>
+          </div>
+
+          <div id="transcriptOutput" class="transcript-body transcript-placeholder">Record your pen movement and click Read with Neon to transcribe what you wrote.</div>
+          <div id="transcriptSecondary" class="transcript-secondary hidden"></div>
+        </section>
+
+        <!-- PASSAGE SHEET CARD -->
+        <section class="card sheet-card" aria-labelledby="headingSheet">
+          <div class="card-head card-head-wrap">
+            <div class="head-left">
+              <h2 id="headingSheet">Passage Sheet</h2>
+              <span id="lineCounter" class="status-mono">Line 01</span>
+            </div>
+            <div class="head-right">
+              <div class="segmented segmented-sm" role="group" aria-label="Trace View">
+                <button class="seg-btn active" data-view="projected" type="button">Estimated Tip</button>
+                <button class="seg-btn" data-view="raw" type="button">Pen Top</button>
+                <button class="seg-btn" data-view="ribbon" type="button">Unrolled</button>
+              </div>
+              <label class="toggle-control">
+                <input id="chkAirTrails" type="checkbox" />
+                <span class="toggle-track" aria-hidden="true"></span>
+                <span>Lifts</span>
+              </label>
+            </div>
+          </div>
+
+          <div class="notebook-scroll" id="notebookScroll">
+            <canvas id="traceCanvas" aria-label="Multi-line reconstructed passage"></canvas>
+            <div id="traceEmptyHint" class="notebook-empty">
+              <p>Press <strong>Record</strong> and write across the page.</p>
+              <span>Sweep back to the left margin to start a new line automatically, or press <code>Enter</code>.</span>
+            </div>
+          </div>
+
+          <div class="dock">
+            <div class="btn-row">
+              <button id="btnRecord" class="btn btn-record" type="button" disabled title="Record or pause writing (Shortcut: R)">
+                <span class="rec-dot" aria-hidden="true"></span>
+                <span id="recordBtnLabel">Record</span>
+              </button>
+              <button id="btnNewLine" class="btn btn-secondary" type="button" disabled title="Start a new line manually (Shortcut: Enter)">
+                New Line
+              </button>
+              <button id="btnClear" class="btn btn-ghost" type="button" disabled title="Clear passage (Shortcut: C)">
+                Clear
+              </button>
+            </div>
+
+            <div class="btn-row">
+              <button id="btnReadPassage" class="btn btn-primary" type="button" disabled title="Transcribe full passage with Gemini 4 Neon (Shortcut: D)">
+                Read with Neon
+              </button>
+              <button id="btnCopySheet" class="btn btn-secondary" type="button" disabled title="Copy high-res passage sheet PNG">
+                Copy Image
+              </button>
+              <button id="btnDownloadSheet" class="btn btn-ghost" type="button" disabled title="Download passage sheet PNG">
+                Save PNG
+              </button>
+            </div>
+          </div>
+        </section>
+      </div>
+    </div>
+  </main>
+
+  <!-- Slide-Over Settings Drawer (Inert + Hidden when closed!) -->
+  <div id="drawerBackdrop" class="drawer-backdrop hidden" aria-hidden="true"></div>
+  <aside id="labDrawer" class="drawer" role="dialog" aria-modal="true" aria-labelledby="headingDrawer" aria-hidden="true" inert>
+    <div class="drawer-header">
+      <h2 id="headingDrawer">Settings</h2>
+      <button id="btnCloseDrawer" class="btn btn-secondary btn-sm" type="button">Done</button>
+    </div>
+
+    <div class="drawer-nav">
+      <div class="segmented segmented-full" role="tablist" aria-label="Settings Sections">
+        <button class="seg-btn active" role="tab" aria-selected="true" data-dtab="optics" type="button">Camera</button>
+        <button class="seg-btn" role="tab" aria-selected="false" data-dtab="decoders" type="button">Decoding</button>
+        <button class="seg-btn" role="tab" aria-selected="false" data-dtab="log" type="button">Log</button>
+        <button class="seg-btn" role="tab" aria-selected="false" data-dtab="guide" type="button">Setup</button>
+      </div>
+    </div>
+
+    <div class="drawer-body">
+      <!-- TAB 1: Camera & Physics -->
+      <div id="dtab-optics" class="dtab-pane active" role="tabpanel">
+        <div class="drawer-group">
+          <h3>Camera &amp; Angle Physics</h3>
+          <div class="field">
+            <label for="selCameraDevice">Camera Source</label>
+            <select id="selCameraDevice" class="select">
+              <option value="">Default Webcam (HD 720p)</option>
+            </select>
+          </div>
+
+          <div class="field">
+            <div class="field-head">
+              <label for="rngCameraAngle">Camera-to-Paper Angle</label>
+              <span id="valCameraAngle" class="status-mono">45° · 71% vertical</span>
+            </div>
+            <input id="rngCameraAngle" class="slider" type="range" min="10" max="90" step="1" value="45" />
+            <p id="angleAdvice" class="field-help">Good angle — auto-sets vertical compensation to 1.41×. Aim for 45°–65° by tilting your notebook up or raising the camera.</p>
+          </div>
+
+          <div class="field">
+            <div class="field-head">
+              <label for="rngBlindfold">Paper Blocker Height</label>
+              <span id="valBlindfold" class="status-mono">90%</span>
+            </div>
+            <input id="rngBlindfold" class="slider" type="range" min="25" max="98" step="1" value="90" />
+          </div>
+        </div>
+
+        <div class="drawer-group">
+          <h3>Pen Tracking</h3>
+          <div class="field">
+            <label for="selVisionMode">Background Detection (Unlocked)</label>
+            <select id="selVisionMode" class="select">
+              <option value="bg-sub" selected>Room Background Subtraction</option>
+              <option value="rod-edge">Edge Contrast (No calibration)</option>
+              <option value="motion">Motion Tracking</option>
+            </select>
+          </div>
+          <div class="field">
+            <div class="field-head">
+              <label for="rngSensitivity">Detection Sensitivity</label>
+              <span id="valSensitivity" class="status-mono">26</span>
+            </div>
+            <input id="rngSensitivity" class="slider" type="range" min="10" max="65" step="1" value="26" />
+          </div>
+          <div class="field">
+            <div class="field-head">
+              <label for="rngSmoothing">Stroke Smoothing</label>
+              <span id="valSmoothing" class="status-mono">50%</span>
+            </div>
+            <input id="rngSmoothing" class="slider" type="range" min="0" max="100" step="5" value="50" />
+          </div>
+          <div class="toggle-grid">
+            <label class="toggle-control"><input id="chkHdRansac" type="checkbox" checked /><span class="toggle-track" aria-hidden="true"></span><span>High-Res Edge Tracking</span></label>
+            <label class="toggle-control"><input id="chkShowMask" type="checkbox" checked /><span class="toggle-track" aria-hidden="true"></span><span>Show Detection Mask</span></label>
+            <label class="toggle-control"><input id="chkShowLever" type="checkbox" checked /><span class="toggle-track" aria-hidden="true"></span><span>Show Pen Axis</span></label>
+            <label class="toggle-control"><input id="chkTimeColor" type="checkbox" /><span class="toggle-track" aria-hidden="true"></span><span>Color Ink by Time</span></label>
+          </div>
+        </div>
+
+        <div class="drawer-group">
+          <h3>Guided Desk Calibration (Recommended)</h3>
+          <p class="drawer-desc">
+            4 quick strokes anywhere on your hidden paper calibrate camera angle, arm vs. finger lever length, and real lift height automatically.
+          </p>
+          <div class="sub-panel-row">
+            <span id="calibMatrixStatus" class="status-mono">Not calibrated</span>
+            <div class="btn-row">
+              <button id="btnStartGuidedCalib" class="btn btn-primary btn-sm" type="button">Calibrate Writing</button>
+              <button id="btnResetGuidedCalib" class="btn btn-secondary btn-sm hidden" type="button">Reset</button>
+            </div>
+          </div>
+          <div id="guidedCalibBox" class="sub-panel hidden">
+            <span id="guidedCalibPrompt" class="sub-label">Step 1/4: Draw a horizontal line left -> right</span>
+            <div class="sub-panel-row">
+              <button id="btnGuidedAction" class="btn btn-primary btn-sm" type="button">Start Step 1</button>
+              <button id="btnGuidedCancel" class="btn btn-ghost btn-sm" type="button">Cancel</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="drawer-group">
+          <h3>Tip Projection &amp; Line Flow</h3>
+          <div class="field">
+            <div class="field-head">
+              <label for="rngLever">Estimated Pen Length</label>
+              <span id="valLever" class="status-mono">48 px</span>
+            </div>
+            <input id="rngLever" class="slider" type="range" min="0" max="220" step="2" value="48" />
+          </div>
+          <div class="field">
+            <div class="field-head">
+              <label for="rngYGain">Vertical Stretch</label>
+              <span id="valYGain" class="status-mono">1.41×</span>
+            </div>
+            <input id="rngYGain" class="slider" type="range" min="0.5" max="3.2" step="0.05" value="1.41" />
+          </div>
+          <div class="field">
+            <label for="selPenUpMode">Pen-Lift Detection</label>
+            <select id="selPenUpMode" class="select">
+              <option value="hmm" selected>Smart Auto (Statistical HMM)</option>
+              <option value="auto-lift">Height Lift Threshold</option>
+              <option value="spacebar">Hold Spacebar = Pen Down</option>
+              <option value="continuous">Continuous Ink (No lifts)</option>
+            </select>
+          </div>
+          <div class="field">
+            <div class="field-head">
+              <label for="rngLiftThresh">Auto-Lift Threshold</label>
+              <span id="valLiftThresh" class="status-mono">3.5 px</span>
+            </div>
+            <input id="rngLiftThresh" class="slider" type="range" min="1.5" max="26" step="0.5" value="3.5" />
+          </div>
+          <div class="toggle-grid">
+            <label class="toggle-control"><input id="chkMirrorX" type="checkbox" checked /><span class="toggle-track" aria-hidden="true"></span><span>Mirror Left/Right</span></label>
+            <label class="toggle-control"><input id="chkInvertY" type="checkbox" /><span class="toggle-track" aria-hidden="true"></span><span>Flip Up/Down</span></label>
+            <label class="toggle-control"><input id="chkAutoWrap" type="checkbox" checked /><span class="toggle-track" aria-hidden="true"></span><span>Auto New Line</span></label>
+            <label class="toggle-control"><input id="chkDeskew" type="checkbox" checked /><span class="toggle-track" aria-hidden="true"></span><span>Level Lines</span></label>
+          </div>
+        </div>
+      </div>
+
+      <!-- TAB 2: Decoding & Trainer -->
+      <div id="dtab-decoders" class="dtab-pane" role="tabpanel">
+        <div class="drawer-group">
+          <h3>Gemini 4 Neon</h3>
+          <p class="drawer-desc">
+            Reads your full multi-line passage through your signed-in local <code>agy</code> CLI without needing a separate API key.
+          </p>
+          <label class="toggle-control">
+            <input id="chkUseNeon" type="checkbox" checked />
+            <span class="toggle-track" aria-hidden="true"></span>
+            <span>Use Gemini 4 Neon when reading</span>
+          </label>
+          <div class="field">
+            <label for="selNeonModel">Reasoning Effort</label>
+            <select id="selNeonModel" class="select">
+              <option value="gemini-4-neon-low" selected>Fast (~8s)</option>
+              <option value="gemini-4-neon-medium">Balanced</option>
+              <option value="gemini-4-neon-high">Deepest</option>
+            </select>
+          </div>
+          <span id="neonStatusNote" class="meta-caption">Checking local Neon bridge…</span>
+        </div>
+
+        <div class="drawer-group">
+          <h3>Local Neural CTC (ONNX)</h3>
+          <p class="drawer-desc">
+            Runs our custom 3.6M-param continuous-ink neural network locally in your browser with a 46.7k-word Prefix-Trie beam search — no internet or pen-up splitting needed.
+          </p>
+          <label class="toggle-control">
+            <input id="chkUseNeuralCtc" type="checkbox" checked />
+            <span class="toggle-track" aria-hidden="true"></span>
+            <span>Use Neural CTC for offline reading</span>
+          </label>
+          <span id="neuralStatusNote" class="meta-caption">Standby · Loads on demand (6.9 MB FP16)</span>
+        </div>
+
+        <div class="drawer-group">
+          <h3>Personal Fine-Tuning Deck</h3>
+          <p class="drawer-desc">
+            Record 20–50 real sentences with your pen &amp; webcam to adapt the neural model directly to your exact hand grip and camera angle.
+          </p>
+          <div class="sub-panel">
+            <span id="ftPromptIndex" class="meta-caption">Prompt 1 / 40</span>
+            <input id="inpFtPrompt" class="input mono" type="text" value="i want to run with you" />
+            <div class="sub-panel-row">
+              <button id="btnFtSaveSample" class="btn btn-primary btn-sm" type="button">Save Sample</button>
+              <button id="btnFtNextPrompt" class="btn btn-secondary btn-sm" type="button">Next Prompt</button>
+            </div>
+          </div>
+          <div class="sub-panel-row">
+            <span id="ftSavedCount" class="meta-caption">0 personal samples saved</span>
+          </div>
+          <p class="field-help">
+            Once saved, run <code>python3 ml/finetune_personal.py</code> (~2 min on M1 GPU) to fine-tune and hot-update the browser model.
+          </p>
+        </div>
+
+        <div class="drawer-group">
+          <h3>Offline Letter Trainer</h3>
+          <label class="toggle-control">
+            <input id="chkUseLexicon" type="checkbox" checked />
+            <span class="toggle-track" aria-hidden="true"></span>
+            <span>Use English word matching offline</span>
+          </label>
+          <p class="drawer-desc">
+            Save individual letters written at your grip angle to improve offline matching.
+          </p>
+          <div class="input-action-row">
+            <input id="inpTrainLabel" class="input mono" type="text" maxlength="8" placeholder="Letter (e.g. A)" />
+            <button id="btnTrainSave" class="btn btn-secondary btn-sm" type="button">Save Letter</button>
+          </div>
+          <div class="sub-panel-row">
+            <span id="customTplCount" class="meta-caption">0 saved letters</span>
+            <button id="btnClearTemplates" class="text-link" type="button">Clear</button>
+          </div>
+          <div id="customTplList" class="chip-wrap"></div>
+        </div>
+      </div>
+
+      <!-- TAB 3: Experiment Log -->
+      <div id="dtab-log" class="dtab-pane" role="tabpanel">
+        <div class="drawer-group">
+          <h3>Blind Trial Log</h3>
+          <div class="field">
+            <div class="field-head">
+              <label for="secretTruthInput">Actual Passage Written</label>
+              <button id="btnToggleTruth" class="text-link" type="button">Show</button>
+            </div>
+            <input id="secretTruthInput" class="input mono" type="password" placeholder="Enter ground-truth text…" />
+          </div>
+          <div class="sub-panel-row">
+            <button id="btnLogTrial" class="btn btn-primary btn-sm" type="button">Score &amp; Log Trial</button>
+            <div class="btn-row">
+              <button id="btnExportCsv" class="btn btn-secondary btn-sm" type="button">Export CSV</button>
+              <button id="btnClearLog" class="text-link" type="button">Clear</button>
+            </div>
+          </div>
+          <div class="log-stats">
+            <span>Trials: <strong id="sumTrials" class="mono">0</strong></span>
+            <span>Neon CER/WER: <strong id="sumNeonRates" class="mono">—</strong></span>
+            <span>Offline CER/WER: <strong id="sumOfflineRates" class="mono">—</strong></span>
+          </div>
+        </div>
+
+        <div id="trialList" class="trial-list">
+          <p class="drawer-desc">No trials recorded yet.</p>
+        </div>
+      </div>
+
+      <!-- TAB 4: Setup Guide -->
+      <div id="dtab-guide" class="dtab-pane" role="tabpanel">
+        <div class="drawer-group">
+          <h3>Getting Clear, Readable Writing</h3>
+          <ol class="guide-list">
+            <li><strong>Aim for a 45°–60° angle to the paper:</strong> Either prop the top of your notebook up on a binder facing the camera (with a book in front blocking the page) or place your camera higher looking down. Flat 10° laptop angles hide up/down strokes in depth.</li>
+            <li><strong>Block the paper:</strong> Drag the red line across the camera view so the entire page stays below it.</li>
+            <li><strong>Lock onto the pen top:</strong> Click directly on the very top cap of your pen in the camera view to lock tracking and ignore your shirt and room.</li>
+            <li><strong>Write &amp; read:</strong> Press <em>Record</em>, write naturally across lines, then click <em>Read with Neon</em>.</li>
+          </ol>
+        </div>
+      </div>
+    </div>
+  </aside>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" aria-hidden="true"></div>
+
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>
