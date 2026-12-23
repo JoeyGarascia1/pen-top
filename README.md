@@ -40,6 +40,17 @@ A 60 fps camera and a notebook tilted 45–60° give the best tracking.
 - **The Gemini reader is on by default.** It sends an image of the reconstructed pen strokes, not camera video, to Google through a signed-in `agy` command-line tool. Without `agy`, use the local reader.
 - Saved clips contain the full camera picture, including anything below the horizon line. Clips, captures and personal training samples stay on your computer and are ignored by git.
 
+## The model
+
+The local reader is a one-dimensional convolutional neural network (CNN) with **3.6 million parameters**, trained for this project. It reads the path of the pen as a sequence of movements, not as a picture of the writing.
+
+- **Input:** 11 measurements for each small step along the path, such as direction, speed and pen tilt.
+- **Network:** 12 convolutional blocks. Some look at neighbouring steps and others at steps further apart, so the model sees both single strokes and whole words.
+- **Squeeze-and-excitation:** each block looks at the whole line of writing and turns its internal signals up or down to match. This is meant to help it adapt to each writer's slant, speed and style.
+- **Output:** a probability for each letter, digit, space and apostrophe. It is trained with CTC loss, so it doesn't need to be told where each letter starts and ends. A beam search then uses a word list to pick the most likely text.
+
+The model file is 6.9 MB and runs in the browser. It does not distinguish capital letters from lowercase. See the [pipeline guide](docs/ML_PIPELINE.md#model) for training details.
+
 ## Accuracy
 
 These are results for the model in this repository, using the same beam-search settings as the app. CER and WER are character and word error rates, so lower is better.
