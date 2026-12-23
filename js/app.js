@@ -280,13 +280,13 @@ class PenTopStudioApp {
     fetch('/api/neon-status', { headers: API_HEADERS })
       .then((r) => r.json())
       .then((info) => {
-        $('neonStatusNote').textContent = info.available
-          ? 'Connected via local agy CLI (read-only sandbox)'
-          : 'agy CLI not found on server PATH';
+        if (info.available) {
+          $('neonStatusNote').textContent = 'Uses the agy CLI on this computer (read-only sandbox)';
+        } else {
+          this.disableNeon('Not available: the agy CLI is not installed. Using the local reader.');
+        }
       })
-      .catch(() => {
-        $('neonStatusNote').textContent = 'Start via node server.mjs to enable Neon';
-      });
+      .catch(() => this.disableNeon('Start via node server.mjs to enable Neon'));
 
     // Lazy-load local ONNX Neural CTC Worker on demand so idle page uses ~0 MB WASM RAM!
     const note = $('neuralStatusNote');
@@ -295,6 +295,14 @@ class PenTopStudioApp {
     }
     this.refreshPersonalSampleCount();
     this.updateCalibrationStatusUI();
+  }
+
+  /** Switch to the local reader when Gemini can't be used on this computer. */
+  disableNeon(reason) {
+    $('chkUseNeon').checked = false;
+    $('chkUseNeon').disabled = true;
+    $('selNeonModel').disabled = true;
+    $('neonStatusNote').textContent = reason;
   }
 
   ensureNeuralReady() {
@@ -1313,7 +1321,7 @@ class PenTopStudioApp {
     $('transcriptMeta').textContent = 'Waiting for writing';
     $('transcriptSkeleton').classList.add('hidden');
     $('transcriptOutput').classList.remove('hidden');
-    $('transcriptOutput').textContent = 'Record your pen movement and click Read with Neon to transcribe what you wrote.';
+    $('transcriptOutput').textContent = 'Record your pen movement and click Read Passage to transcribe what you wrote.';
     $('transcriptOutput').classList.add('transcript-placeholder');
     $('transcriptSecondary').classList.add('hidden');
     $('transcriptSecondary').textContent = '';
@@ -1786,7 +1794,7 @@ class PenTopStudioApp {
     } finally {
       if (myDecodeToken === this.decodeToken) {
         btn.disabled = !this.kinematics.hasAnyWriting();
-        btn.textContent = 'Read with Neon';
+        btn.textContent = 'Read Passage';
       }
     }
   }

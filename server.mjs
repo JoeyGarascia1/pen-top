@@ -41,18 +41,24 @@ const ALLOWED_NEON_MODELS = new Set([
   'gemini-4-neon-xhigh',
 ]);
 
+/** Returns the path of the `agy` CLI, or null when it isn't installed. */
 function resolveAgyBinary() {
-  const home = process.env.HOME || '';
-  const candidates = [
-    path.join(home, '.local', 'bin', 'agy'),
-    '/usr/local/bin/agy',
-    '/opt/homebrew/bin/agy',
-    'agy',
+  const dirs = [
+    path.join(process.env.HOME || '', '.local', 'bin'),
+    '/usr/local/bin',
+    '/opt/homebrew/bin',
+    ...(process.env.PATH || '').split(path.delimiter).filter(Boolean),
   ];
-  for (const c of candidates) {
-    if (c === 'agy' || fs.existsSync(c)) return c;
+  for (const dir of dirs) {
+    const candidate = path.join(dir, 'agy');
+    try {
+      fs.accessSync(candidate, fs.constants.X_OK);
+      return candidate;
+    } catch {
+      // Not in this folder
+    }
   }
-  return 'agy';
+  return null;
 }
 
 const AGY_BIN = resolveAgyBinary();
@@ -333,12 +339,15 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'GET' && cleanUrl === '/api/neon-status') {
-      const exists = AGY_BIN === 'agy' || fs.existsSync(AGY_BIN);
-      sendJson(res, 200, { available: exists, defaultModel: 'gemini-4-neon-low' });
+      sendJson(res, 200, { available: AGY_BIN !== null, defaultModel: 'gemini-4-neon-low' });
       return;
     }
 
     if (req.method === 'POST' && cleanUrl === '/api/decode-neon') {
+      if (!AGY_BIN) {
+        sendJson(res, 503, { ok: false, error: 'The agy command-line tool is not installed' });
+        return;
+      }
       try {
         const body = await readJsonBody(req);
         const dataUrl = String(body.sheetDataUrl || '');

@@ -633,6 +633,11 @@ code {
 .select:focus-visible,
 .textarea:focus-visible,
 .slider:focus-visible,
+.toggle-control:has(input:disabled) {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
 .toggle-control input:focus-visible + .toggle-track {
   outline: 2px solid var(--primary);
   outline-offset: 2px;

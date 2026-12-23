@@ -159,7 +159,7 @@ NEVER THE PAPER</textarea>
             <div class="skeleton-line skeleton-w55"></div>
           </div>
 
-          <div id="transcriptOutput" class="transcript-body transcript-placeholder">Record your pen movement and click Read with Neon to transcribe what you wrote.</div>
+          <div id="transcriptOutput" class="transcript-body transcript-placeholder">Record your pen movement and click Read Passage to transcribe what you wrote.</div>
           <div id="transcriptSecondary" class="transcript-secondary hidden"></div>
         </section>
 
@@ -207,8 +207,8 @@ NEVER THE PAPER</textarea>
             </div>
 
             <div class="btn-row">
-              <button id="btnReadPassage" class="btn btn-primary" type="button" disabled title="Transcribe full passage with Gemini 4 Neon (Shortcut: D)">
-                Read with Neon
+              <button id="btnReadPassage" class="btn btn-primary" type="button" disabled title="Transcribe the full passage (Shortcut: D)">
+                Read Passage
               </button>
               <button id="btnCopySheet" class="btn btn-secondary" type="button" disabled title="Copy high-res passage sheet PNG">
                 Copy Image
@@ -417,7 +417,7 @@ NEVER THE PAPER</textarea>
             <span id="ftSavedCount" class="meta-caption">0 personal samples saved</span>
           </div>
           <p class="field-help">
-            Once saved, run <code>python3 ml/finetune_personal.py</code> (~2 min on M1 GPU) to fine-tune and hot-update the browser model.
+            Fine-tuning needs a trained checkpoint in <code>ml/checkpoints/</code>, which the GitHub download doesn't include. See <code>docs/ML_PIPELINE.md</code>. With a checkpoint in place, run <code>python3 ml/finetune_personal.py</code>, then reload this page.
           </p>
         </div>
 
@@ -481,7 +481,7 @@ NEVER THE PAPER</textarea>
             <li><strong>Aim for a 45°–60° angle to the paper:</strong> Either prop the top of your notebook up on a binder facing the camera (with a book in front blocking the page) or place your camera higher looking down. Flat 10° laptop angles hide up/down strokes in depth.</li>
             <li><strong>Block the paper:</strong> Drag the red line across the camera view so the entire page stays below it.</li>
             <li><strong>Lock onto the pen top:</strong> Click directly on the very top cap of your pen in the camera view to lock tracking and ignore your shirt and room.</li>
-            <li><strong>Write &amp; read:</strong> Press <em>Record</em>, write naturally across lines, then click <em>Read with Neon</em>.</li>
+            <li><strong>Write &amp; read:</strong> Press <em>Record</em>, write naturally across lines, then click <em>Read Passage</em>.</li>
           </ol>
         </div>
       </div>

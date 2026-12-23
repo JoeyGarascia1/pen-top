@@ -63,7 +63,7 @@ If the model can't load, [recognizer.js](../js/recognizer.js) falls back to simp
 
 ### Gemini reader
 
-The reconstructed passage is rendered as a PNG and posted to the local server, which passes it to the `agy` command-line tool. `agy` sends the image to Google. Replies that don't match the expected JSON format are rejected.
+The reconstructed passage is rendered as a PNG and posted to the local server, which passes it to the `agy` command-line tool. `agy` sends the image to Google. If `agy` isn't installed, the app turns this option off and uses the local reader. Replies that don't match the expected JSON format are rejected.
 
 ## Server security
 

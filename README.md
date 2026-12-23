@@ -4,6 +4,10 @@ PenTop reads handwriting without looking at the page. A webcam watches only the 
 
 It started as a science project with one question: can a computer read handwritten sentences while the paper is hidden from view?
 
+![PenTop's demo. On the left, a simulated camera sees only the top of a pen above a red line. On the right, the reconstructed writing is read as "Track only the top, never the paper".](docs/images/demo.png)
+
+*The built-in demo, using a simulated pen and the local reader.*
+
 - **No special pen.** It tracks the cap and upper barrel of a plain pen, with no markers or sensors.
 - **Runs in the browser.** Tracking and the neural decoder run locally, and the server has no npm dependencies.
 - **Two readers.** A small handwriting model runs offline. Gemini can optionally read the reconstructed passage as an image.
@@ -20,7 +24,7 @@ node server.mjs
 
 Open <http://localhost:4173>. To use another port, run `PORT=5000 node server.mjs`.
 
-To try it without a camera, switch the input to **Demo** and press **Write Blind Demo**. The passage is read automatically at the end, using Gemini unless you have turned it off. The local reader gets the two-line sample right, but makes some mistakes on the three-line one.
+To try it without a camera, switch the input to **Demo** and press **Write Blind Demo**. The passage is read automatically at the end. The local reader gets the two-line sample right, but makes some mistakes on the three-line one.
 
 To use your own pen:
 
@@ -29,7 +33,7 @@ To use your own pen:
 3. Click the top of your pen to lock the tracker onto it.
 4. Open **Settings → Camera → Calibrate Writing** and make the four short strokes it asks for. This step is optional but recommended.
 5. Press **Record** (or `R`), write, then press **Stop**.
-6. Click **Read with Neon**. To stay offline, first turn off **Use Gemini 4 Neon when reading** in **Settings → Decoding**.
+6. Click **Read Passage**. If you have the `agy` command-line tool installed, this uses Gemini. To stay offline, first turn off **Use Gemini 4 Neon when reading** in **Settings → Decoding**.
 
 A 60 fps camera and a notebook tilted 45–60° give the best tracking.
 
@@ -37,7 +41,8 @@ A 60 fps camera and a notebook tilted 45–60° give the best tracking.
 
 - The server listens only on `127.0.0.1`.
 - With the local reader, nothing leaves your computer.
-- **The Gemini reader is on by default.** It sends an image of the reconstructed pen strokes, not camera video, to Google through a signed-in `agy` command-line tool. Without `agy`, use the local reader.
+- **The Gemini reader is on by default if the `agy` command-line tool is installed.** It sends an image of the reconstructed pen strokes, not camera video, to Google. Without `agy`, the app uses the local reader.
+- Each image sent to Gemini is also saved in `captures/`. **Only the eight newest are kept**, and older ones are deleted automatically, so copy any you want to keep.
 - Saved clips contain the full camera picture, including anything below the horizon line. Clips, captures and personal training samples stay on your computer and are ignored by git.
 
 ## The model
