@@ -223,7 +223,9 @@ export class SyntheticPenSimulator {
           const sy = gy + stroke[0][1] * charH;
 
           if (samples.length > 0) {
-            pushInterp(prevX, prevY, sx, sy, false, 3.0, 30);
+            // Keep lifts below letter height, as in the model's training data. Higher lifts
+            // drown out the letters and garble the local transcript.
+            pushInterp(prevX, prevY, sx, sy, false, 3.0, charH * 0.4);
           }
           // Brief touch-down settle
           for (let d = 0; d < 3; d++) {

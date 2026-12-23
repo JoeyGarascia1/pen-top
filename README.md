@@ -20,7 +20,7 @@ node server.mjs
 
 Open <http://localhost:4173>. To use another port, run `PORT=5000 node server.mjs`.
 
-To see the tracking without a camera, switch the input to **Demo** and press **Write Blind Demo**. The local reader currently misreads the demo's simulated lettering, so expect a garbled transcript there.
+To try it without a camera, switch the input to **Demo** and press **Write Blind Demo**. The passage is read automatically at the end, using Gemini unless you have turned it off. The local reader gets the two-line sample right, but makes some mistakes on the three-line one.
 
 To use your own pen:
 
