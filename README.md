@@ -52,7 +52,7 @@ The local reader is a one-dimensional convolutional neural network (CNN) with **
 - **Input:** 11 measurements for each small step along the path, such as direction, speed and pen tilt.
 - **Network:** 12 convolutional blocks. Some look at neighbouring steps and others at steps further apart, so the model sees both single strokes and whole words.
 - **Squeeze-and-excitation:** each block looks at the whole line of writing and turns its internal signals up or down to match. This is meant to help it adapt to each writer's slant, speed and style.
-- **Output:** a probability for each letter, digit, space and apostrophe. It is trained with CTC loss, so it doesn't need to be told where each letter starts and ends. A beam search then uses a word list to pick the most likely text.
+- **Output:** a probability for each letter, digit, space and apostrophe. It is trained with CTC loss, so it doesn't need to be told where each letter starts and ends. A prefix beam search then combines a 46.7k-word list with a 5-gram character language model to pick the most likely text.
 
 The model file is 6.9 MB and runs in the browser. It does not distinguish capital letters from lowercase. See the [pipeline guide](docs/ML_PIPELINE.md#model) for training details.
 
@@ -79,15 +79,17 @@ index.html, styles.css   App interface
 server.mjs               Local web server and Gemini bridge
 js/
   app.js                 Main controller
-  direct-hd-tracker.js   Pen-top and barrel-angle tracking
+  pen-pose-tracker.js    Barrel-patch (x, y, angle) pen-top tracker
+  direct-hd-tracker.js   Legacy 15x15 spot + barrel-edge tracker
+  line-splitter.js       Post-recording multi-line return-sweep splitter
   vision-engine.js       Fallback tracker
-  kinematics.js          Smoothing, calibration, pen lifts and line breaks
+  kinematics.js          Calibration, pen lifts, line splitting and sheet rendering
   neural-recognizer.js   Client for the decoder worker
-  neural-worker.js       Neural model and beam search, in a Web Worker
+  neural-worker.js       Neural model and word + char 5-gram beam search, in a Web Worker
   recognizer.js          Template-matching fallback and Gemini client
   experiment-log.js      Accuracy log for your own tests
   simulator.js           Demo mode
-models/                  Trained model, word list and word pairs
+models/                  Trained model, word list and char 5-gram language model
 vendor/ort/              ONNX Runtime Web 1.20.1
 ml/                      Training, export and fine-tuning scripts
 docs/                    Technical documentation

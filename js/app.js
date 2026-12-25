@@ -11,7 +11,7 @@
  */
 
 import { PlainPenVisionEngine } from './vision-engine.js';
-import { DirectHdTipTracker } from './direct-hd-tracker.js';
+import { DirectHdTipTracker } from './pen-pose-tracker.js';
 import { PassageKinematicsRecorder } from './kinematics.js';
 import { SyntheticPenSimulator } from './simulator.js';
 import { LocalPassageRecognizer, decodePassageWithNeon } from './recognizer.js';
@@ -316,16 +316,13 @@ class PenTopStudioApp {
       if (ok && this.neuralRecognizer.meta) {
         const m = this.neuralRecognizer.meta;
         const lexK = this.neuralRecognizer.lexiconSize
-          ? `${(this.neuralRecognizer.lexiconSize / 1000).toFixed(1)}k words`
+          ? `${(this.neuralRecognizer.lexiconSize / 1000).toFixed(1)}k words + char 5-gram`
           : 'greedy';
-        const bgK = this.neuralRecognizer.bigramSize
-          ? ` + ${(this.neuralRecognizer.bigramSize / 1000).toFixed(1)}k bigrams`
-          : '';
         const featTag = m.inFeatures >= 11 ? '11ch shaft' : '8ch';
         const mtTag = this.neuralRecognizer.crossOriginIsolated
           ? `${this.neuralRecognizer.threads}T MT-WASM`
           : 'WASM';
-        note.textContent = `Ready · ${m.sizeMB} MB (${featTag}, ${mtTag}) · ${lexK}${bgK}`;
+        note.textContent = `Ready · ${m.sizeMB} MB (${featTag}, ${mtTag}) · ${lexK}`;
       } else {
         note.textContent = 'Model not exported yet — using template fallback';
       }
@@ -1848,9 +1845,10 @@ class PenTopStudioApp {
     const text = ($('inpFtPrompt')?.value || '').trim();
     if (!text) return this.showToast('Enter the sentence you wrote first.');
     const lines = [];
+    const rawLines = [];
     for (const line of this.kinematics.lines) {
       if (!line.samples || line.samples.length < 6) continue;
-      const pts = this.kinematics.getProcessedLinePoints(line, 'projected');
+      const pts = this.kinematics.getProcessedLinePoints(line, 'projected', { forNeural: true });
       const compact = pts.map((p) => ({
         x: Number(p.x.toFixed(5)),
         y: Number(p.y.toFixed(5)),
@@ -1860,7 +1858,20 @@ class PenTopStudioApp {
         penDown: Boolean(p.penDown),
         gap: Boolean(p.gap),
       }));
-      if (compact.length >= 6) lines.push(compact);
+      // Also preserve raw camera-space (tx, ty, ux, uy, t) so recordings survive future v4 geometry upgrades!
+      const rawCompact = line.samples.map((s) => ({
+        tx: Number((s.tx ?? 0).toFixed(5)),
+        ty: Number((s.ty ?? 0).toFixed(5)),
+        ux: Number((s.ux ?? 0).toFixed(4)),
+        uy: Number((s.uy ?? 1).toFixed(4)),
+        av: s.angleValid !== false,
+        t: Math.round(s.t ?? 0),
+        gap: Boolean(s.gap),
+      }));
+      if (compact.length >= 6) {
+        lines.push(compact);
+        rawLines.push(rawCompact);
+      }
     }
     if (lines.length === 0) return this.showToast('Record yourself writing the prompt first.');
 
@@ -1871,10 +1882,14 @@ class PenTopStudioApp {
         body: JSON.stringify({
           text,
           lines,
+          rawLines,
           source: this.source,
           calibrated: this.kinematics.calibration.isCalibrated,
           leverLengthPx: this.kinematics.config.leverLengthPx,
           cameraAngleDeg: this.kinematics.config.cameraElevationDeg,
+          mirrorX: this.kinematics.config.mirrorX,
+          invertY: this.kinematics.config.invertY,
+          yGain: this.kinematics.config.yGain,
         }),
       });
       const data = await res.json();

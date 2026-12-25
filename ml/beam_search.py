@@ -1,18 +1,29 @@
 """
-Fast Blank-Pruned CTC Prefix Beam Search with:
-  - 46.7k English Unigram + 10.4k Bigram LM
-  - Prefix-Trie Lookahead (guides in-progress words char-by-char, eliminating the delayed LM cliff!)
-  - Temperature Scaling (T=1.15) + Beam Width 24 + Double-Space Guard
-  - Conservative Bigram-Gated Compound-Word Space Splitter
+Turns the network's character log-probabilities into text.
 
-Mirrors the exact algorithm implemented in js/neural-worker.js.
+  - CTC prefix beam search over a tree of prefixes (each prefix is one node, so merging is exact)
+  - One language model that gives a probability to every character:
+        P(word so far) = w * share of the word list that starts this way  +  (1 - w) * character n-gram (with a floor)
+    so unfinished words are scored on the same scale as finished ones, and unknown words are possible but dearer
+  - read_passage(): one text per line from several readings of it (different lever lengths)
+
+Settings live in models/charlm.json under "decoder"; ml/tune_decoder.mjs rewrites them.
+js/neural-worker.js holds the same algorithm. ml/test_decoder_parity.py checks that both give the same text.
 """
 import json
 import math
 from pathlib import Path
+
 import numpy as np
 
-from model import VOCAB, IDX_TO_CHAR
+from model import VOCAB, IDX_TO_CHAR  # noqa: F401  (IDX_TO_CHAR re-exported for older scripts)
+
+NEG = -math.inf
+N_SYM = len(VOCAB)  # 39: blank + 38 characters
+SPACE = 1
+SAFE = "".join(chr(c) for c in range(33, 127) if chr(c) not in '"\\')
+DEFAULTS = dict(width=48, alpha=0.6, beta=0.0, gamma=1.5, temperature=1.15, topK=8, minLogProb=-6.0, blankSkip=-0.02, wordShare=0.8, floor=0.08,
+                nbest=8, leverSharpness=4.0)
 
 
 def levenshtein(a, b) -> int:
@@ -47,232 +58,270 @@ def compute_cer_wer(refs: list[str], hyps: list[str]):
     return (100.0 * c_ed / max(1, c_ref)), (100.0 * w_ed / max(1, w_ref))
 
 
-class WordLexicon:
-    def __init__(self, json_path: Path, bigrams_path: Path | None = None):
-        data = json.loads(json_path.read_text(encoding="utf-8"))
-        self.words: dict[str, float] = {}
-        self.prefix_max_lp: dict[str, float] = {}
-        for w, lp100 in zip(data["words"], data["logp100"]):
-            lp = lp100 / 100.0
-            self.words[w] = lp
-            for k in range(1, len(w) + 1):
-                pref = w[:k]
-                prev_lp = self.prefix_max_lp.get(pref)
-                if prev_lp is None or lp > prev_lp:
-                    self.prefix_max_lp[pref] = lp
-
-        self.bigrams: dict[str, float] = {}
-        if bigrams_path is None:
-            cand = json_path.parent / "bigrams.json"
-            if cand.exists():
-                bigrams_path = cand
-        if bigrams_path and bigrams_path.exists():
-            bdata = json.loads(bigrams_path.read_text(encoding="utf-8"))
-            for k, v in bdata.get("bigrams", {}).items():
-                self.bigrams[k] = v / 100.0
-
-    def word_bonus(self, word: str, prev_word: str = "", bigram_weight: float = 0.65) -> float:
-        w = word.replace("'", "")
-        if not w:
-            return 0.0
-        lp = self.words.get(w)
-        score = max(0.25, 2.2 + 0.14 * lp) if lp is not None else -0.55
-        if prev_word and self.bigrams:
-            pw = prev_word.replace("'", "")
-            bg = self.bigrams.get(f"{pw} {w}")
-            if bg is not None:
-                score += bigram_weight * bg
-        return score
-
-    def prefix_lookahead_bonus(self, partial_word: str) -> float:
-        w = partial_word.replace("'", "")
-        if not w:
-            return 0.0
-        mlp = self.prefix_max_lp.get(w)
-        if mlp is not None:
-            return max(0.25, 2.2 + 0.14 * mlp)
-        return -0.55
-
-    def split_merged_words(self, text: str) -> str:
-        """
-        Conservative post-pass for CTC's #1 error (' ' -> <DEL>):
-        Splits OOV or ultra-rare merged tokens ONLY when both halves form a
-        verified high-confidence English bigram (bg >= 0.70).
-        """
-        if not text:
-            return text
-        out = []
-        for tok in text.split():
-            clean = tok.replace("'", "")
-            if len(clean) < 5 or self.words.get(clean, -99.0) > -12.0 or "'" in tok:
-                out.append(tok)
-                continue
-            best_split = None
-            best_score = -1e9
-            for k in range(1, len(clean)):
-                a, b = clean[:k], clean[k:]
-                if (len(a) == 1 and a not in ("a", "i")) or (len(b) == 1 and b not in ("a", "i")):
-                    continue
-                lpa = self.words.get(a)
-                lpb = self.words.get(b)
-                if lpa is None or lpb is None:
-                    continue
-                bg = self.bigrams.get(f"{a} {b}", 0.0)
-                if bg < 0.70 or lpa < -9.5 or lpb < -9.5:
-                    continue
-                sc = lpa + lpb + 5.0 * bg
-                if sc > best_score:
-                    best_score = sc
-                    best_split = (a, b)
-            if best_split is not None:
-                out.extend(best_split)
-            else:
-                out.append(tok)
-        return " ".join(out)
-
-
-def _logsumexp2(a: float, b: float) -> float:
-    if a == -math.inf:
+def _lae(a: float, b: float) -> float:
+    """log(exp(a) + exp(b))"""
+    if a == NEG:
         return b
-    if b == -math.inf:
+    if b == NEG:
         return a
     if a > b:
         return a + math.log1p(math.exp(b - a))
     return b + math.log1p(math.exp(a - b))
 
 
-def _last_two_words(pref: str) -> tuple[str, str]:
-    s = pref.rstrip()
-    if not s:
-        return "", ""
-    sp1 = s.rfind(" ")
-    if sp1 < 0:
-        return "", s
-    last_w = s[sp1 + 1 :]
-    sp2 = s.rfind(" ", 0, sp1)
-    prev_w = s[sp2 + 1 : sp1] if sp2 >= 0 else s[:sp1]
-    return prev_w, last_w
+class WordLexicon:
+    """Word list + character n-gram. (The name is kept for the scripts that import it.)
+
+    A state is (context, context length, word-list node or -1, n-gram log-prob of the word so far, log-prob already paid)."""
+
+    def __init__(self, json_path: Path, lm_path: Path | None = None):
+        json_path = Path(json_path)
+        lex = json.loads(json_path.read_text(encoding="utf-8"))
+        lm = json.loads(Path(lm_path or json_path.parent / "charlm.json").read_text(encoding="utf-8"))
+        self.opts = {**DEFAULTS, **lm.get("decoder", {})}
+        self.order = lm["order"]
+        sym = {c: i + 1 for i, c in enumerate(lm["symbols"])}
+        self.kid: dict[int, int] = {}
+        self.mass = [0.0]
+        self.word_p = [0.0]
+        for w, lp100 in zip(lex["words"], lex["logp100"]):
+            p = math.exp(lp100 / 100)
+            n = 0
+            self.mass[0] += p
+            for c in w:
+                k = n * N_SYM + sym[c]
+                n = self.kid.get(k, 0)
+                if not n:
+                    n = self.kid[k] = len(self.mass)
+                    self.mass.append(0.0)
+                    self.word_p.append(0.0)
+                self.mass[n] += p
+            self.word_p[n] += p
+        self.prob: dict[int, float] = {}
+        self.bow: dict[int, float] = {}
+        code = {c: i for i, c in enumerate(SAFE)}
+        s, step, i, ctx = lm["trie"], lm["step"], 0, [0]
+        while i < len(s):
+            v = code[s[i]]
+            if v == 76:
+                ctx.pop()
+                i += 1
+                continue
+            inner = v >= 38
+            key = ctx[-1] * N_SYM + (v - 38 if inner else v) + 1
+            self.prob[key] = -step * code[s[i + 1]]
+            i += 2
+            if inner:
+                self.bow[key] = -step * code[s[i]]
+                ctx.append(key)
+                i += 1
+        self.set_mix(self.opts["wordShare"], self.opts["floor"])
+
+    def set_mix(self, word_share: float, floor: float):
+        """floor = share of plain "any character is possible", so names and odd spellings stay affordable"""
+        self.w, self.floor = word_share, floor
+        self.log_rest = math.log(1 - word_share)
+        self.lift = floor / (N_SYM - 1)
+
+    def _char(self, ctx: int, n: int, c: int) -> float:
+        return math.log((1 - self.floor) * math.exp(self._ngram(ctx, n, c)) + self.lift)
+
+    def _ngram(self, ctx: int, n: int, c: int) -> float:
+        bo = 0.0
+        while True:
+            p = self.prob.get(ctx * N_SYM + c)
+            if p is not None:
+                return bo + p
+            if n == 0:
+                return bo - 9.2
+            bo += self.bow.get(ctx, 0.0)
+            n -= 1
+            ctx %= N_SYM ** n
+
+    def start(self):
+        return (SPACE, 1, 0, self.log_rest, 0.0)
+
+    def step(self, st, c: int):
+        """-> (new state, log-prob of character c after this state)"""
+        ctx, n, node, rest, paid = st
+        rest += self._char(ctx, n, c)
+        ctx = ctx * N_SYM + c
+        n += 1
+        if n > self.order - 1:
+            n = self.order - 1
+            ctx %= N_SYM ** n
+        if c == SPACE:
+            m = self.word_p[node] if node >= 0 else 0.0
+            tot = _lae(math.log(self.w * m / self.mass[0]) if m > 0 else NEG, rest)
+            return (ctx, n, 0, self.log_rest, 0.0), tot - paid
+        if node >= 0:
+            node = self.kid.get(node * N_SYM + c, -1)
+        tot = _lae(math.log(self.w * self.mass[node] / self.mass[0]) if node >= 0 else NEG, rest)
+        return (ctx, n, node, rest, tot), tot - paid
+
+    def text_logprob(self, text: str) -> float:
+        st, tot = self.start(), 0.0
+        for ch in text + " ":
+            st, d = self.step(st, VOCAB.index(ch))
+            tot += d
+        return tot
 
 
-def ctc_prefix_beam_search(
-    log_probs: np.ndarray,
-    lexicon: WordLexicon | None = None,
-    beam_width: int = 24,
-    lm_weight: float = 1.35,
-    bigram_weight: float = 0.65,
-    lookahead_weight: float = 0.85,
-    temperature: float = 1.15,
-    top_k_chars: int = 6,
-    blank_skip_thresh: float = -0.02,
-    split_compounds: bool = True,
-) -> str:
-    """
-    Blank-Pruned CTC Prefix Beam Search with Prefix-Trie Lookahead,
-    Temperature Scaling, Bigram Scoring, and Double-Space Guard.
-    """
-    T, C = log_probs.shape
+class _Node:
+    __slots__ = ("par", "c", "st", "lm", "nw", "nc", "pb", "pn", "qb", "qn", "t", "kids", "tot")
 
-    # Optional temperature scaling (softens over-confident acoustic spikes so lexicon can rescue 1-letter ties)
-    if abs(temperature - 1.0) > 1e-3:
-        scaled = log_probs / float(temperature)
-        m = scaled.max(axis=-1, keepdims=True)
-        lp_work = scaled - (m + np.log(np.sum(np.exp(scaled - m), axis=-1, keepdims=True)))
-    else:
-        lp_work = log_probs
+    def __init__(self, par, c, st, lm, nw, nc):
+        self.par, self.c, self.st, self.lm, self.nw, self.nc = par, c, st, lm, nw, nc
+        self.pb = self.pn = self.qb = self.qn = NEG
+        self.t = -1
+        self.kids = {}
+        self.tot = 0.0
 
-    # Blank-frame pruning (preserves 1 blank separator between non-blank clusters for double letters!)
-    if blank_skip_thresh < 0.0:
-        kept = []
-        prev_t = -2
-        for t in range(T):
-            if lp_work[t, 0] < blank_skip_thresh:
-                if kept and t > prev_t + 1:
-                    kept.append(t - 1)
-                kept.append(t)
-                prev_t = t
-        if not kept:
-            return ""
-    else:
-        kept = range(T)
 
-    # beams: dict[prefix -> (pb, pnb, committed_lm, lookahead_lm)]
-    beams: dict[str, tuple[float, float, float, float]] = {"": (0.0, -math.inf, 0.0, 0.0)}
+def beam_nbest(log_probs: np.ndarray, lexicon: WordLexicon | None = None, **over):
+    """-> list of (score, text), best first. Overrides: any key of DEFAULTS."""
+    o = {**(lexicon.opts if lexicon else {**DEFAULTS, "alpha": 0.0, "gamma": 0.0}), **over}
+    if lexicon is not None:
+        lexicon.set_mix(o["wordShare"], o["floor"])
+    alpha, beta, gamma = o["alpha"], o["beta"], o["gamma"]
+    x = np.asarray(log_probs, dtype=np.float64) / o["temperature"]
+    m = x.max(axis=1, keepdims=True)
+    x = x - (m + np.log(np.exp(x - m).sum(axis=1, keepdims=True)))
 
-    for t in kept:
-        row = lp_work[t]
-        p_b_step = float(row[0])
-        top_ids = np.argpartition(row[1:], -top_k_chars)[-top_k_chars:] + 1
-        next_beams: dict[str, list[float]] = {}
+    frames, prev = [], -2  # skip near-certain blanks, but keep one before each group so double letters survive
+    for t in np.nonzero(x[:, 0] < o["blankSkip"])[0].tolist():
+        if frames and t > prev + 1:
+            frames.append(t - 1)
+        frames.append(t)
+        prev = t
 
-        def _upd(pref: str, pb: float, pnb: float, c_lm: float, la_lm: float):
-            cur = next_beams.get(pref)
-            if cur is None:
-                next_beams[pref] = [pb, pnb, c_lm, la_lm]
-            else:
-                cur[0] = _logsumexp2(cur[0], pb)
-                cur[1] = _logsumexp2(cur[1], pnb)
-                cur[2] = c_lm
-                cur[3] = la_lm
-
-        for pref, (pb, pnb, c_lm, la_lm) in beams.items():
-            p_tot = _logsumexp2(pb, pnb)
-            _upd(pref, p_tot + p_b_step, -math.inf, c_lm, la_lm)
-
-            last_ch = pref[-1] if pref else ""
-            for idx in top_ids:
-                lp = float(row[idx])
-                if lp < -9.0:
+    root = _Node(None, 0, lexicon.start() if lexicon else None, 0.0, 0, 0)
+    root.pb = 0.0
+    beams = [root]
+    for t in frames:
+        row = x[t].tolist()
+        ids = [c for c in range(1, N_SYM) if row[c] >= o["minLogProb"]]
+        if len(ids) > o["topK"]:
+            ids = sorted(ids, key=lambda c: -row[c])[: o["topK"]]
+        nxt = []
+        for n in beams:
+            tot = _lae(n.pb, n.pn)
+            if n.t != t:
+                n.t, n.qb, n.qn = t, NEG, NEG
+                nxt.append(n)
+            n.qb = _lae(n.qb, tot + row[0])
+            if n.c:
+                n.qn = _lae(n.qn, n.pn + row[n.c])
+            for c in ids:
+                src = n.pb if c == n.c else tot
+                if src == NEG or (c == SPACE and n.c <= SPACE):
                     continue
-                ch = IDX_TO_CHAR[int(idx)]
-                if ch == last_ch:
-                    _upd(pref, -math.inf, pnb + lp, c_lm, la_lm)
-                    # Guard against double-space beam pollution!
-                    if pb > -math.inf and ch != " ":
-                        new_pref = pref + ch
-                        new_la = la_lm
-                        if lexicon is not None and lookahead_weight > 0:
-                            sp = new_pref.rfind(" ")
-                            cur_w = new_pref[sp + 1 :] if sp >= 0 else new_pref
-                            new_la = lookahead_weight * lm_weight * lexicon.prefix_lookahead_bonus(cur_w)
-                        _upd(new_pref, -math.inf, pb + lp, c_lm, new_la)
-                else:
-                    if ch == " " and (not pref or last_ch == " "):
-                        continue
-                    new_pref = pref + ch
-                    if ch == " ":
-                        new_c_lm = c_lm
-                        if lexicon is not None:
-                            prev_w, last_w = _last_two_words(pref)
-                            new_c_lm = c_lm + lm_weight * lexicon.word_bonus(last_w, prev_w, bigram_weight)
-                        _upd(new_pref, -math.inf, p_tot + lp, new_c_lm, 0.0)
-                    else:
-                        new_la = 0.0
-                        if lexicon is not None and lookahead_weight > 0:
-                            sp = new_pref.rfind(" ")
-                            cur_w = new_pref[sp + 1 :] if sp >= 0 else new_pref
-                            new_la = lookahead_weight * lm_weight * lexicon.prefix_lookahead_bonus(cur_w)
-                        _upd(new_pref, -math.inf, p_tot + lp, c_lm, new_la)
+                k = n.kids.get(c)
+                if k is None:
+                    st, d = lexicon.step(n.st, c) if lexicon else (None, 0.0)
+                    k = n.kids[c] = _Node(n, c, st, n.lm + d, n.nw + (c == SPACE), n.nc + 1)
+                if k.t != t:
+                    k.t, k.qb, k.qn = t, NEG, NEG
+                    nxt.append(k)
+                k.qn = _lae(k.qn, src + row[c])
+        for n in nxt:
+            n.pb, n.pn = n.qb, n.qn
+            n.tot = _lae(n.pb, n.pn) + alpha * n.lm + beta * n.nw + gamma * n.nc
+        nxt.sort(key=lambda n: -n.tot)
+        for n in nxt[o["width"]:]:
+            n.pb = n.pn = NEG
+        beams = nxt[: o["width"]]
 
-        scored = sorted(
-            next_beams.items(),
-            key=lambda kv: _logsumexp2(kv[1][0], kv[1][1]) + kv[1][2] + kv[1][3],
-            reverse=True,
-        )[:beam_width]
-        beams = {k: (v[0], v[1], v[2], v[3]) for k, v in scored}
+    out = []
+    for n in beams:
+        lm, nw = n.lm, n.nw
+        if n.c > SPACE:  # close the last word
+            nw += 1
+            if lexicon:
+                lm += lexicon.step(n.st, SPACE)[1]
+        chars, y = [], n
+        while y.par is not None:
+            chars.append(VOCAB[y.c])
+            y = y.par
+        out.append((_lae(n.pb, n.pn) + alpha * lm + beta * nw + gamma * n.nc, "".join(reversed(chars)).strip()))
+    out.sort(key=lambda r: -r[0])
+    return out
 
-    best_pref = ""
-    best_score = -math.inf
-    for pref, (pb, pnb, c_lm, _) in beams.items():
-        clean = pref.strip()
-        final_lm = c_lm
-        if lexicon is not None and clean and not pref.endswith(" "):
-            prev_w, last_w = _last_two_words(clean)
-            final_lm += lm_weight * lexicon.word_bonus(last_w, prev_w, bigram_weight)
-        sc = _logsumexp2(pb, pnb) + final_lm
-        if sc > best_score:
-            best_score = sc
-            best_pref = clean
 
-    if lexicon is not None and split_compounds and best_pref:
-        best_pref = lexicon.split_merged_words(best_pref)
-    return best_pref
+OLD_NAMES = {"beam_width": "width", "top_k_chars": "topK", "blank_skip_thresh": "blankSkip"}
+OLD_WEIGHTS = ("lm_weight", "bigram_weight", "lookahead_weight", "split_compounds")  # meant for the previous decoder; ignored
+
+
+def ctc_prefix_beam_search(log_probs: np.ndarray, lexicon: WordLexicon | None = None, **over) -> str:
+    over = {OLD_NAMES.get(k, k): v for k, v in over.items() if k not in OLD_WEIGHTS}
+    return beam_nbest(log_probs, lexicon, **over)[0][1]
+
+
+def ctc_text_logprob(log_probs: np.ndarray, text: str) -> float:
+    """log P(text | reading), summed over every alignment (CTC forward algorithm)."""
+    y = [VOCAB.index(c) for c in text]
+    lab = [0]
+    for c in y:
+        lab += [c, 0]
+    S = len(lab)
+    rows = np.asarray(log_probs, dtype=np.float64)[:, lab].tolist()
+    a = [NEG] * S
+    a[0] = rows[0][0]
+    if S > 1:
+        a[1] = rows[0][1]
+    for row in rows[1:]:
+        b = [NEG] * S
+        for s in range(S):
+            v = a[s]
+            if s > 0:
+                v = _lae(v, a[s - 1])
+            if s > 1 and s % 2 and lab[s] != lab[s - 2]:
+                v = _lae(v, a[s - 2])
+            b[s] = v + row[s] if v != NEG else NEG
+        a = b
+    return _lae(a[S - 1], a[S - 2]) if S > 1 else a[0]
+
+
+def combine_nbest(readings, nbests, weights, lexicon: WordLexicon, o) -> str:
+    """Best text for one line: each candidate is scored by the language model plus the weighted CTC score of every reading."""
+    use = [i for i, w in enumerate(weights) if w > 0]
+    if not use:
+        return ""
+    if len(use) == 1:
+        return nbests[use[0]][0][1]
+    cands = []
+    for i in use:
+        for _, t in nbests[i][: o["nbest"]]:
+            if t and t not in cands:
+                cands.append(t)
+    best, best_s = "", NEG
+    for t in cands:
+        s = o["alpha"] * lexicon.text_logprob(t) + o["beta"] * (t.count(" ") + 1) + o["gamma"] * len(t)
+        for i in use:
+            s += weights[i] * ctc_text_logprob(readings[i], t)
+        if s > best_s:
+            best, best_s = t, s
+    return best
+
+
+def read_passage(lines: list[list[np.ndarray | None]], lexicon: WordLexicon, **over):
+    """lines[i][k] = reading of line i with lever k (None if it failed). -> (texts, lever weights)
+
+    A lever is judged on the whole passage by its beam score per character; the pen and camera are the same for every line.
+    Good levers then vote together on each line, poor ones get no weight."""
+    o = {**lexicon.opts, **over}
+    nb = [[beam_nbest(r, lexicon, **over) if r is not None else None for r in ln] for ln in lines]
+    K = max(map(len, lines))
+    quality = []
+    for k in range(K):
+        got = [ln[k][0] for ln in nb if ln[k] is not None]
+        quality.append(sum(s for s, _ in got) / max(1, sum(len(t) for _, t in got)) if got else NEG)
+    top = max(quality)
+    w = [math.exp(o["leverSharpness"] * (q - top)) if q > NEG else 0.0 for q in quality]
+    w = [x if x >= 0.05 * sum(w) else 0.0 for x in w]
+    texts = []
+    for ln, n in zip(lines, nb):
+        lw = [x if n[k] is not None else 0.0 for k, x in enumerate(w)]
+        z = sum(lw)
+        texts.append(combine_nbest(ln, n, [x / z for x in lw] if z else lw, lexicon, o))
+    return texts, [x / sum(w) for x in w]

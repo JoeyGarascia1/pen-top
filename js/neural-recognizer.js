@@ -2,7 +2,7 @@
  * PenTop Neural Passage Recognizer — Zero-Jank, Zero-Copy Web Worker Client
  *
  * Offloads ONNX Runtime Web WASM (FP16-storage -> FP32 SIMD, 2-4 threads when COOP/COEP)
- * + Blank-Pruned Prefix-Trie Bigram Beam Search + Passage-Level Auto-Lever Search
+ * + prefix beam search with a word-list + character language model + passage-level lever combination
  * to `js/neural-worker.js` using Transferable Float32Arrays.
  *
  * Supports `dispose()` to terminate the worker and immediately reclaim ~400 MB RAM
@@ -180,6 +180,14 @@ export function extractContinuousLineFeatures(pts, stepRatio = 0.19, maxSteps = 
 function packLinePoints(pts) {
   const n = pts.length;
   const buf = new Float32Array(n * 6);
+  // Subtract first valid timestamp before packing into Float32 so speed stays exact even after hours of page uptime!
+  let t0 = 0;
+  for (let i = 0; i < n; i++) {
+    if (!pts[i].gap && Number.isFinite(pts[i].t)) {
+      t0 = pts[i].t;
+      break;
+    }
+  }
   for (let i = 0; i < n; i++) {
     const p = pts[i];
     const b = i * 6;
@@ -187,7 +195,7 @@ function packLinePoints(pts) {
     buf[b + 1] = p.y || 0;
     buf[b + 2] = Number.isFinite(p.ux) ? p.ux : 0;
     buf[b + 3] = Number.isFinite(p.uy) ? p.uy : 1;
-    buf[b + 4] = p.t || 0;
+    buf[b + 4] = Number.isFinite(p.t) ? p.t - t0 : 0;
     buf[b + 5] = (p.penDown ? 1 : 0) | (p.gap ? 2 : 0);
   }
   return buf;
@@ -282,8 +290,8 @@ export class NeuralPassageRecognizer {
   }
 
   /**
-   * Prepare packed zero-copy Float32Array line candidates (including raw L=0!)
-   * and offload all ONNX + Prefix-Trie Bigram Beam Search to the Web Worker.
+   * Prepare packed zero-copy Float32Array line points
+   * and offload the network and the beam search to the Web Worker.
    */
   async decodeKinematics(kinematics) {
     if (!this.ready) {
@@ -291,33 +299,30 @@ export class NeuralPassageRecognizer {
       if (!ok) return null;
     }
 
+    // Uncalibrated clips are read from the raw pen top (lever 0), which beats every other fixed lever and the old sweep.
+    // The worker accepts several candidates per line and combines them, should a later model need that.
+    // setConfig(), not a plain assignment: getProcessedLinePoints() caches by config version, so changing leverLengthPx
+    // directly returned the same points for every lever.
     const savedLever = kinematics.config.leverLengthPx;
-    const hasLongLine = kinematics.lines.some((l) => l.samples?.length >= 16);
-    const runAutoLever = !kinematics.calibration?.isCalibrated && hasLongLine;
-
-    // Always include raw pen-top (0 px) in uncalibrated sweep so real monocular 2D unit-shaft
-    // finger-pivoting never gets trapped in the bad lever regime! Keep savedLever first for early-exit.
-    const candidateLevers = runAutoLever
-      ? [savedLever, ...[0, 110].filter((v) => v !== savedLever)]
-      : [savedLever];
+    const candidateLevers = [kinematics.calibration?.isCalibrated ? savedLever : 0];
 
     const lineCandidates = [];
     const transfers = [];
     try {
       for (const line of kinematics.lines) {
-        if (!line.samples || line.samples.length < 4) continue;
-        const candidates = [];
-        for (const candL of candidateLevers) {
-          kinematics.config.leverLengthPx = candL;
-          const pts = kinematics.getProcessedLinePoints(line, 'projected');
-          const packed = packLinePoints(pts);
-          transfers.push(packed.buffer);
-          candidates.push({ leverPx: candL, packed });
-        }
-        lineCandidates.push({ lineNumber: line.number, candidates });
+        if (line.samples?.length >= 4) lineCandidates.push({ lineNumber: line.number, candidates: [], line });
       }
+      for (const leverPx of candidateLevers) {
+        if (leverPx !== kinematics.config.leverLengthPx) kinematics.setConfig({ leverLengthPx: leverPx });
+        for (const job of lineCandidates) {
+          const packed = packLinePoints(kinematics.getProcessedLinePoints(job.line, 'projected', { forNeural: true }));
+          transfers.push(packed.buffer);
+          job.candidates.push({ leverPx, packed });
+        }
+      }
+      for (const job of lineCandidates) delete job.line;
     } finally {
-      kinematics.config.leverLengthPx = savedLever;
+      if (kinematics.config.leverLengthPx !== savedLever) kinematics.setConfig({ leverLengthPx: savedLever });
     }
 
     if (lineCandidates.length === 0) return null;

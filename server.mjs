@@ -451,10 +451,14 @@ const server = http.createServer(async (req, res) => {
         const payload = {
           text,
           lines,
+          ...(Array.isArray(body.rawLines) ? { rawLines: body.rawLines } : {}),
           source: String(body.source || 'webcam'),
           calibrated: Boolean(body.calibrated),
           leverLengthPx: Number(body.leverLengthPx || 0),
           cameraAngleDeg: Number(body.cameraAngleDeg || 45),
+          mirrorX: body.mirrorX !== false,
+          invertY: Boolean(body.invertY),
+          yGain: Number(body.yGain || 1.41),
           savedAt: new Date().toISOString(),
         };
         fs.writeFileSync(path.join(PERSONAL_ML_DIR, name), JSON.stringify(payload));

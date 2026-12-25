@@ -12,6 +12,7 @@ Automatically re-exports `models/pentop-ctc.onnx` when finished.
 """
 import argparse
 import json
+import shutil
 import subprocess
 import sys
 import time
@@ -66,7 +67,8 @@ def load_personal_lines():
                 )
                 t0 = float(valid[0].get("t", 0.0))
                 t_sec = np.asarray([(float(p.get("t", t0)) - t0) / 1000.0 for p in valid], dtype=np.float32)
-                out.append((xy, t_sec, shaft_u, norm, f.name))
+                pd = np.asarray([1.0 if p.get("penDown", True) else 0.0 for p in valid], dtype=np.float32)
+                out.append((xy, t_sec, shaft_u, pd, norm, f.name))
         except Exception:
             continue
     return out
@@ -91,7 +93,7 @@ class PersonalFineTuneDataset(Dataset):
         rng = np.random.default_rng(self.seed + self.epoch * 10007 + idx)
         # 70% user's real webcam samples (lightly augmented), 30% general handwriting replay
         if rng.random() < 0.70 or not self.replay:
-            xy, t_sec, shaft_u, text, _ = self.personal[int(rng.integers(0, len(self.personal)))]
+            xy, t_sec, shaft_u, pen_down, text, _ = self.personal[int(rng.integers(0, len(self.personal)))]
             xy = xy.copy()
             q10, q90 = np.percentile(xy[:, 1], [10, 90])
             H = max(1e-4, float(q90 - q10))
@@ -103,11 +105,14 @@ class PersonalFineTuneDataset(Dataset):
             sy = float(rng.uniform(0.90, 1.10))
             xy[:, 0] = xy[:, 0] * sx + xy[:, 1] * shear
             xy[:, 1] = xy[:, 1] * sy
+            if shaft_u is not None:  # the drawn shaft goes through the same stretch and shear
+                shaft_u = np.stack([shaft_u[:, 0] * sx + shaft_u[:, 1] * shear, shaft_u[:, 1] * sy], axis=1)
+                shaft_u = (shaft_u / np.maximum(1e-6, np.linalg.norm(shaft_u, axis=1, keepdims=True))).astype(np.float32)
             xy += rng.normal(0.0, H * float(rng.uniform(0.0, 0.02)), size=xy.shape).astype(np.float32)
             if self.in_features >= 11:
-                feats, _ = extract_11ch_features(xy, t_sec, shaft_u, None, step_ratio=0.19, max_steps=288)
+                feats, _ = extract_11ch_features(xy, t_sec, shaft_u, pen_down, step_ratio=0.19, max_steps=288)
             else:
-                feats, _ = extract_continuous_features(xy, t_sec, None, step_ratio=0.19, max_steps=288)
+                feats, _ = extract_continuous_features(xy, t_sec, pen_down, step_ratio=0.19, max_steps=288)
             if feats is None:
                 return None
             feats = apply_spec_augment(feats, rng)
@@ -131,9 +136,7 @@ def collate(batch):
     batch = [b for b in batch if b is not None]
     if not batch:
         return None
-    max_t = max(b[0].shape[0] for b in batch)
-    if max_t % 2 == 1:
-        max_t += 1
+    max_t = 288  # the browser always pads to 288; squeeze-excite averages over the padding
     B = len(batch)
     F_dim = batch[0][0].shape[1]
     feats = torch.zeros(B, max_t, F_dim, dtype=torch.float32)
@@ -155,6 +158,7 @@ def main():
     parser.add_argument("--epochs", type=int, default=16)
     parser.add_argument("--lr", type=float, default=2.5e-4)
     parser.add_argument("--base-ckpt", type=str, default="")
+    parser.add_argument("--force", action="store_true", help="install the model even if the held-out lines did not improve")
     args = parser.parse_args()
 
     items = load_personal_lines()
@@ -173,9 +177,15 @@ def main():
     num_blocks = int(ckpt.get("num_blocks", 10))
 
     # Hold out ~20% of user's own recordings for honest personal validation!
-    n_val = max(2, len(items) // 5)
-    val_items = items[-n_val:]
-    train_items = items[:-n_val]
+    # Split by prompt: the deck cycles, so the same sentence can be recorded twice and must not sit on both sides.
+    texts = sorted({it[4] for it in items})
+    np.random.default_rng(0).shuffle(texts)
+    held = set(texts[: max(2, len(texts) // 5)])
+    val_items = [it for it in items if it[4] in held]
+    train_items = [it for it in items if it[4] not in held]
+    if len(train_items) < 3:
+        print("Too few different sentences: record more prompts first.")
+        sys.exit(1)
 
     replay = []
     if V2_DATA.exists():
@@ -197,20 +207,21 @@ def main():
     def eval_personal():
         model.eval()
         refs, hyps, bhyps = [], [], []
-        for xy, t_sec, shaft_u, text, _ in val_items:
+        for xy, t_sec, shaft_u, pen_down, text, _ in val_items:
             if in_features >= 11:
-                feats, _ = extract_11ch_features(xy, t_sec, shaft_u, None, step_ratio=0.19, max_steps=288)
+                feats, _ = extract_11ch_features(xy, t_sec, shaft_u, pen_down, step_ratio=0.19, max_steps=288)
             else:
-                feats, _ = extract_continuous_features(xy, t_sec, None, step_ratio=0.19, max_steps=288)
+                feats, _ = extract_continuous_features(xy, t_sec, pen_down, step_ratio=0.19, max_steps=288)
             if feats is None:
                 continue
-            x = torch.from_numpy(feats).unsqueeze(0).to(device)
-            lp, _ = model(x)
-            lp_np = lp[0].cpu().numpy()
+            x = torch.zeros(1, 288, feats.shape[1])
+            x[0, : len(feats)] = torch.from_numpy(feats)
+            lp, _ = model(x.to(device))
+            lp_np = lp[0, : (len(feats) + 1) // 2].cpu().numpy()
             refs.append(text)
             hyps.append(greedy_ctc_decode(lp_np))
             if lexicon:
-                bhyps.append(ctc_prefix_beam_search(lp_np, lexicon=lexicon, beam_width=14, lm_weight=1.15, bigram_weight=0.65))
+                bhyps.append(ctc_prefix_beam_search(lp_np, lexicon=lexicon))
         g_cer, g_wer = compute_cer_wer(refs, hyps)
         b_cer, b_wer = compute_cer_wer(refs, bhyps) if bhyps else (g_cer, g_wer)
         return g_cer, g_wer, b_cer, b_wer, list(zip(refs, hyps, bhyps))
@@ -230,6 +241,9 @@ def main():
     for ep in range(1, args.epochs + 1):
         ds.set_epoch(ep)
         model.train()
+        for m in model.modules():
+            if isinstance(m, torch.nn.BatchNorm1d):
+                m.eval()  # keep the base statistics; a few lines cannot re-estimate them
         tot_loss = 0.0
         steps = 0
         for batch in loader:
@@ -251,11 +265,13 @@ def main():
 
         g_cer, g_wer, b_cer, b_wer, samps = eval_personal()
         print(f"Epoch {ep:02d}/{args.epochs} | loss={tot_loss/max(1,steps):.3f} | Personal Val CER: greedy={g_cer:.2f}%, beam={b_cer:.2f}%", flush=True)
-        if g_cer <= best_cer:
-            best_cer = g_cer
-            best_state = {k: v.cpu().clone() for k, v in model.state_dict().items()}
 
+    # The last epoch is the result: choosing the best epoch on the held-out lines would make the reported number too good.
+    best_cer = g_cer
+    best_state = {k: v.cpu().clone() for k, v in model.state_dict().items()}
     out_ckpt = CKPT_DIR / "pentop_ctc_personal_best.pt"
+    if best_cer >= pre_g and not args.force:
+        out_ckpt = CKPT_DIR / "pentop_ctc_personal_rejected.pt"
     torch.save(
         {
             "model_state": best_state,
@@ -271,6 +287,14 @@ def main():
         out_ckpt,
     )
     print(f"\nPersonal fine-tuning complete in {(time.time()-t0)/60:.1f} min! Saved {out_ckpt.name} (Personal CER {pre_g:.1f}% -> {best_cer:.1f}%)")
+    if out_ckpt.name.endswith("rejected.pt"):
+        print(f"Held-out lines did not improve ({pre_g:.1f}% -> {best_cer:.1f}%), so the browser model was left alone. Use --force to install it anyway.")
+        return
+    live = ROOT.parent / "models" / "pentop-ctc.onnx"
+    backup = live.with_name("pentop-ctc.base.onnx")
+    if live.exists() and not backup.exists():
+        shutil.copy2(live, backup)
+        print(f"Kept the previous model as {backup.name}")
     print("Exporting updated models/pentop-ctc.onnx ...")
     subprocess.run([sys.executable, str(ROOT / "export_onnx.py"), "--ckpt", str(out_ckpt)], check=True)
     print("Done! Hard-refresh http://localhost:4173 to use your personalized PenTop neural model.")
