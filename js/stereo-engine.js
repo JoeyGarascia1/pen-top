@@ -858,17 +858,22 @@ export class StereoCalibrator {
     // 4. Joint 7-DOF -> 9-DOF Levenberg-Marquardt BA optimizing
     //    [wx, wy, wz, phi_t, psi_t, du2Px, dt0Ms, tRead1Ms, tRead2Ms]
     //    over symmetric 2D reprojection residuals of triangulated 3D cap points!
+    const valid1Times = [];
+    for (let i = 0; i < stream1.length; i++) if (stream1[i].valid) valid1Times.push(stream1[i].t);
+    if (valid1Times.length < 16) {
+      throw new Error('Not enough valid Cam 1 frames during 3D pen wave.');
+    }
     const valid2WithIdx = [];
     for (let i = 0; i < stream2.length; i++) if (stream2[i].valid) valid2WithIdx.push(i);
-    const t1Min = stream1[2].t + 42;
-    const t1Max = stream1[stream1.length - 3].t - 42;
+    const t1Min = valid1Times[Math.min(2, valid1Times.length - 1)] + 42;
+    const t1Max = valid1Times[Math.max(0, valid1Times.length - 3)] - 42;
     const interior2Idx = valid2WithIdx.filter((idx) => {
       const t2 = stream2[idx].t;
       return t2 - dt0Ms >= t1Min && t2 - dt0Ms <= t1Max;
     });
     const useInterior = interior2Idx.length >= 20 ? interior2Idx : valid2WithIdx.filter((idx) => {
       const t2 = stream2[idx].t;
-      return t2 - dt0Ms >= stream1[2].t + 15 && t2 - dt0Ms <= stream1[stream1.length - 3].t - 15;
+      return t2 - dt0Ms >= valid1Times[0] + 15 && t2 - dt0Ms <= valid1Times[valid1Times.length - 1] - 15;
     });
     const baStride = Math.max(1, Math.floor(useInterior.length / 220));
     const baSamples2 = [];
@@ -893,30 +898,37 @@ export class StereoCalibrator {
       return s;
     };
 
-    const runBA = (init, { solveRS = false, prior1 = 0, prior2 = 0, priorW = 0.04, maxIters = 20 } = {}) => {
+    const runBA = (init, { solveRS = false, fixNuisance = false, prior1 = 0, prior2 = 0, priorW = 0.04, maxIters = 20 } = {}) => {
       let Rcur = init.R;
       let tcur = normalize3(init.t);
       let duCur = init.du2Px;
       let dtCur = init.dt0Ms;
       let tr1Cur = solveRS ? clampTReadMs(init.tRead1Ms) : 0;
       let tr2Cur = solveRS ? clampTReadMs(init.tRead2Ms) : 0;
-      const nParams = solveRS ? 9 : 7;
+      const nParams = fixNuisance ? 5 : solveRS ? 9 : 7;
       const nData = baSamples2.length * 4;
       const nRes = nData + (solveRS ? 3 : 1);
-      const eps = solveRS
-        ? [1e-4, 1e-4, 1e-4, 1e-4, 1e-4, 0.05, 0.05, 0.25, 0.25]
-        : [1e-4, 1e-4, 1e-4, 1e-4, 1e-4, 0.05, 0.05];
+      const eps = fixNuisance
+        ? [1e-4, 1e-4, 1e-4, 1e-4, 1e-4]
+        : solveRS
+          ? [1e-4, 1e-4, 1e-4, 1e-4, 1e-4, 0.05, 0.05, 0.25, 0.25]
+          : [1e-4, 1e-4, 1e-4, 1e-4, 1e-4, 0.05, 0.05];
 
       const evalRes = (Rmat, tVec, du2, dt, tr1, tr2) => {
         const res = new Float64Array(nRes);
         const huberDelta = 3.5;
+        const missComp = huberDelta * 0.5; // constant Huber-capped penalty for dropped Cam 1 frames (never aborts BA!)
         const rs1 = Math.abs(tr1) > 1e-6 ? { tReadMs: tr1, imgH: this.cam1.h } : null;
         let validCount = 0;
         for (let i = 0; i < baSamples2.length; i++) {
           const s2 = baSamples2[i];
           const tCap2 = Math.abs(tr2) > 1e-6 ? rowCapTimestamp(s2.t, s2.y, this.cam2.h, tr2) : s2.t;
           const s1 = resampleStreamAt(stream1, tCap2 - dt, 120, rs1);
-          if (!s1) return null;
+          if (!s1) {
+            const b = i * 4;
+            res[b] = res[b + 1] = res[b + 2] = res[b + 3] = missComp;
+            continue;
+          }
           const [ux2d, uy2d] = Math.abs(tr2) > 1e-6
             ? deskewBarrelAxis(s2.ux, s2.uy, s2.vx2, s2.vy2, this.cam2.h, tr2)
             : [s2.ux, s2.uy];
@@ -949,13 +961,14 @@ export class StereoCalibrator {
           res[b + 3] = r3 * w;
           validCount++;
         }
-        // Tiny weak zero-mean prior on du2Px prevents gauge drift when barrel tilt is nearly constant
-        res[nData] = 0.015 * du2;
+        // Physically grounded zero-mean ridge prior on du2Px (click-height mismatch ~0-10 px)
+        // prevents gauge trade-off against camera translation/RS without over-shrinking real offsets.
+        res[nData] = 0.095 * du2;
         if (solveRS) {
           res[nData + 1] = priorW * (tr1 - prior1);
           res[nData + 2] = priorW * (tr2 - prior2);
         }
-        return validCount >= Math.max(12, Math.floor(baSamples2.length * 0.85)) ? { res, validCount } : null;
+        return validCount >= Math.max(12, Math.floor(baSamples2.length * 0.70)) ? { res, validCount } : null;
       };
 
       let lambda = 1e-2;
@@ -968,10 +981,14 @@ export class StereoCalibrator {
         const applyDelta = (d) => {
           const Rn = mul3x3(rodrigues([d[0], d[1], d[2]]), Rcur);
           const tn = normalize3(add3(tcur, add3(scale3(et1, d[3]), scale3(et2, d[4]))));
-          const du = Math.max(-35, Math.min(35, duCur + d[5]));
-          const dt = Math.max(-dtRangeMs, Math.min(dtRangeMs, dtCur + d[6]));
-          const tr1 = solveRS ? clampTReadMs(tr1Cur + d[7]) : 0;
-          const tr2 = solveRS ? clampTReadMs(tr2Cur + d[8]) : 0;
+          const dDu = fixNuisance ? 0 : Math.max(-4.0, Math.min(4.0, d[5]));
+          const dDt = fixNuisance ? 0 : Math.max(-5.0, Math.min(5.0, d[6]));
+          const du = Math.max(-22, Math.min(22, duCur + dDu));
+          const dt = Math.max(-dtRangeMs, Math.min(dtRangeMs, dtCur + dDt));
+          const dTr1 = solveRS ? Math.max(-5.0, Math.min(5.0, d[7])) : 0;
+          const dTr2 = solveRS ? Math.max(-5.0, Math.min(5.0, d[8])) : 0;
+          const tr1 = solveRS ? clampTReadMs(tr1Cur + dTr1) : 0;
+          const tr2 = solveRS ? clampTReadMs(tr2Cur + dTr2) : 0;
           return { Rn, tn, du, dt, tr1, tr2 };
         };
 
@@ -1033,24 +1050,32 @@ export class StereoCalibrator {
       return { R: Rcur, t: tcur, du2Px: duCur, dt0Ms: dtCur, tRead1Ms: tr1Cur, tRead2Ms: tr2Cur, dataCost, totalCost, validCount };
     };
 
-    // Pass A: 7-DOF baseline (zero RS)
-    const fit7 = runBA({ R: pose.R, t: normalize3(pose.t), du2Px: 0, dt0Ms, tRead1Ms: 0, tRead2Ms: 0 }, { solveRS: false, maxIters: 20 });
+    // Stage 1: 5-DOF Pose Lock (R, t only) to eliminate coarse 8-point residual before releasing du2/dt0!
+    const fit5 = runBA(
+      { R: pose.R, t: normalize3(pose.t), du2Px: 0, dt0Ms, tRead1Ms: 0, tRead2Ms: 0 },
+      { fixNuisance: true, solveRS: false, maxIters: 20 }
+    );
+    // Stage 2: 7-DOF Joint BA (R, t, du2Px, dt0Ms) from Stage 1's clean pose lock
+    const fit7 = runBA(fit5, { solveRS: false, maxIters: 35 });
+    if (!Number.isFinite(fit7.dataCost) || fit7.validCount < 12) {
+      throw new Error('Stereo bundle adjustment failed to converge — keep pen cap visible in both cameras and re-wave.');
+    }
 
-    // Pass B: 9-DOF RS probe (weak zero-centered ridge) to test whether wave contains real RS signal!
-    const fit9Free = runBA(fit7, { solveRS: true, prior1: 0, prior2: 0, priorW: 0.04, maxIters: 16 });
+    // Stage 3: 9-DOF RS probe (weak zero-centered ridge) to test whether wave contains genuine RS signal!
+    const fit9Free = runBA(fit7, { solveRS: true, prior1: 0, prior2: 0, priorW: 0.04, maxIters: 24 });
     const sigma2 = Math.max(0.08, fit9Free.dataCost / Math.max(1, fit9Free.validCount - 9));
     const rsFStat = ((fit7.dataCost - fit9Free.dataCost) * 0.5) / sigma2;
 
     let bestFit = fit7;
-    if (rsFStat >= 4.5 && Number.isFinite(fit9Free.dataCost)) {
+    if (rsFStat >= 8.5 && Number.isFinite(fit9Free.dataCost)) {
       // Clear RS signal detected! Solve 9-DOF with gentle regularization toward hardware priors (18, 8) ms
       const fit9PriorFromDef = runBA(
         { ...fit7, tRead1Ms: this.defaultTRead1Ms, tRead2Ms: this.defaultTRead2Ms },
-        { solveRS: true, prior1: this.defaultTRead1Ms, prior2: this.defaultTRead2Ms, priorW: 0.12, maxIters: 18 }
+        { solveRS: true, prior1: this.defaultTRead1Ms, prior2: this.defaultTRead2Ms, priorW: 0.18, maxIters: 30 }
       );
       const fit9PriorFromFree = runBA(
         fit9Free,
-        { solveRS: true, prior1: this.defaultTRead1Ms, prior2: this.defaultTRead2Ms, priorW: 0.12, maxIters: 12 }
+        { solveRS: true, prior1: this.defaultTRead1Ms, prior2: this.defaultTRead2Ms, priorW: 0.18, maxIters: 24 }
       );
       bestFit = fit9PriorFromDef.totalCost <= fit9PriorFromFree.totalCost ? fit9PriorFromDef : fit9PriorFromFree;
     }
@@ -1107,6 +1132,9 @@ export class StereoCalibrator {
     const view2 = normalize3(sub3(meanT, O2));
     const azimuthDeg = Math.acos(Math.max(-1, Math.min(1, dot3(view1, view2)))) / DEG;
     const reprojPx = Math.sqrt(reprojErrs.reduce((s, e) => s + e * e, 0) / reprojErrs.length);
+    if (!Number.isFinite(reprojPx) || reprojPx > 3.0) {
+      throw new Error(`Wave reprojection residual too high (${reprojPx.toFixed(2)} px) — keep both lenses locked on the pen cap and re-wave.`);
+    }
 
     this.extrinsics = {
       R,
@@ -1217,6 +1245,10 @@ export class StereoCalibrator {
   /**
    * Step 3 — 3D Paper Plane & Metric Page Frame from a horizontal stroke (Left->Right)
    * and a vertical stroke (Top->Bottom) drawn on the hidden paper!
+   *
+   * Robust to realistic pen lifts at start/end of Steps 3–4: trims 12% takeoff/landing tails
+   * and runs asymmetric lower-envelope IRLS plane fitting so elevated air points (z > 0)
+   * never tilt the desk plane or blow up `sigmaZMm` / `zThreshMm`.
    */
   solvePaperPlaneFromL(horiz1, horiz2, vert1, vert2) {
     if (!this.extrinsics || !this.penScale) {
@@ -1228,44 +1260,134 @@ export class StereoCalibrator {
       throw new Error('Not enough tracked frames on the horizontal or vertical stroke.');
     }
 
-    const all = [...hNibs, ...vNibs];
-    const p0 = [0, 0, 0];
-    for (const p of all) { p0[0] += p[0]; p0[1] += p[1]; p0[2] += p[2]; }
-    p0[0] /= all.length; p0[1] /= all.length; p0[2] /= all.length;
+    const { scaleMm } = this.penScale;
+    const trimStroke = (arr) => {
+      const cut = Math.min(Math.floor(arr.length * 0.15), Math.max(0, Math.floor((arr.length - 8) / 2)));
+      return cut > 0 ? arr.slice(cut, arr.length - cut) : arr;
+    };
+    const hCore = trimStroke(hNibs);
+    const vCore = trimStroke(vNibs);
+    const all = [...hCore, ...vCore];
 
-    const cov = [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
-    for (const p of all) {
-      const d = sub3(p, p0);
-      for (let a = 0; a < 3; a++) for (let b = 0; b < 3; b++) cov[a][b] += d[a] * d[b];
+    const fitWeightedPlane = (pts, weights) => {
+      let wSum = 0;
+      const c = [0, 0, 0];
+      for (let i = 0; i < pts.length; i++) {
+        const w = weights ? weights[i] : 1;
+        if (w <= 0) continue;
+        wSum += w;
+        c[0] += w * pts[i][0];
+        c[1] += w * pts[i][1];
+        c[2] += w * pts[i][2];
+      }
+      if (wSum <= 1e-12) return null;
+      c[0] /= wSum; c[1] /= wSum; c[2] /= wSum;
+      const cov = [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
+      for (let i = 0; i < pts.length; i++) {
+        const w = weights ? weights[i] : 1;
+        if (w <= 0) continue;
+        const d = sub3(pts[i], c);
+        for (let a = 0; a < 3; a++) for (let b = 0; b < 3; b++) cov[a][b] += w * d[a] * d[b];
+      }
+      const eig = jacobiEigenSymmetric(cov, 40);
+      let n = normalize3([eig.vectors[2][0], eig.vectors[2][1], eig.vectors[2][2]]);
+      // Orient normal strictly TOWARD cameras (Cam 1 is at origin, so O1 - p0 = -p0)
+      if (dot3(n, scale3(c, -1)) < 0) n = scale3(n, -1);
+      return { p0: c, np: n };
+    };
+
+    const pctSorted = (sorted, q) => {
+      if (sorted.length === 0) return 0;
+      const idx = (sorted.length - 1) * q;
+      const lo = Math.floor(idx);
+      const hi = Math.min(sorted.length - 1, lo + 1);
+      const w = idx - lo;
+      return sorted[lo] * (1 - w) + sorted[hi] * w;
+    };
+
+    // Initial SVD plane + 6-pass asymmetric lower-envelope IRLS to reject lifted start/end air points!
+    let planeFit = fitWeightedPlane(all, null);
+    let p0 = planeFit.p0;
+    let np = planeFit.np;
+    const weights = new Float64Array(all.length).fill(1);
+
+    for (let iter = 0; iter < 6; iter++) {
+      const zs = all.map((p) => dot3(sub3(p, p0), np) * scaleMm);
+      const zSorted = [...zs].sort((a, b) => a - b);
+      // Lower 25th percentile lies strictly on the solid desk even when 40%+ of samples are lifted!
+      const zFloor = pctSorted(zSorted, 0.25);
+      const lowAbs = zs.filter((z) => z <= zFloor + 1.8).map((z) => Math.abs(z - zFloor));
+      const mad = Math.max(0.22, Math.min(1.5, 1.4826 * medianSorted(lowAbs.length >= 6 ? lowAbs : zs.map((z) => Math.abs(z - zFloor)))));
+      const upCut = Math.max(0.90, 2.5 * mad);
+      let active = 0;
+      for (let i = 0; i < all.length; i++) {
+        const dz = zs[i] - zFloor;
+        if (dz > upCut) {
+          weights[i] = 0;
+        } else if (dz > 0) {
+          const r = dz / (1.8 * mad);
+          weights[i] = 1 / (1 + r * r);
+          active++;
+        } else {
+          const r = dz / (2.6 * mad);
+          weights[i] = 1 / (1 + r * r);
+          active++;
+        }
+      }
+      if (active < 10) break;
+      const next = fitWeightedPlane(all, weights);
+      if (next) {
+        p0 = next.p0;
+        np = next.np;
+      }
     }
-    const eig = jacobiEigenSymmetric(cov, 40);
-    let np = normalize3([eig.vectors[2][0], eig.vectors[2][1], eig.vectors[2][2]]);
-    // Orient normal strictly TOWARD cameras (Cam 1 is at origin, so O1 - p0 = -p0)
-    if (dot3(np, scale3(p0, -1)) < 0) np = scale3(np, -1);
 
-    // Horizontal stroke direction (average of first/last 20% for noise robustness)
+    // Re-center p0 height strictly on the on-paper inliers' median Z = 0
+    const zAll = all.map((p) => dot3(sub3(p, p0), np) * scaleMm);
+    const zAllSorted = [...zAll].sort((a, b) => a - b);
+    const zLowRef = pctSorted(zAllSorted, 0.25);
+    const lowDev = zAll.filter((z) => z <= zLowRef + 1.8).map((z) => Math.abs(z - zLowRef));
+    const madFinal = Math.max(0.20, Math.min(1.5, 1.4826 * medianSorted(lowDev.length >= 6 ? lowDev : zAll.map(Math.abs))));
+    const inlierCutMm = Math.max(0.90, 2.5 * madFinal);
+
+    const onPaperZ = zAll.filter((z) => z <= zLowRef + inlierCutMm && z >= zLowRef - 2.5 * inlierCutMm);
+    const zShiftMm = onPaperZ.length >= 8 ? medianSorted(onPaperZ) : 0;
+    p0 = add3(p0, scale3(np, zShiftMm / scaleMm));
+
+    // Filter horizontal & vertical strokes strictly to desk-contact inliers before computing ex, ey!
+    const filterInliers = (arr) => {
+      const keep = arr.filter((p) => {
+        const z = dot3(sub3(p, p0), np) * scaleMm;
+        return z <= inlierCutMm && z >= -2.5 * inlierCutMm;
+      });
+      return keep.length >= 6 ? keep : arr;
+    };
+    const hInl = filterInliers(hCore);
+    const vInl = filterInliers(vCore);
+
+    // Horizontal & vertical stroke directions (average of first/last 20% of desk-contact inliers)
     const meanSlice = (arr, a, b) => {
       const m = [0, 0, 0];
       const cnt = Math.max(1, b - a);
       for (let i = a; i < b; i++) { m[0] += arr[i][0]; m[1] += arr[i][1]; m[2] += arr[i][2]; }
       return [m[0] / cnt, m[1] / cnt, m[2] / cnt];
     };
-    const hK = Math.max(2, Math.floor(hNibs.length * 0.2));
-    const vK = Math.max(2, Math.floor(vNibs.length * 0.2));
-    const hDir = sub3(meanSlice(hNibs, hNibs.length - hK, hNibs.length), meanSlice(hNibs, 0, hK));
-    const vDir = sub3(meanSlice(vNibs, vNibs.length - vK, vNibs.length), meanSlice(vNibs, 0, vK));
+    const hK = Math.max(2, Math.floor(hInl.length * 0.2));
+    const vK = Math.max(2, Math.floor(vInl.length * 0.2));
+    const hDir = sub3(meanSlice(hInl, hInl.length - hK, hInl.length), meanSlice(hInl, 0, hK));
+    const vDir = sub3(meanSlice(vInl, vInl.length - vK, vInl.length), meanSlice(vInl, 0, vK));
 
     const ex = normalize3(sub3(hDir, scale3(np, dot3(hDir, np))));
     let ey = normalize3(cross3(np, ex));
     if (dot3(ey, vDir) < 0) ey = scale3(ey, -1);
 
-    const { scaleMm } = this.penScale;
+    // Compute sigmaZMm strictly from on-paper inliers (robust against lifted stroke ends!)
+    const inlierZs = [...hInl, ...vInl].map((p) => dot3(sub3(p, p0), np) * scaleMm);
     let zSq = 0;
-    for (const p of all) {
-      const zMm = dot3(sub3(p, p0), np) * scaleMm;
-      zSq += zMm * zMm;
-    }
-    const sigmaZMm = Math.sqrt(zSq / all.length);
+    for (const z of inlierZs) zSq += z * z;
+    const zRmsInl = Math.sqrt(zSq / Math.max(1, inlierZs.length));
+    const zMadInl = 1.4826 * medianSorted(inlierZs.map(Math.abs));
+    const sigmaZMm = Math.min(zRmsInl, Math.max(0.15, zMadInl * 1.15));
     const zThreshMm = Math.max(0.95, Math.min(2.2, 2.4 * sigmaZMm));
 
     this.plane = { p0, ex, ey, np, sigmaZMm, zThreshMm };
@@ -1503,6 +1625,10 @@ export class StereoReconstructor {
       lastGoodLam1: null,
       lastGoodLam2: null,
       lastSample: null,
+      meanTx: 0,
+      meanTy: 0,
+      hasMeanTilt: false,
+      reacquireGrace: 0,
     };
   }
 
@@ -1615,10 +1741,10 @@ export class StereoReconstructor {
         watchdog.lastMissMm = curMiss;
       }
       const bothHighConf = (s1.confidence ?? 100) >= 80 && (s2.confidence ?? 100) >= 80;
-      if (bothHighConf && curMiss > 4.0) {
+      if (bothHighConf && curMiss > 2.5) {
         watchdog.badMissStreak++;
         if (watchdog.badMissStreak >= 15) watchdog.bumpWarning = true;
-      } else if (curMiss <= 3.5) {
+      } else if (curMiss <= 2.0) {
         watchdog.badMissStreak = 0;
         watchdog.bumpWarning = false;
       }
@@ -1683,12 +1809,14 @@ export class StereoReconstructor {
     // 1-cam occlusion soft paper-plane constraint when previously pen-down
     const isOneCam = has1 !== has2;
     const usePlaneConstraint = isOneCam && state.lastPenDown;
-    // On stereo re-acquisition right after a 1-cam fallback gap, trust both returning cameras (no outlier gate)
-    const isStereoReacquire = has1 && has2 && Boolean(state.lastSample?.fallback) && missMm < 6.0;
+    // On stereo re-acquisition right after a 1-cam fallback gap, trust both returning cameras for 3 frames (no outlier gate)
+    const firstStereoBack = has1 && has2 && Boolean(state.lastSample?.fallback) && missMm < 6.0;
+    if (firstStereoBack) state.reacquireGrace = 3;
+    const isStereoReacquire = has1 && has2 && missMm < 6.0 && state.reacquireGrace > 0;
 
     // Iterated EKF (5 Gauss-Newton iterations on re-acquisition, 3 normally) with Student-t robust weighting
     let xCur = Float64Array.from(xPred);
-    if (isStereoReacquire && rawTri && rawTri.valid && rawBar) {
+    if (firstStereoBack && rawTri && rawTri.valid && rawBar) {
       // Seed Newton linearization at direct stereo triangulation on occlusion exit to avoid wrong local basin
       const N0w = add3(rawTri.T, scale3(rawBar.d, Lu));
       const p0Page = this._projectNibToPage(N0w);
@@ -1709,7 +1837,7 @@ export class StereoReconstructor {
 
     const nu = 4.0;
     const maxIters = isStereoReacquire ? 5 : 3;
-    const maxRows = (has1 ? 3 : 0) + (has2 ? 3 : 0) + 1;
+    const maxRows = (has1 ? 3 : 0) + (has2 ? 3 : 0) + 3;
 
     for (let it = 0; it < maxIters; it++) {
       const H = new Float64Array(maxRows * STATE_DIM);
@@ -1857,6 +1985,20 @@ export class StereoReconstructor {
         row++;
       }
 
+      if (isOneCam && state.hasMeanTilt) {
+        // Soft writer grip-lean prior (sigma = 0.088 stereographic ≈ 10°) breaks the 1-camera
+        // ray-depth / mirrored-tilt ghost ambiguity across all random seeds without blocking real strokes!
+        const rTilt = 0.088 * 0.088;
+        H[row * STATE_DIM + 6] = 1.0;
+        rVec[row] = state.meanTx - xCur[6];
+        Rdiag[row] = rTilt;
+        row++;
+        H[row * STATE_DIM + 7] = 1.0;
+        rVec[row] = state.meanTy - xCur[7];
+        Rdiag[row] = rTilt;
+        row++;
+      }
+
       if (row === 0) break;
       const m = row;
       const Htrim = m === maxRows ? H : H.subarray(0, m * STATE_DIM);
@@ -1941,20 +2083,24 @@ export class StereoReconstructor {
     const fallback = activeCamsUsed < 2;
     const zValid = !fallback;
 
-    // Asymmetric online paper Z-drift `bz` update:
-    // Pulls gently toward Nz when nib is near/on paper (`Nz - bz < 0.7 mm` & `|vNz| < 15 mm/s`),
-    // tighter when `Nz < bz - 0.12` (genuine paper penetration / downward drift), unbiased under zero-mean noise!
-    if (zValid && missMm <= 3.5 && !watchdog.bumpWarning) {
+    // Online paper Z-drift `bz` update (conservative around desk contact so solid-desk clipping never biases bz upward)
+    if (zValid && missMm <= 2.5 && !watchdog.bumpWarning) {
       const dz = xCur[2] - xCur[10];
-      if (dz < 0.7 && Math.abs(xCur[5]) < 15.0) {
-        const sigBz = dz < -0.12 ? 1.4 : 3.2;
+      if (Math.abs(dz) < 0.45 && Math.abs(xCur[5]) < 12.0) {
+        const sigBz = dz < -0.10 ? 2.2 : 4.0;
         const rBz = sigBz * sigBz;
         const pBz = PUpd[10 * STATE_DIM + 10];
         const kBz = pBz / (pBz + rBz);
         xCur[10] = Math.max(-6.0, Math.min(6.0, xCur[10] + kBz * dz));
         PUpd[10 * STATE_DIM + 10] = Math.max(1e-6, (1 - kBz) * pBz);
       }
+      // Track writer's natural stereo-verified barrel lean for 1-cam occlusion branch disambiguation
+      const aTilt = state.hasMeanTilt ? 0.08 : 1.0;
+      state.meanTx += aTilt * (xCur[6] - state.meanTx);
+      state.meanTy += aTilt * (xCur[7] - state.meanTy);
+      state.hasMeanTilt = true;
     }
+    if (zValid && state.reacquireGrace > 0) state.reacquireGrace--;
 
     state.initialized = true;
     state.x = xCur;

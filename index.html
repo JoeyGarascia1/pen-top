@@ -454,9 +454,9 @@ NEVER THE PAPER</textarea>
         </div>
 
         <div class="drawer-group">
-          <h3>Guided Desk Calibration (Recommended)</h3>
+          <h3>Guided Visual Sheet Calibration (Optional)</h3>
           <p class="drawer-desc">
-            4 quick strokes anywhere on your hidden paper calibrate camera angle, arm vs. finger lever length, and real lift height automatically.
+            4 quick strokes align the visual Passage Sheet and Gemini PNG export. Single-camera <code>PenTop v4</code> reads raw pen-top geometry directly and ignores this transform automatically.
           </p>
           <div class="sub-panel-row">
             <span id="calibMatrixStatus" class="status-mono">Not calibrated</span>
@@ -564,6 +564,11 @@ NEVER THE PAPER</textarea>
           <div class="sub-panel">
             <span id="ftPromptIndex" class="meta-caption">Prompt 1 / 50 · Train</span>
             <input id="inpFtPrompt" class="input mono" type="text" value="the weather is really nice today" />
+            <label class="toggle-control">
+              <input id="chkFtSaveVideo" type="checkbox" checked />
+              <span class="toggle-track" aria-hidden="true"></span>
+              <span>Save paired Cam 1 + Cam 2 video clips with each sample</span>
+            </label>
             <div class="sub-panel-row">
               <button id="btnFtSaveSample" class="btn btn-primary btn-sm" type="button">Save Sample</button>
               <button id="btnFtNextPrompt" class="btn btn-secondary btn-sm" type="button">Next Prompt</button>

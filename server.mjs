@@ -416,8 +416,21 @@ const server = http.createServer(async (req, res) => {
         const ctype = String(req.headers['content-type'] || 'video/webm').toLowerCase();
         const ext = ctype.includes('mp4') ? '.mp4' : '.webm';
         const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-        const name = `clip-${stamp}${ext}`;
-        const absPath = path.join(CLIPS_DIR, name);
+        let name = `clip-${stamp}${ext}`;
+        // Allow optional safe caller-specified stem (e.g., `?name=sample-2026-12-25T19-50-00-412-cam1`) for paired dual-cam clips
+        const qIdx = (req.url || '').indexOf('?');
+        if (qIdx >= 0) {
+          const params = new URLSearchParams(req.url.slice(qIdx + 1));
+          const reqStem = String(params.get('name') || '').trim().replace(/\.(webm|mp4|mov)$/i, '');
+          if (reqStem && /^[a-z0-9][a-z0-9_-]{2,80}$/i.test(reqStem)) {
+            name = `${reqStem}${ext}`;
+          }
+        }
+        const absPath = path.resolve(CLIPS_DIR, name);
+        if (!absPath.startsWith(CLIPS_DIR + path.sep)) {
+          sendJson(res, 400, { ok: false, error: 'Invalid clip name' });
+          return;
+        }
         fs.writeFileSync(absPath, buf);
         sendJson(res, 200, {
           ok: true,
@@ -446,7 +459,7 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === 'POST' && cleanUrl === '/api/training-sample') {
       try {
-        const body = await readJsonBody(req, 12 * 1024 * 1024);
+        const body = await readJsonBody(req, 24 * 1024 * 1024);
         const text = String(body.text || '').trim();
         const lines = Array.isArray(body.lines) ? body.lines : [];
         if (!text || lines.length === 0) {
@@ -455,13 +468,26 @@ const server = http.createServer(async (req, res) => {
         }
         const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
         const rand = Math.floor(Math.random() * 900 + 100);
-        const name = `sample-${stamp}-${rand}.json`;
+        const reqId = String(body.sampleId || '').trim();
+        const safeId = /^[a-z0-9][a-z0-9_-]{3,64}$/i.test(reqId) ? reqId : `${stamp}-${rand}`;
+        const name = `sample-${safeId}.json`;
+        const absSamplePath = path.resolve(PERSONAL_ML_DIR, name);
+        if (!absSamplePath.startsWith(PERSONAL_ML_DIR + path.sep)) {
+          sendJson(res, 400, { ok: false, error: 'Invalid sampleId' });
+          return;
+        }
         const payload = {
+          sampleId: safeId,
           text,
+          ...(Number.isInteger(body.promptIndex) ? { promptIndex: body.promptIndex } : {}),
+          ...(body.promptSplit === 'train' || body.promptSplit === 'eval' ? { promptSplit: body.promptSplit } : {}),
           lines,
           ...(Array.isArray(body.rawLines) ? { rawLines: body.rawLines } : {}),
           ...(Array.isArray(body.stereoRawLines) ? { stereoRawLines: body.stereoRawLines } : {}),
           ...(body.stereoCalib && typeof body.stereoCalib === 'object' ? { stereoCalib: body.stereoCalib } : {}),
+          ...(body.captureMeta && typeof body.captureMeta === 'object' ? { captureMeta: body.captureMeta } : {}),
+          ...(body.appMeta && typeof body.appMeta === 'object' ? { appMeta: body.appMeta } : {}),
+          ...(body.clips && typeof body.clips === 'object' ? { clips: body.clips } : {}),
           source: String(body.source || 'webcam'),
           calibrated: Boolean(body.calibrated),
           leverLengthPx: Number(body.leverLengthPx || 0),
@@ -472,9 +498,9 @@ const server = http.createServer(async (req, res) => {
           yGain: Number(body.yGain || 1.41),
           savedAt: new Date().toISOString(),
         };
-        fs.writeFileSync(path.join(PERSONAL_ML_DIR, name), JSON.stringify(payload));
+        fs.writeFileSync(absSamplePath, JSON.stringify(payload));
         const total = fs.readdirSync(PERSONAL_ML_DIR).filter((f) => f.endsWith('.json')).length;
-        sendJson(res, 200, { ok: true, name, count: total });
+        sendJson(res, 200, { ok: true, name, sampleId: safeId, count: total });
       } catch (err) {
         sendJson(res, 500, { ok: false, error: err.message });
       }

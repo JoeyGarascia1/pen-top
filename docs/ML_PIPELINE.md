@@ -55,18 +55,20 @@ Computed identically in Python and JavaScript (`max_abs_diff = 1.19e-13`) from r
 | 16–17 | Line polarity correlation `corr ∈ [-1, 1]` and `log₂(scale/H)/4` |
 | 18 | Page pose flag (`1.0` = flat desk / `invertY`, `0.0` = propped notebook) |
 
-## Model evolution (`v1` → `v5-Stereo`)
+## Model evolution (`v1` → `v5-Stereo`, Simulated Benchmarks)
 
-| Version | Architecture | Input | Parameters | ONNX Size | Sealed-Test Unseen Mean CER | Unseen Phrases / Everyday English |
+> All figures below are **simulated** (tablet strokes passed through our 3D camera / stereo simulators). Real-world dual-camera footage has not been benchmarked yet.
+
+| Version | Architecture | Input | Params | ONNX Size | Dev CER (unseen) | Sealed-Test CER (unseen) |
 | :--- | :--- | :--- | ---: | ---: | :--- | :--- |
 | v1 | 10-Conv SE | 8 ch | 1.89M | — | — | — |
 | v2 | 12-Conv SE | 8 ch | 3.59M | 6.9 MB | — | — |
-| v3 | 12-Conv SE | 11 ch | 3.59M | 6.9 MB | 84.1% planted / 21.7% sliding | 82.4% / 83.7% |
-| **v4 (mono, included)** | **12-Conv SE + 2-Attention** | **19 ch** | **4.94M** | **9.47 MB** | **6.6%** planted / **6.9%** sliding | `16.3%` / `5.1%` CER (`17.1%` WER) |
-| v4-Stereo (3D) | 12-Conv SE + 2-Attention | 12 ch | 4.94M | 9.46 MB | 4.5% std / 7.0% wild (`97.5%` pen F1) | `11.0%` / `1.8%` CER (`7.3%` WER) |
-| **v5-Stereo (3D, included)** | **12-Conv + SC-CTC(4,8) + 3-RoPE-Attn + SwiGLU + LN** | **18 ch, T=640** | **6.14M** | **12.14 MB** | **2.3%** std / **4.5%** wild (`97.7%` pen F1) | **`4.4%`** / **`1.7%`** CER (**`6.8%`** WER) |
+| v3 | 12-Conv SE | 11 ch | 3.59M | 6.9 MB | — | 84.1% planted / 21.7% sliding *(legacy lex)* |
+| **v4 (mono, included)** | **12-Conv SE + 2-Attention** | **19 ch** | **4.94M** | **9.47 MB** | 14.8% planted | **8.4%** planted / **9.5%** sliding / **19.3%** wild *(current 35.1k lex)* |
+| v4-Stereo (3D) | 12-Conv SE + 2-Attention | 12 ch | 4.94M | 9.46 MB | — | 4.5% std / 7.0% wild (`97.5%` pen F1) |
+| **v5-Stereo (3D, included)** | **12-Conv + SC-CTC(4,8) + 3-RoPE-Attn + SwiGLU + LN** | **18 ch, T=640** | **6.14M** | **12.14 MB** | **5.4%** std / **9.1%** wild | **2.3%** std / **4.5%** wild (`97.7%` pen F1) |
 
-*(All rows are apples-to-apples sealed-test evaluations on unseen BRUSH writers `160–169` + held-out PenPal style 1; `v5-Stereo` is evaluated through the harder true 2-camera forward-projection simulator `ml/sim_stereo_v5.py` with authentic `Lu` finger-vs-arm error, rolling-shutter barrel shear, bursty hand-shortened angle noise, and plane-projected 1-cam occlusions.)*
+*(Note: `v4` was trained on BRUSH + PenPal + PluColl prior to the `v5-Stereo` 469k data expansion; `v5-Stereo` is evaluated through the true 2-camera forward-projection simulator `ml/sim_stereo_v5.py` with `Lu` error, rolling-shutter barrel shear, bursty hand-shortened angle noise, and 1-cam occlusions. Under stricter simulated stress — still hand + calibration offsets + tracking dropouts + 2× noise — `v5-Stereo` reaches `27.2%` dev / `20.9%` test CER.)*
 
 ### 18 metric Stereo 3D input features (`features_stereo.py` / `js/features-stereo.js`)
 

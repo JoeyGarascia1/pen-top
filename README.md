@@ -31,11 +31,10 @@ To use your own pen:
 1. Choose **Webcam** and start the camera.
 2. Drag the horizon line down to the top edge of your notebook, so the paper sits below it.
 3. Click the top of your pen to lock the tracker onto it.
-4. Open **Settings → Camera → Calibrate Writing** and make the four short strokes it asks for. This step is optional but recommended.
-5. Press **Record** (or `R`), write, then press **Stop**.
-6. Click **Read Passage**. If you have the `agy` command-line tool installed, this uses Gemini. To stay offline, first turn off **Use Gemini 4 Neon when reading** in **Settings → Decoding**.
+4. Press **Record** (or `R`), write, then press **Stop**. *(Optional: **Settings → Camera → Calibrate Writing** aligns the visual Passage Sheet and Gemini PNG export; single-camera `PenTop v4` reads raw pen-top geometry directly and ignores that transform.)*
+5. Click **Read Passage**. If you have the `agy` command-line tool installed, this uses Gemini. To stay offline, first turn off **Use Gemini 4 Neon when reading** in **Settings → Decoding**.
 
-A 60 fps camera and a notebook tilted 45–60° give the best tracking.
+A 60 fps camera and a notebook tilted 45–60° give the best single-camera tracking. For flat, unpropped notebooks, enable **+ 2nd Cam (3D)** with an iPhone over USB-C in Chrome (turn **Center Stage OFF** and use the iPhone's main camera, placed 60°–75° to the side).
 
 ## Privacy
 
@@ -49,34 +48,30 @@ A 60 fps camera and a notebook tilted 45–60° give the best tracking.
 
 PenTop ships with two local continuous-ink neural CTC models (the Web Worker loads only one at a time and calls `session.release()` before switching so browser RAM never doubles):
 
-- **Single-camera (`PenTop v4`, `models/pentop-ctc.onnx`, `4.94M` params, `9.47 MB` FP16, `19` features):** `12-Conv SE + 2-Attention` (`maxSteps=448`). Reads raw lever-0 pen-top trajectories, adaptive planted-wrist finger-pivot reconstruction, unit 2D barrel tilt and angular velocity, timing dwell, polarity correlation, and page pose (propped 45° vs. flat desk). Runs locally in `4.6–11.3 ms` per line in 4-thread CPU ORT.
-- **Dual-camera Stereo 3D (`PenTop v5-Stereo`, `models/pentop-v4-stereo.onnx`, `6.14M` params, `12.14 MB` FP16, `18` features):** `12-Conv SE + SC-CTC(4,8) + 3-RoPE-Attention + SwiGLU + LayerNorm` (`maxSteps=640`, trained with `CR-CTC`). Automatically activates when **+ 2nd Cam (3D)** is calibrated (MacBook webcam + iPhone Continuity Camera over USB-C in Chrome). Consumes triangulated metric `(x_mm, y_mm, z_mm)` nib trajectories, median-centered 3D barrel orientation & angular velocity, soft geometric pen-down height, and continuous triangulation quality directly (`7.9–23.6 ms` per line in 4-thread CPU ORT), unlocking flat, unpropped notebooks and **`97.7%`** pen-down F1.
-- **Training data & decoding:** Trained on **469,454 drawings (98.56M points)** across deduplicated BRUSH, 50k PenPal, PluColl (real recorded in-air strokes), UNIPEN `train_r01_v07` (804 writers with real `.PEN_UP` air strokes), MathWriting 2024 digits/symbols, and UJIpenchars2 (60 writers). Output CTC log-probabilities are decoded by a unified prefix beam search fusing a scrubbed **35.1k-word lexicon** (`models/lexicon-50k.json`) with a 5-gram character LM (`models/charlm.json`) and frame-entropy confidence-gated LM scaling. Neither model distinguishes capital letters from lowercase. See [ML_PIPELINE.md](docs/ML_PIPELINE.md) for full details.
+- **Single-camera (`PenTop v4`, `models/pentop-ctc.onnx`, `4.94M` params, `9.47 MB` FP16, `19` features):** `12-Conv SE + 2-Attention` (`maxSteps=448`), trained on BRUSH, PenPal, and PluColl. Reads raw lever-0 pen-top trajectories, adaptive planted-wrist finger-pivot reconstruction, unit 2D barrel tilt and angular velocity, timing dwell, polarity correlation, and page pose (propped 45° vs. flat desk). Runs locally in `4.6–11.3 ms` per line in 4-thread CPU ORT.
+- **Dual-camera Stereo 3D (`PenTop v5-Stereo`, `models/pentop-v4-stereo.onnx`, `6.14M` params, `12.14 MB` FP16, `18` features):** `12-Conv SE + SC-CTC(4,8) + 3-RoPE-Attention + SwiGLU + LayerNorm` (`maxSteps=640`, trained with `CR-CTC`). Trained on **469,454 drawings (98.56M points)** across deduplicated BRUSH, 50k PenPal, PluColl (real recorded in-air strokes), UNIPEN `train_r01_v07` (804 writers with real `.PEN_UP` air strokes), MathWriting 2024 digits/symbols, and UJIpenchars2 (60 writers). Automatically activates when **+ 2nd Cam (3D)** is calibrated (MacBook webcam + iPhone Continuity Camera over USB-C in Chrome). Consumes triangulated metric `(x_mm, y_mm, z_mm)` nib trajectories, median-centered 3D barrel orientation & angular velocity, soft geometric pen-down height, and continuous triangulation quality directly (`7.9–23.6 ms` per line in 4-thread CPU ORT), unlocking flat, unpropped notebooks and **`97.7%`** simulated pen-down F1.
+- **Decoding & confidence guard:** Output CTC log-probabilities are decoded by a unified prefix beam search fusing a scrubbed **35.1k-word lexicon** (`models/lexicon-50k.json`) with a 5-gram character LM (`models/charlm.json`) and frame-entropy confidence-gated LM scaling, plus a beam-score-per-character low-confidence warning to flag unreadable lines. Neither model distinguishes capital letters from lowercase. See [ML_PIPELINE.md](docs/ML_PIPELINE.md) for full details.
 
-## Accuracy
+## Simulated benchmarks
 
-Results below are measured on the **sealed test split** (unseen BRUSH writers `160–169` + held-out PenPal style 1, never used during training or tuning) with the app's unified 35.1k-word + 5-gram entropy-gated beam search. CER and WER are character and word error rates (lower is better).
+> **Important:** Every number in the table below is measured on **simulated** camera trajectories (recorded or synthetic tablet strokes passed through our 3D camera / stereo simulators). **Real-world dual-camera handwriting has not been scored yet**, and single-camera `v4` currently struggles on real unadapted clips (due to slower, pause-heavy human timing and tracker drift) until retrained on realistic timing and fine-tuned on real recordings.
 
-| Condition (Sealed Test Split) | Model | Samples | v3 Beam CER | **Beam CER** | **Beam WER** |
-| :--- | :--- | ---: | ---: | ---: | ---: |
-| **Dual-Cam Stereo 3D (65° MacBook + iPhone) — Mean (unseen)** | **`v5-Stereo`** | 381 | — | **2.3%** | **11.4%** |
-| &nbsp;&nbsp;↳ Unseen writers, unseen phrases | `v5-Stereo` | 81 | — | **4.4%** | **23.6%** |
-| &nbsp;&nbsp;↳ Everyday English (unseen writers) | `v5-Stereo` | 150 | — | **1.7%** | **6.8%** |
-| &nbsp;&nbsp;↳ Held-out PenPal handwriting style | `v5-Stereo` | 150 | — | **0.8%** | **3.9%** |
-| **Dual-Cam Stereo 3D Wild (38°–88°, RS shear, `Lu` err, 1-cam occlusions) — Mean** | **`v5-Stereo`** | 381 | — | **4.5%** | **18.1%** |
-| &nbsp;&nbsp;↳ Wild unseen writers, unseen phrases | `v5-Stereo` | 81 | — | **7.4%** | **33.7%** |
-| &nbsp;&nbsp;↳ Wild everyday English (unseen writers) | `v5-Stereo` | 150 | — | **5.3%** | **16.3%** |
-| &nbsp;&nbsp;↳ Wild held-out PenPal style | `v5-Stereo` | 150 | — | **0.9%** | **4.3%** |
-| **Single-Cam Planted-wrist (45° camera) — Mean (unseen)** | `v4` | 381 | 84.1% | **6.6%** | 23.3% |
-| &nbsp;&nbsp;↳ Unseen writers, unseen phrases | `v4` | 81 | 82.4% | **16.3%** | 54.5% |
-| &nbsp;&nbsp;↳ Everyday English (unseen writers) | `v4` | 150 | 83.7% | **5.1%** | 17.1% |
-| &nbsp;&nbsp;↳ Held-out PenPal handwriting style | `v4` | 150 | 83.4% | **1.8%** | 7.5% |
-| **Single-Cam Sliding-wrist (45° camera) — Mean (unseen)** | `v4` | 381 | 21.7% | **6.9%** | 24.2% |
-| **Single-Cam Planted-wrist Wild (random cam/hand/fps/dropouts) — Mean** | `v4` | 381 | 88.3% | **18.5%** | 43.1% |
+Results below use the app's unified 35.1k-word + 5-gram entropy-gated beam search across three unseen-writer subsets (BRUSH writers `150–159` = **dev**, `388` lines; BRUSH writers `160–169` = **sealed test**, `381` lines; plus held-out PenPal styles). Both splits are quoted because writer difficulty varies substantially across splits. CER and WER are character and word error rates (lower is better).
 
-Planted-wrist writing (where the wrist rests on the table during each word and the pen top pivots opposite to the nib) is how most people naturally write; monocular `v4` reduces live planted-wrist error by **12.7×** vs. `v3` (`84.1% → 6.6%` CER), and Dual-Camera Stereo 3D (`v5-Stereo`, evaluated through our full 2-camera pinhole forward-projection simulator with authentic rolling-shutter shear, `Lu` calibration error, and 1-camera occlusions) cuts unseen mean CER nearly **3× further** to **`2.28%`** (`11.43%` WER, **`4.35%`** CER on unseen phrases, **`1.72%`** CER / **`6.77%`** WER on everyday English, and **`97.7%` pen-down F1**).
+| Condition (Simulated, Unseen Writers) | Model | Dev CER / WER | **Test CER / WER** |
+| :--- | :--- | ---: | ---: |
+| **Dual-Cam Stereo 3D (65° MacBook + iPhone) — Mean** | **`v5-Stereo`** | 5.4% / 20.1% | **2.3% / 11.4%** |
+| &nbsp;&nbsp;↳ Unseen writers, random/OOV phrases *(34% in-vocab)* | `v5-Stereo` | — | **4.4% / 23.6%** |
+| &nbsp;&nbsp;↳ Everyday English *(top-2.5k in-vocab stitched words)* | `v5-Stereo` | — | **1.7% / 6.8%** |
+| &nbsp;&nbsp;↳ Held-out PenPal synthetic style | `v5-Stereo` | — | **0.8% / 3.9%** |
+| **Dual-Cam Stereo 3D Wild (38°–88°, RS shear, `Lu` err, 1-cam occlusions)** | **`v5-Stereo`** | 9.1% / 29.4% | **4.5% / 18.1%** |
+| **Dual-Cam Stereo 3D Stress (still hand + 3% `Lu` + 4 ms sync + 1° plane)** | `v5-Stereo` | 8.9% / 30.9% | **4.3% / 19.6%** |
+| **Dual-Cam Stereo 3D Severe Stress (above + tracking dropouts + 2× noise)** | `v5-Stereo` | 27.2% / 67.2% | **20.9% / 61.1%** |
+| **Single-Cam Planted-wrist (45° camera) — Mean (unseen)** | `v4` | 14.8% / — | **8.4% / 27.4%** |
+| **Single-Cam Sliding-wrist (45° camera) — Mean (unseen)** | `v4` | — | **9.5% / 30.2%** |
+| **Single-Cam Planted-wrist Wild (random cam/hand/fps/dropouts)** | `v4` | — | **19.3% / 42.3%** |
 
-All table metrics use recorded or synthetic pen strokes passed through the live 3D camera / stereo triangulation simulators. On flat desks viewed from a single low-angle laptop webcam (~15–20°), vertical strokes heavily foreshorten into depth; tilting the notebook to 45–60° or enabling **+ 2nd Cam (3D)** with an iPhone over USB-C (see [Dual-Camera Stereo 3D Guide](docs/STEREO_3D_PLAN.md)) resolves that geometric limit.
+*Notes on benchmark realism:* "Everyday English" lines stitch 2–4 words drawn from the top 2,500 words in the lexicon (removing those words from the lexicon raises test CER from `1.7%` to `7.0%`), and "Unseen phrases" contains many out-of-vocabulary / gibberish strings. Real-world accuracy depends strongly on limiting slow tracker drift, turning **Center Stage OFF**, and adapting to real writing cadence via the **Personal Fine-Tuning Deck** (`ml/finetune_personal.py`). On flat desks viewed from a single low-angle laptop webcam (~15–20°), vertical strokes heavily foreshorten into depth; tilting the notebook to 45–60° or enabling **+ 2nd Cam (3D)** with an iPhone over USB-C (see [Dual-Camera Stereo 3D Guide](docs/STEREO_3D_PLAN.md)) addresses that geometric limit.
 
 ## Project layout
 
@@ -114,8 +109,11 @@ docs/                    Technical documentation & Stereo 3D architecture plan
 
 ## Licensing
 
-**The trained models are for non-commercial use only.** They were trained on the BRUSH dataset, whose terms require this. `models/pentop-ctc.onnx` and `models/pentop-v4-stereo.onnx` are shared under [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/).
+**The trained models are for non-commercial use only.** They were trained on datasets whose terms prohibit commercial use (including BRUSH, UNIPEN, and MathWriting 2024):
 
-The word list and the bundled runtime have their own licences. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for details and dataset credits.
+- `models/pentop-v4-stereo.onnx` (`v5-Stereo`): [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/) (ShareAlike adopted conservatively because MathWriting 2024 is CC BY-NC-SA 4.0).
+- `models/pentop-ctc.onnx` (`v4` mono): [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/).
+
+The word list, character LM, fonts, and bundled runtime have their own licences. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for full dataset credits and citations.
 
 No licence has been chosen for PenTop's own source code yet.

@@ -384,6 +384,16 @@ export class PassageKinematicsRecorder {
             for (const s of nl.samples) {
               if (!s.gap && s.rawPenDown) nl.downCount++;
             }
+            if (isStereo && Array.isArray(line0._stereoSegments) && line0._stereoSegments.length > 0 && nl.samples.length > 0) {
+              const tStart = nl.samples[0].t - 80;
+              const tEnd = nl.samples[nl.samples.length - 1].t + 80;
+              nl._stereoSegments = line0._stereoSegments
+                .map((seg) => ({
+                  cam1: (seg.cam1 || []).filter((p) => p.t >= tStart && p.t <= tEnd),
+                  cam2: (seg.cam2 || []).filter((p) => p.t >= tStart && p.t <= tEnd),
+                }))
+                .filter((seg) => seg.cam1.length > 0 || seg.cam2.length > 0);
+            }
             splitLines.push(nl);
           }
           if (splitLines.length > 1) {
@@ -444,16 +454,29 @@ export class PassageKinematicsRecorder {
   }
 
   /**
-   * Replace the current stereo line's live samples with the exact post-recording offline
-   * zero-phase stereo reconstruction series (centered Catmull-Rom + 1-cam range bridging).
+   * Replace ONLY the live samples from `startIdx` onward on `line` with the exact post-recording
+   * offline zero-phase stereo reconstruction series, preserving earlier takes on the same line!
    */
-  replaceLineWithStereoSeries(line, series) {
+  replaceLineRangeWithStereoSeries(line, startIdx, series) {
     if (!line || !Array.isArray(series) || series.length < 4) return;
     line.mode = 'stereo';
-    line.samples = [];
-    line.minX = Infinity;
-    line.maxX = -Infinity;
-    line.downCount = 0;
+    const keepCount = Math.max(0, Math.min(line.samples.length, Number(startIdx) || 0));
+    const prefix = line.samples.slice(0, keepCount);
+    line.samples = prefix;
+    if (prefix.length > 0 && !prefix[prefix.length - 1].gap) {
+      line.samples.push({
+        tx: 0,
+        ty: 0,
+        ux: 0,
+        uy: 1,
+        angleValid: false,
+        t: series[0]?.t ?? performance.now(),
+        rawPenDown: false,
+        liftPx: 0,
+        gap: true,
+        aspect: 1,
+      });
+    }
     for (const s of series) {
       if (!s || !s.valid) continue;
       const tx = s.xMm / 180;
@@ -481,13 +504,24 @@ export class PassageKinematicsRecorder {
         gap: false,
         aspect: 1,
       });
-      if (penDown) {
+    }
+    // Recompute line bounds & downCount cleanly across all preserved + polished samples
+    line.minX = Infinity;
+    line.maxX = -Infinity;
+    line.downCount = 0;
+    for (const s of line.samples) {
+      if (!s.gap && s.rawPenDown) {
         line.downCount++;
-        if (tx < line.minX) line.minX = tx;
-        if (tx > line.maxX) line.maxX = tx;
+        if (s.tx < line.minX) line.minX = s.tx;
+        if (s.tx > line.maxX) line.maxX = s.tx;
       }
     }
     this._configVersion++;
+  }
+
+  /** Backward-compatible wrapper replacing the entire line. */
+  replaceLineWithStereoSeries(line, series) {
+    this.replaceLineRangeWithStereoSeries(line, 0, series);
   }
 
   startCalibrationCapture() {
@@ -544,8 +578,8 @@ export class PassageKinematicsRecorder {
    * into page coordinates `(x, y)` using either the 2x5 Guided Calibration matrix
    * or the parametric rigid-body lever model.
    */
-  mapSampleToPage(tx, ty, ux, uy, source = 'projected', aspect = 0.75) {
-    if (source === 'projected' && this.calibration.isCalibrated) {
+  mapSampleToPage(tx, ty, ux, uy, source = 'projected', aspect = 0.75, ignoreCalibration = false) {
+    if (!ignoreCalibration && source === 'projected' && this.calibration.isCalibrated) {
       return this.calibration.project(tx, ty, ux, uy);
     }
 
@@ -736,13 +770,13 @@ export class PassageKinematicsRecorder {
    * Build zero-phase smoothed, projected (and optional HMM pen-up classified)
    * page points for a single line!
    */
-  getProcessedLinePoints(line, source = 'projected', { forNeural = false } = {}) {
+  getProcessedLinePoints(line, source = 'projected', { forNeural = false, ignoreCalibration = false } = {}) {
     const samples = line.samples;
     if (samples.length === 0) return [];
 
     // Per-line memoization avoids repeating O(N) Gaussian smoothing + Viterbi HMM on finished lines!
-    // Includes leverLengthPx so lever sweeps never read stale cached coordinates!
-    const cacheKey = `${line.mode || 'mono'}|${source}|${forNeural ? 'n' : 'v'}|${samples.length}|${this.config.leverLengthPx}|${this._configVersion}`;
+    // Includes leverLengthPx & ignoreCalibration so lever sweeps / v4 neural reads never hit stale cache!
+    const cacheKey = `${line.mode || 'mono'}|${source}|${forNeural ? 'n' : 'v'}|${ignoreCalibration ? 'nc' : 'c'}|${samples.length}|${this.config.leverLengthPx}|${this._configVersion}`;
     const cached = this._lineCache.get(line);
     if (cached && cached.key === cacheKey) return cached.pts;
 
@@ -850,7 +884,7 @@ export class PassageKinematicsRecorder {
     const sUx = sigma > 0.1 ? zeroPhaseSmoothSeries(samples, (_, idx) => interpUx[idx], sigma) : interpUx;
     const sUy = sigma > 0.1 ? zeroPhaseSmoothSeries(samples, (_, idx) => interpUy[idx], sigma) : interpUy;
 
-    const useCalib = this.calibration.isCalibrated;
+    const useCalib = !ignoreCalibration && this.calibration.isCalibrated;
     const invA = useCalib ? this.calibration.model.invA : null;
     const mirrorX = this.config.mirrorX;
     const invertY = this.config.invertY;
@@ -865,7 +899,7 @@ export class PassageKinematicsRecorder {
       const um = Math.hypot(sUx[i], sUy[i]) || 1;
       const nx = sUx[i] / um;
       const ny = sUy[i] / um;
-      const mapped = this.mapSampleToPage(sTx[i], sTy[i], nx, ny, source, s.aspect || 0.75);
+      const mapped = this.mapSampleToPage(sTx[i], sTy[i], nx, ny, source, s.aspect || 0.75, ignoreCalibration);
 
       // Transform shaft vector into the exact same page-space polarity/rotation as mapped (x, y)!
       let pageUx, pageUy;

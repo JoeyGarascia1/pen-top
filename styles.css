@@ -435,6 +435,12 @@ kbd {
   border: 1px solid color-mix(in oklch, var(--primary) 38%, transparent);
 }
 
+.meta-badge.warn {
+  background: color-mix(in oklch, var(--accent) 16%, transparent);
+  color: var(--accent);
+  border-color: color-mix(in oklch, var(--accent) 45%, transparent);
+}
+
 .status-mono {
   font-family: var(--font-mono);
   font-size: var(--text-xs);

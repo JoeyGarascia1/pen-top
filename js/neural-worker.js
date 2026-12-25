@@ -651,11 +651,14 @@ function ctcTextLogProb(logProbs, T, C, text, lm) {
   return S > 1 ? logSumExp2(a[S - 1], a[S - 2]) : a[0];
 }
 
-/** Best text for one line: each candidate is scored by the language model plus the weighted CTC score of every reading. */
-function combineNBest(readings, nbests, weights, lm, o) {
+/** Best text + beam score for one line: each candidate is scored by the LM plus weighted CTC score of every reading. */
+function combineNBestWithScore(readings, nbests, weights, lm, o) {
   const use = weights.map((w, i) => (w > 0 ? i : -1)).filter((i) => i >= 0);
-  if (use.length === 0) return '';
-  if (use.length === 1) return nbests[use[0]][0].text;
+  if (use.length === 0) return { text: '', score: -Infinity };
+  if (use.length === 1) {
+    const top = nbests[use[0]][0];
+    return { text: top.text, score: top.score };
+  }
   const cands = new Set();
   for (const i of use) for (const c of nbests[i].slice(0, o.nbest)) if (c.text) cands.add(c.text);
   let best = '';
@@ -668,11 +671,15 @@ function combineNBest(readings, nbests, weights, lm, o) {
       best = text;
     }
   }
-  return best;
+  return { text: best, score: bestScore };
+}
+
+function combineNBest(readings, nbests, weights, lm, o) {
+  return combineNBestWithScore(readings, nbests, weights, lm, o).text;
 }
 
 /**
- * lines[i][k] = reading {lpData, T, C} of line i with lever k (null if it failed). Returns {texts, weights}.
+ * lines[i][k] = reading {lpData, T, C} of line i with lever k (null if it failed). Returns {texts, weights, lineScores, gamma}.
  * A lever is judged on the whole passage by its beam score per character; the pen and camera are the same for every line.
  * Good levers then vote together on each line, poor ones get no weight.
  */
@@ -698,13 +705,15 @@ function readPassage(lines, lm, over = {}) {
   let w = quality.map((q) => (q > -Infinity ? Math.exp(o.leverSharpness * (q - top)) : 0));
   const all = sum(w);
   w = w.map((x) => (x >= 0.05 * all ? x : 0));
-  const texts = lines.map((ln, i) => {
+  const combined = lines.map((ln, i) => {
     const lw = w.map((x, k) => (nb[i][k] ? x : 0));
     const z = sum(lw);
-    return combineNBest(ln, nb[i], z ? lw.map((x) => x / z) : lw, lm, o);
+    return combineNBestWithScore(ln, nb[i], z ? lw.map((x) => x / z) : lw, lm, o);
   });
+  const texts = combined.map((c) => c.text);
+  const lineScores = combined.map((c) => (Number.isFinite(c.score) ? c.score / Math.max(1, c.text.length) : null));
   const total = sum(w);
-  return { texts, weights: w.map((x) => x / total) };
+  return { texts, weights: w.map((x) => x / total), lineScores, gamma: o.gamma };
 }
 
 async function ensureLexiconLoaded() {
@@ -852,9 +861,12 @@ async function decodeLines({ lineCandidates, useLexicon, yGain = 1.41, flat = fa
   const levers = (lineCandidates[0]?.candidates || []).map((c) => c.leverPx);
   let weights = levers.map(() => 1 / levers.length);
   let texts = null;
+  let lineScores = null;
+  let decoderGamma = DECODER_DEFAULTS.gamma;
   const decoderOver = meta?.decoder || {};
-  if (useLexicon && languageModel) ({ texts, weights } = readPassage(readings, languageModel, decoderOver));
-  else if (levers.length > 1) {
+  if (useLexicon && languageModel) {
+    ({ texts, weights, lineScores, gamma: decoderGamma } = readPassage(readings, languageModel, decoderOver));
+  } else if (levers.length > 1) {
     // Greedy mode has no beam score: use the network's own confidence, summed over the passage
     const conf = levers.map((_, k) => readings.reduce((x, row) => x + (row[k] ? ctcConfidenceScore(row[k].lpData, row[k].T, row[k].C) : -10), 0));
     weights = conf.map((c) => (c === Math.max(...conf) ? 1 : 0));
@@ -864,6 +876,8 @@ async function decodeLines({ lineCandidates, useLexicon, yGain = 1.41, flat = fa
   const lineResults = [];
   let confSum = 0;
   let confLines = 0;
+  let scoreWeightedSum = 0;
+  let scoreCharTotal = 0;
 
   for (let i = 0; i < lineCandidates.length; i++) {
     const out = readings[i][bestLever] || readings[i].find(Boolean);
@@ -871,6 +885,7 @@ async function decodeLines({ lineCandidates, useLexicon, yGain = 1.41, flat = fa
     const greedy = greedyDecode(out.lpData, out.T, out.C);
     const textOut = ((texts && texts[i]) || greedy.text).toUpperCase();
     const rawOut = greedy.text.toUpperCase();
+    const bScore = lineScores && Number.isFinite(lineScores[i]) ? Number(lineScores[i].toFixed(3)) : null;
 
     if (textOut) {
       lineResults.push({
@@ -878,9 +893,14 @@ async function decodeLines({ lineCandidates, useLexicon, yGain = 1.41, flat = fa
         text: textOut,
         rawText: rawOut,
         confidence: greedy.confidence,
+        beamScorePerChar: bScore,
       });
       confSum += greedy.confidence;
       confLines++;
+      if (bScore !== null) {
+        scoreWeightedSum += bScore * textOut.length;
+        scoreCharTotal += textOut.length;
+      }
     }
   }
 
@@ -888,15 +908,23 @@ async function decodeLines({ lineCandidates, useLexicon, yGain = 1.41, flat = fa
   const fullText = lineResults.map((l) => l.text).join('\n');
   const fullRaw = lineResults.map((l) => l.rawText).join('\n');
   const words = fullText ? fullText.split(/\s+/).filter(Boolean).length : 0;
+  const meanConf = confLines > 0 ? Math.round(confSum / confLines) : 0;
+  const beamScorePerChar = scoreCharTotal > 0 ? Number((scoreWeightedSum / scoreCharTotal).toFixed(3)) : null;
+  // Gamma-normalized beam score per char (AUC 0.955 vs 0.83 for peak prob!) flags unreadable/out-of-domain lines cleanly
+  const normBeamScore = beamScorePerChar !== null ? beamScorePerChar - decoderGamma : null;
+  const lowConfidence = !fullText || meanConf < 55 || (normBeamScore !== null && normBeamScore < -2.35);
 
   return {
     engine: 'neural-ctc',
     modelMode: activeMode || 'mono',
+    modelVersion: meta?.version || null,
     workerOffloaded: true,
     threads: ort?.env?.wasm?.numThreads || 1,
     text: fullText,
     rawText: fullRaw,
-    confidence: confLines > 0 ? Math.round(confSum / confLines) : 0,
+    confidence: meanConf,
+    beamScorePerChar,
+    lowConfidence,
     lineResults,
     wordCount: words,
     charCount: fullText.replace(/\s+/g, '').length,

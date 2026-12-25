@@ -21,6 +21,7 @@ import { StereoCalibrator, StereoReconstructor, makeIntrinsics } from './stereo-
 
 const THEME_STORAGE_KEY = 'penTop_theme_v1';
 const API_HEADERS = { 'X-PenTop-Client': '1' };
+const APP_VERSION = 'pentop-v5-stereo-2026-12-25';
 
 // Curated 50-Prompt Personal Fine-Tuning Deck (40 Train + 10 Sealed Eval, 20-34 chars/line)
 // Covers 100% a-z, 100% digits 0-9, contractions, all 12 common double letters & handwriting confusion pairs.
@@ -129,8 +130,11 @@ class PenTopStudioApp {
     this.lastStereoCam1Sample = null;
     this.lastStereoCam2Sample = null;
     this.lastStereoMissMm = null;
-    this.stereoRecCam1 = [];
-    this.stereoRecCam2 = [];
+    this.stereoSegStartIdx = 0;
+    this.stereoSegCam1 = [];
+    this.stereoSegCam2 = [];
+    this.cam1LockInfo = null;
+    this.cam2LockInfo = null;
     this.stereoHdCanvas = document.createElement('canvas');
     this.stereoHdCanvas.width = 280;
     this.stereoHdCanvas.height = 260;
@@ -171,10 +175,19 @@ class PenTopStudioApp {
     this.cachedCanvasTheme = null;
     this.clipObjectUrl = null;
     this.mediaRecorder = null;
+    this.stereoMediaRecorder = null;
     this.discardNextClip = false;
     this.clipChunks = [];
+    this.stereoClipChunks = [];
     this.clipRecStartMs = 0;
     this.clipRecTimer = null;
+    this.ftRecCam1 = null;
+    this.ftRecCam2 = null;
+    this.ftChunks1 = [];
+    this.ftChunks2 = [];
+    this.ftVideoMime = '';
+    this.pendingSampleClips = null;
+    this.ftClipsPromise = null;
 
     // Scale- & translation-invariant 4-step calibration wizard state
     this.guidedCalib = {
@@ -557,6 +570,15 @@ class PenTopStudioApp {
             this.sampleStereoHdPatch(req)
           );
           if (locked) {
+            this.cam2LockInfo = {
+              normX: Number(xNorm.toFixed(4)),
+              normY: Number(yNorm.toFixed(4)),
+              blindfoldRatio: Number(this.stereoBlindfoldRatio.toFixed(4)),
+              hdW: this.stereoVideo?.videoWidth || null,
+              hdH: this.stereoVideo?.videoHeight || null,
+              angleDeg: Number((locked.angleDeg ?? 0).toFixed(2)),
+              lockedAt: new Date().toISOString(),
+            };
             $('btnUnlockStereo')?.classList.remove('hidden');
             this.showToast(`Cam 2 pen locked (${Math.round(locked.angleDeg)}°)`);
           } else {
@@ -654,12 +676,7 @@ class PenTopStudioApp {
       this.showToast('Target unlocked');
     });
     $('btnRecord').addEventListener('click', () => this.toggleRecording());
-    $('btnNewLine').addEventListener('click', () => {
-      this.kinematics.startNewLine();
-      this.updateLineCounter();
-      this.renderPassageCanvas();
-      this.showToast(`Started Line ${String(this.kinematics.lines.length).padStart(2, '0')}`);
-    });
+    $('btnNewLine').addEventListener('click', () => this.handleNewLine(true));
     $('btnClear').addEventListener('click', () => this.clearPassage());
 
     // Read & Export
@@ -725,6 +742,15 @@ class PenTopStudioApp {
         const hdSampler = this.getActiveHdSampler();
         const directLock = this.directHd.lockAt(normX, normY, this.vision.config.blindfoldRatio, hdSampler);
         if (directLock) {
+          this.cam1LockInfo = {
+            normX: Number(normX.toFixed(4)),
+            normY: Number(normY.toFixed(4)),
+            blindfoldRatio: Number(this.vision.config.blindfoldRatio.toFixed(4)),
+            hdW: this.video?.videoWidth || this.clipVideo?.videoWidth || null,
+            hdH: this.video?.videoHeight || this.clipVideo?.videoHeight || null,
+            angleDeg: Number((directLock.angleDeg ?? 0).toFixed(2)),
+            lockedAt: new Date().toISOString(),
+          };
           this.vision.unlockTarget();
           this.lensDirty = true;
           this.updateLockUI();
@@ -929,12 +955,7 @@ class PenTopStudioApp {
     });
 
     // Personal Fine-Tuning Deck
-    $('btnFtNextPrompt')?.addEventListener('click', () => {
-      this.ftPromptIdx = (this.ftPromptIdx + 1) % PERSONAL_FT_PROMPTS.length;
-      $('inpFtPrompt').value = PERSONAL_FT_PROMPTS[this.ftPromptIdx];
-      const tag = this.ftPromptIdx >= PERSONAL_FT_TRAIN_COUNT ? ' · Sealed Eval' : ' · Train';
-      $('ftPromptIndex').textContent = `Prompt ${this.ftPromptIdx + 1} / ${PERSONAL_FT_PROMPTS.length}${tag}`;
-    });
+    $('btnFtNextPrompt')?.addEventListener('click', () => this.advanceFtPrompt());
     $('btnFtSaveSample')?.addEventListener('click', () => this.savePersonalTrainingSample());
 
     // Trainer & Log
@@ -999,9 +1020,7 @@ class PenTopStudioApp {
         this.kinematics.spacebarDown = true;
       } else if (e.key === 'Enter' && this.kinematics.recording) {
         e.preventDefault();
-        this.kinematics.startNewLine();
-        this.updateLineCounter();
-        this.renderPassageCanvas();
+        this.handleNewLine(false);
       } else if (e.key === 'r' || e.key === 'R') {
         if (!$('btnRecord').disabled) this.toggleRecording();
       } else if (e.key === 'c' || e.key === 'C') {
@@ -1265,6 +1284,27 @@ class PenTopStudioApp {
     }
   }
 
+  _pickVideoMimeType() {
+    const mimeCandidates = ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm', 'video/mp4'];
+    return mimeCandidates.find((m) => window.MediaRecorder?.isTypeSupported?.(m)) || '';
+  }
+
+  async _uploadClipBlob(blob, stemName = '') {
+    if (!blob || blob.size < 100) return null;
+    const qs = stemName ? `?name=${encodeURIComponent(stemName)}` : '';
+    const res = await fetch(`/api/clips${qs}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': blob.type || 'video/webm',
+        ...API_HEADERS,
+      },
+      body: blob,
+    });
+    const data = await res.json();
+    if (!res.ok || !data.ok) throw new Error(data.error || 'Clip upload failed');
+    return data;
+  }
+
   toggleRawClipRecording() {
     if (this.mediaRecorder && this.mediaRecorder.state === 'recording') {
       this.stopRawClipRecording(true);
@@ -1272,16 +1312,40 @@ class PenTopStudioApp {
     }
     if (!this.stream) return this.showToast('Start your webcam first.');
 
-    const mimeCandidates = ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm', 'video/mp4'];
-    const mimeType = mimeCandidates.find((m) => window.MediaRecorder?.isTypeSupported?.(m)) || '';
+    const mimeType = this._pickVideoMimeType();
+    const hasStereoCam = Boolean(this.stereoRunning && this.stereoStream);
 
     try {
       this.clipChunks = [];
+      this.stereoClipChunks = [];
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+      const stopPromises = [];
+
       this.mediaRecorder = new MediaRecorder(this.stream, mimeType ? { mimeType } : undefined);
       this.mediaRecorder.ondataavailable = (e) => {
         if (e.data && e.data.size > 0) this.clipChunks.push(e.data);
       };
-      this.mediaRecorder.onstop = async () => {
+      stopPromises.push(
+        new Promise((resolve) => {
+          this.mediaRecorder.onstop = () => resolve();
+        })
+      );
+
+      if (hasStereoCam) {
+        this.stereoMediaRecorder = new MediaRecorder(this.stereoStream, mimeType ? { mimeType } : undefined);
+        this.stereoMediaRecorder.ondataavailable = (e) => {
+          if (e.data && e.data.size > 0) this.stereoClipChunks.push(e.data);
+        };
+        stopPromises.push(
+          new Promise((resolve) => {
+            this.stereoMediaRecorder.onstop = () => resolve();
+          })
+        );
+      } else {
+        this.stereoMediaRecorder = null;
+      }
+
+      Promise.all(stopPromises).then(async () => {
         clearInterval(this.clipRecTimer);
         const btn = $('btnSaveClip');
         btn.classList.remove('btn-saving-clip');
@@ -1290,39 +1354,35 @@ class PenTopStudioApp {
         this.discardNextClip = false;
         if (shouldDiscard || this.clipChunks.length === 0) {
           this.clipChunks = [];
+          this.stereoClipChunks = [];
           return;
         }
 
-        const blob = new Blob(this.clipChunks, { type: mimeType || 'video/webm' });
+        const blob1 = new Blob(this.clipChunks, { type: mimeType || 'video/webm' });
+        const blob2 = this.stereoClipChunks.length > 0 ? new Blob(this.stereoClipChunks, { type: mimeType || 'video/webm' }) : null;
         this.clipChunks = [];
+        this.stereoClipChunks = [];
         try {
           btn.disabled = true;
           btn.textContent = 'Saving…';
-          const res = await fetch('/api/clips', {
-            method: 'POST',
-            headers: {
-              'Content-Type': blob.type || 'video/webm',
-              ...API_HEADERS,
-            },
-            body: blob,
-          });
-          const data = await res.json();
-          if (!res.ok || !data.ok) throw new Error(data.error || 'Upload failed');
-          this.showToast(`Saved ${data.name}`);
+          const up1 = await this._uploadClipBlob(blob1, blob2 ? `clip-${stamp}-cam1` : '');
+          const up2 = blob2 ? await this._uploadClipBlob(blob2, `clip-${stamp}-cam2`) : null;
+          this.showToast(up2 ? `Saved ${up1.name} + ${up2.name}` : `Saved ${up1.name}`);
         } catch (err) {
           this.showToast(`Could not save clip: ${err.message}`);
         } finally {
           btn.disabled = !this.stream;
           btn.textContent = 'Save Clip';
         }
-      };
+      });
 
       this.mediaRecorder.start(250);
+      if (this.stereoMediaRecorder) this.stereoMediaRecorder.start(250);
       this.clipRecStartMs = performance.now();
       const btn = $('btnSaveClip');
       btn.classList.add('btn-saving-clip');
       btn.textContent = 'Stop 0s';
-      this.showToast('Recording raw clip (max 30s)');
+      this.showToast(hasStereoCam ? 'Recording paired Cam 1 + Cam 2 clips (max 30s)' : 'Recording raw clip (max 30s)');
 
       this.clipRecTimer = setInterval(() => {
         const sec = Math.floor((performance.now() - this.clipRecStartMs) / 1000);
@@ -1336,11 +1396,91 @@ class PenTopStudioApp {
 
   stopRawClipRecording(save = true) {
     clearInterval(this.clipRecTimer);
+    this.discardNextClip = !save;
+    if (!save) {
+      this.clipChunks = [];
+      this.stereoClipChunks = [];
+    }
     if (this.mediaRecorder && this.mediaRecorder.state === 'recording') {
-      this.discardNextClip = !save;
-      if (!save) this.clipChunks = [];
       this.mediaRecorder.stop();
     }
+    if (this.stereoMediaRecorder && this.stereoMediaRecorder.state === 'recording') {
+      this.stereoMediaRecorder.stop();
+    }
+  }
+
+  startSampleVideoCapture() {
+    if (!$('chkFtSaveVideo')?.checked) return;
+    if (this.source !== 'webcam' || !this.stream || typeof window.MediaRecorder === 'undefined') return;
+    // Avoid colliding with standalone Save Clip button
+    if (this.mediaRecorder && this.mediaRecorder.state === 'recording') return;
+    // Stop any previous sample recorder cleanly before starting a fresh one
+    this.stopSampleVideoCapture(true);
+
+    const mimeType = this._pickVideoMimeType();
+    this.ftVideoMime = mimeType || 'video/webm';
+    this.ftChunks1 = [];
+    this.ftChunks2 = [];
+    this.pendingSampleClips = null;
+
+    try {
+      this.ftRecCam1 = new MediaRecorder(this.stream, mimeType ? { mimeType } : undefined);
+      this.ftRecCam1.ondataavailable = (e) => {
+        if (e.data && e.data.size > 0) this.ftChunks1.push(e.data);
+      };
+      this.ftRecCam1.start(250);
+
+      if (this.stereoRunning && this.stereoStream) {
+        this.ftRecCam2 = new MediaRecorder(this.stereoStream, mimeType ? { mimeType } : undefined);
+        this.ftRecCam2.ondataavailable = (e) => {
+          if (e.data && e.data.size > 0) this.ftChunks2.push(e.data);
+        };
+        this.ftRecCam2.start(250);
+      } else {
+        this.ftRecCam2 = null;
+      }
+    } catch {
+      this.ftRecCam1 = null;
+      this.ftRecCam2 = null;
+    }
+  }
+
+  stopSampleVideoCapture(discard = false) {
+    const r1 = this.ftRecCam1;
+    const r2 = this.ftRecCam2;
+    this.ftRecCam1 = null;
+    this.ftRecCam2 = null;
+    if (!r1 && !r2) return Promise.resolve(this.pendingSampleClips);
+
+    const stopOne = (rec) =>
+      new Promise((resolve) => {
+        if (!rec || rec.state === 'inactive') return resolve();
+        rec.addEventListener('stop', () => resolve(), { once: true });
+        try {
+          rec.stop();
+        } catch {
+          resolve();
+        }
+      });
+
+    const p = Promise.all([stopOne(r1), stopOne(r2)]).then(() => {
+      if (discard) {
+        this.ftChunks1 = [];
+        this.ftChunks2 = [];
+        this.pendingSampleClips = null;
+        return null;
+      }
+      const cam1Blob = this.ftChunks1.length > 0 ? new Blob(this.ftChunks1, { type: this.ftVideoMime }) : null;
+      const cam2Blob = this.ftChunks2.length > 0 ? new Blob(this.ftChunks2, { type: this.ftVideoMime }) : null;
+      this.ftChunks1 = [];
+      this.ftChunks2 = [];
+      if (cam1Blob || cam2Blob) {
+        this.pendingSampleClips = { cam1Blob, cam2Blob, mimeType: this.ftVideoMime };
+      }
+      return this.pendingSampleClips;
+    });
+    this.ftClipsPromise = p;
+    return p;
   }
 
   async refreshCameraList() {
@@ -1553,15 +1693,59 @@ class PenTopStudioApp {
     this.setStatus('Calibrating…', 'ready');
   }
 
+  /**
+   * Polish ONLY the current stereo recording segment (from `stereoSegStartIdx` onward) with
+   * zero-phase offline RTS smoothing, preserving earlier takes on the same line and keeping
+   * raw Cam 1/2 buffers attached per line so `New Line` never duplicates Line 1 into Line 2!
+   */
+  finalizeCurrentStereoSegment() {
+    const line = this.kinematics.currentLine;
+    if (
+      this.stereoEnabled &&
+      this.stereoCalibModel &&
+      this.stereoSegCam1.length >= 6 &&
+      this.stereoSegCam2.length >= 6
+    ) {
+      const offlineSeries = this.stereoReconstructor.reconstructSeries(this.stereoSegCam1, this.stereoSegCam2);
+      if (offlineSeries.length >= 4) {
+        this.kinematics.replaceLineRangeWithStereoSeries(line, this.stereoSegStartIdx, offlineSeries);
+      }
+      if (!Array.isArray(line._stereoSegments)) line._stereoSegments = [];
+      line._stereoSegments.push({ cam1: this.stereoSegCam1, cam2: this.stereoSegCam2 });
+    }
+    this.stereoSegCam1 = [];
+    this.stereoSegCam2 = [];
+    this.stereoSegStartIdx = this.kinematics.currentLine.samples.length;
+  }
+
+  handleNewLine(announce = false) {
+    if (this.kinematics.recording) {
+      this.finalizeCurrentStereoSegment();
+    }
+    this.kinematics.startNewLine();
+    this.stereoSegStartIdx = this.kinematics.currentLine.samples.length;
+    this.stereoSegCam1 = [];
+    this.stereoSegCam2 = [];
+    this.updateLineCounter();
+    this.renderPassageCanvas();
+    if (announce) {
+      this.showToast(`Started Line ${String(this.kinematics.lines.length).padStart(2, '0')}`);
+    }
+  }
+
+  advanceFtPrompt() {
+    this.ftPromptIdx = (this.ftPromptIdx + 1) % PERSONAL_FT_PROMPTS.length;
+    if ($('inpFtPrompt')) $('inpFtPrompt').value = PERSONAL_FT_PROMPTS[this.ftPromptIdx];
+    const tag = this.ftPromptIdx >= PERSONAL_FT_TRAIN_COUNT ? ' · Sealed Eval' : ' · Train';
+    if ($('ftPromptIndex')) {
+      $('ftPromptIndex').textContent = `Prompt ${this.ftPromptIdx + 1} / ${PERSONAL_FT_PROMPTS.length}${tag}`;
+    }
+  }
+
   toggleRecording() {
     if (this.kinematics.recording) {
-      // Offline zero-phase stereo reconstruction polish before splitting lines!
-      if (this.stereoEnabled && this.stereoCalibModel && this.stereoRecCam1.length >= 10 && this.stereoRecCam2.length >= 10) {
-        const offlineSeries = this.stereoReconstructor.reconstructSeries(this.stereoRecCam1, this.stereoRecCam2);
-        if (offlineSeries.length >= 6) {
-          this.kinematics.replaceLineWithStereoSeries(this.kinematics.currentLine, offlineSeries);
-        }
-      }
+      this.stopSampleVideoCapture(false);
+      this.finalizeCurrentStereoSegment();
       this.kinematics.stopRecording();
       this.setStatus('Paused', 'ready');
       this.renderPassageCanvas();
@@ -1570,9 +1754,11 @@ class PenTopStudioApp {
       this.decodeToken++;
       this.lastAiResult = null;
       this.lastLocalResult = null;
-      this.stereoRecCam1 = [];
-      this.stereoRecCam2 = [];
+      this.stereoSegStartIdx = this.kinematics.currentLine.samples.length;
+      this.stereoSegCam1 = [];
+      this.stereoSegCam2 = [];
       this.kinematics.startRecording();
+      this.startSampleVideoCapture();
       this.setStatus(this.stereoEnabled && this.stereoCalibModel ? 'Recording 3D' : 'Recording', 'recording');
     }
     this.updateRecordState();
@@ -1591,13 +1777,19 @@ class PenTopStudioApp {
 
   clearPassage() {
     this.decodeToken++; // Discard any in-flight Neon reply!
+    this.stopSampleVideoCapture(true);
+    this.pendingSampleClips = null;
+    this.stereoSegStartIdx = 0;
+    this.stereoSegCam1 = [];
+    this.stereoSegCam2 = [];
     this.kinematics.clear();
     this.lastLocalResult = null;
     this.lastAiResult = null;
-    this.ftPromptIdx = 0;
     this.updateLineCounter();
     this.updateActionButtons();
-    $('transcriptSourceBadge').classList.add('hidden');
+    const badgeEl = $('transcriptSourceBadge');
+    badgeEl.classList.add('hidden');
+    badgeEl.classList.remove('warn');
     $('btnCopyText')?.classList.add('hidden');
     $('transcriptMeta').textContent = 'Waiting for writing';
     $('transcriptSkeleton').classList.add('hidden');
@@ -2145,18 +2337,37 @@ class PenTopStudioApp {
 
       skelEl.classList.add('hidden');
       outEl.classList.remove('hidden', 'transcript-placeholder');
-      outEl.textContent = localRes.text || '(No letters detected)';
-      $('btnCopyText')?.classList.toggle('hidden', !localRes.text);
-      badgeEl.textContent = isNeural
-        ? localRes.modelMode === 'stereo'
-          ? 'Local 3D Stereo CTC'
-          : 'Local Neural CTC'
-        : 'Offline Matcher';
+      const isLowConf = isNeural && Boolean(localRes.lowConfidence);
+      const scoreStr =
+        isNeural && Number.isFinite(localRes.beamScorePerChar)
+          ? ` · score ${localRes.beamScorePerChar >= 0 ? '+' : ''}${localRes.beamScorePerChar.toFixed(2)}`
+          : '';
+      outEl.textContent = localRes.text
+        ? isLowConf
+          ? `(Unreadable / low confidence — best guess: ${localRes.text})`
+          : localRes.text
+        : '(No letters detected)';
+      $('btnCopyText')?.classList.toggle('hidden', !localRes.text || isLowConf);
+      badgeEl.textContent = isLowConf
+        ? 'Low Confidence'
+        : isNeural
+          ? localRes.modelMode === 'stereo'
+            ? 'Local 3D Stereo CTC'
+            : 'Local Neural CTC'
+          : 'Offline Matcher';
+      badgeEl.classList.toggle('warn', isLowConf);
       badgeEl.classList.remove('hidden');
       const msStr = isNeural && localRes.elapsedMs ? ` · ${localRes.elapsedMs}ms` : '';
-      metaEl.textContent = `${localRes.lineResults.length} line${localRes.lineResults.length === 1 ? '' : 's'} · ${localRes.confidence}%${msStr}`;
+      metaEl.textContent = `${localRes.lineResults.length} line${localRes.lineResults.length === 1 ? '' : 's'} · ${localRes.confidence}%${scoreStr}${msStr}`;
+      const secLines = [];
+      if (isLowConf) {
+        secLines.push('Confidence is below threshold — check pen lock, lighting, and calibration (or save to Fine-Tuning Deck to adapt to your writing).');
+      }
       if (isNeural && localRes.rawText && localRes.rawText !== localRes.text) {
-        secEl.textContent = `Raw CTC (no word list): ${localRes.rawText.replace(/\n/g, ' / ')}`;
+        secLines.push(`Raw CTC (no word list): ${localRes.rawText.replace(/\n/g, ' / ')}`);
+      }
+      if (secLines.length > 0) {
+        secEl.textContent = secLines.join('\n');
         secEl.classList.remove('hidden');
       } else {
         secEl.classList.add('hidden');
@@ -2290,12 +2501,34 @@ class PenTopStudioApp {
   async savePersonalTrainingSample() {
     const text = ($('inpFtPrompt')?.value || '').trim();
     if (!text) return this.showToast('Enter the sentence you wrote first.');
+    if (this.kinematics.recording) {
+      this.toggleRecording();
+    }
+    if (this.ftClipsPromise) {
+      await this.ftClipsPromise.catch(() => null);
+    }
+
     const lines = [];
     const rawLines = [];
+    const stereoRawLines = [];
+    const packRaw = (arr) =>
+      arr.map((s) => ({
+        t: Math.round(s.t),
+        x: Number(s.x.toFixed(2)),
+        y: Number(s.y.toFixed(2)),
+        ux: Number(s.ux.toFixed(4)),
+        uy: Number(s.uy.toFixed(4)),
+        v: s.valid ? 1 : 0,
+        c: Math.round(s.confidence ?? 0),
+      }));
+
     for (const line of this.kinematics.lines) {
       if (!line.samples || line.samples.length < 6) continue;
-      const pts = this.kinematics.getProcessedLinePoints(line, 'projected', { forNeural: true });
       const isStereoLine = line.mode === 'stereo';
+      const pts = this.kinematics.getProcessedLinePoints(line, 'projected', {
+        forNeural: true,
+        ignoreCalibration: !isStereoLine,
+      });
       const compact = pts.map((p) => {
         const pt = {
           x: Number(p.x.toFixed(5)),
@@ -2335,41 +2568,91 @@ class PenTopStudioApp {
       if (compact.length >= 6) {
         lines.push(compact);
         rawLines.push(rawCompact);
+        if (isStereoLine && Array.isArray(line._stereoSegments) && line._stereoSegments.length > 0) {
+          const merged1 = [];
+          const merged2 = [];
+          for (const seg of line._stereoSegments) {
+            if (Array.isArray(seg.cam1)) merged1.push(...seg.cam1);
+            if (Array.isArray(seg.cam2)) merged2.push(...seg.cam2);
+          }
+          stereoRawLines.push({ cam1: packRaw(merged1), cam2: packRaw(merged2) });
+        }
       }
     }
     if (lines.length === 0) return this.showToast('Record yourself writing the prompt first.');
 
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    const rand = Math.floor(Math.random() * 900 + 100);
+    const sampleId = `${stamp}-${rand}`;
+
     try {
-      const stereoExtra = {};
-      if (this.stereoEnabled && this.stereoCalibModel && this.stereoRecCam1.length >= 6 && this.stereoRecCam2.length >= 6) {
-        const packRaw = (arr) =>
-          arr.map((s) => ({
-            t: Math.round(s.t),
-            x: Number(s.x.toFixed(2)),
-            y: Number(s.y.toFixed(2)),
-            ux: Number(s.ux.toFixed(4)),
-            uy: Number(s.uy.toFixed(4)),
-            v: s.valid ? 1 : 0,
-          }));
-        stereoExtra.stereoRawLines = [{ cam1: packRaw(this.stereoRecCam1), cam2: packRaw(this.stereoRecCam2) }];
-        stereoExtra.stereoCalib = {
-          azimuthDeg: Number(this.stereoCalibModel.azimuthDeg.toFixed(2)),
-          dt0Ms: Number(this.stereoCalibModel.dt0Ms.toFixed(2)),
-          reprojPx: Number(this.stereoCalibModel.reprojPx.toFixed(3)),
-          pivotRmsMm: Number(this.stereoCalibModel.pivotRmsMm.toFixed(3)),
-          sigmaZMm: Number(this.stereoCalibModel.sigmaZMm.toFixed(3)),
-          zThreshMm: Number((this.stereoCalibModel.zThreshMm ?? 1.0).toFixed(3)),
-          penLengthMm: this.stereoCalibModel.penLengthMm,
-        };
+      // Upload paired Cam 1 + Cam 2 raw video clips (if enabled & recorded) linked directly by sampleId!
+      const clips = {};
+      if ($('chkFtSaveVideo')?.checked && this.pendingSampleClips) {
+        const { cam1Blob, cam2Blob } = this.pendingSampleClips;
+        if (cam1Blob) {
+          const up1 = await this._uploadClipBlob(cam1Blob, `sample-${sampleId}-cam1`);
+          if (up1?.name) clips.cam1 = up1.name;
+        }
+        if (cam2Blob) {
+          const up2 = await this._uploadClipBlob(cam2Blob, `sample-${sampleId}-cam2`);
+          if (up2?.name) clips.cam2 = up2.name;
+        }
       }
+
+      const stereoExtra = {};
+      if (this.stereoEnabled && this.stereoCalibModel) {
+        if (stereoRawLines.length > 0) stereoExtra.stereoRawLines = stereoRawLines;
+        // Persist FULL calibration model (R, t, K1, K2, du2Px, dt0Ms, tRead1/2, Lu, scaleMm, p0, ex, ey, np, zThreshMm, etc.)
+        stereoExtra.stereoCalib = JSON.parse(JSON.stringify(this.stereoCalibModel));
+      }
+
+      const cam1Track = this.stream?.getVideoTracks?.()[0];
+      const cam2Track = this.stereoStream?.getVideoTracks?.()[0];
+      const captureMeta = {
+        cam1: {
+          label: cam1Track?.label || null,
+          width: this.video?.videoWidth || null,
+          height: this.video?.videoHeight || null,
+          measuredFps: this.measuredFps || null,
+          blindfoldRatio: Number(this.vision.config.blindfoldRatio.toFixed(4)),
+          lock: this.cam1LockInfo,
+        },
+        ...(this.stereoEnabled
+          ? {
+              cam2: {
+                label: cam2Track?.label || null,
+                width: this.stereoVideo?.videoWidth || null,
+                height: this.stereoVideo?.videoHeight || null,
+                measuredFps: this.stereoMeasuredFps || null,
+                blindfoldRatio: Number(this.stereoBlindfoldRatio.toFixed(4)),
+                lock: this.cam2LockInfo,
+              },
+            }
+          : {}),
+      };
+      const appMeta = {
+        appVersion: APP_VERSION,
+        modelVersion: this.neuralRecognizer.meta?.version || null,
+        modelMode: this.neuralRecognizer.activeMode || (this.stereoEnabled && this.stereoCalibModel ? 'stereo' : 'mono'),
+        modelInFeatures: this.neuralRecognizer.meta?.inFeatures || null,
+        userAgent: typeof navigator !== 'undefined' ? navigator.userAgent : null,
+      };
+
       const res = await fetch('/api/training-sample', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...API_HEADERS },
         body: JSON.stringify({
+          sampleId,
           text,
+          promptIndex: this.ftPromptIdx + 1,
+          promptSplit: this.ftPromptIdx >= PERSONAL_FT_TRAIN_COUNT ? 'eval' : 'train',
           lines,
           rawLines,
           ...stereoExtra,
+          captureMeta,
+          appMeta,
+          ...(clips.cam1 || clips.cam2 ? { clips } : {}),
           source: this.stereoEnabled && this.stereoCalibModel ? 'stereo-3d' : this.source,
           calibrated: this.kinematics.calibration.isCalibrated,
           leverLengthPx: this.kinematics.config.leverLengthPx,
@@ -2383,12 +2666,10 @@ class PenTopStudioApp {
       const data = await res.json();
       if (!res.ok || !data.ok) throw new Error(data?.error || 'Save failed');
       $('ftSavedCount').textContent = `${data.count} personal sample${data.count === 1 ? '' : 's'} saved (aim for 20–50)`;
-      this.showToast(`Saved personal sample #${data.count} ("${text}")`);
-      // Advance prompt & clear sheet for super smooth rapid capture!
-      this.ftPromptIdx = (this.ftPromptIdx + 1) % PERSONAL_FT_PROMPTS.length;
-      $('inpFtPrompt').value = PERSONAL_FT_PROMPTS[this.ftPromptIdx];
-      const tag = this.ftPromptIdx >= PERSONAL_FT_TRAIN_COUNT ? ' · Sealed Eval' : ' · Train';
-      $('ftPromptIndex').textContent = `Prompt ${this.ftPromptIdx + 1} / ${PERSONAL_FT_PROMPTS.length}${tag}`;
+      const clipNote = clips.cam1 && clips.cam2 ? ' + Cam 1/2 videos' : clips.cam1 ? ' + Cam 1 video' : '';
+      this.showToast(`Saved sample #${data.count}${clipNote} ("${text}")`);
+      // Advance prompt & clear sheet cleanly (clearPassage preserves ftPromptIdx!)
+      this.advanceFtPrompt();
       this.clearPassage();
     } catch (err) {
       this.showToast(`Could not save sample: ${err.message}`);
@@ -2708,7 +2989,7 @@ class PenTopStudioApp {
       this.stereoCalib[keys[this.stereoCalib.step]].push(s1);
     }
     if (this.kinematics.recording && this.stereoCalibModel) {
-      this.stereoRecCam1.push(s1);
+      this.stereoSegCam1.push(s1);
     }
   }
 
@@ -2753,7 +3034,7 @@ class PenTopStudioApp {
             this.stereoCalib[keys[this.stereoCalib.step]].push(s2);
           }
           if (this.kinematics.recording && this.stereoCalibModel) {
-            this.stereoRecCam2.push(s2);
+            this.stereoSegCam2.push(s2);
           }
 
           if (this.stereoCalibModel) {

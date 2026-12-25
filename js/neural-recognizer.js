@@ -339,22 +339,31 @@ export class NeuralPassageRecognizer {
       const entry = this.pending.get(id);
       if (!entry) return;
       this.pending.delete(id);
+      if (entry.timer) clearTimeout(entry.timer);
       if (ok) entry.resolve(result);
       else entry.reject(new Error(error || 'Worker error'));
     });
     this.worker.addEventListener('error', (err) => {
       for (const [, entry] of this.pending.entries()) {
+        if (entry.timer) clearTimeout(entry.timer);
         entry.reject(new Error(err.message || 'Neural worker crashed'));
       }
       this.pending.clear();
     });
   }
 
-  _callWorker(type, payload, transfer = []) {
+  _callWorker(type, payload, transfer = [], timeoutMs = 15000) {
     this._ensureWorker();
     const id = ++this.reqId;
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
+      const timer = setTimeout(() => {
+        if (!this.pending.has(id)) return;
+        this.pending.delete(id);
+        reject(new Error(`Neural worker timed out after ${Math.round(timeoutMs / 1000)}s`));
+        // Reset wedged worker so next decode starts cleanly
+        this.dispose();
+      }, timeoutMs);
+      this.pending.set(id, { resolve, reject, timer });
       this.worker.postMessage({ id, type, payload }, transfer);
     });
   }
@@ -366,6 +375,7 @@ export class NeuralPassageRecognizer {
       this.worker = null;
     }
     for (const [, entry] of this.pending.entries()) {
+      if (entry.timer) clearTimeout(entry.timer);
       entry.reject(new Error('Neural worker disposed'));
     }
     this.pending.clear();
@@ -382,7 +392,7 @@ export class NeuralPassageRecognizer {
 
     this.loadingPromise = (async () => {
       try {
-        const info = await this._callWorker('init', { loadLexicon, mode: reqMode });
+        const info = await this._callWorker('init', { loadLexicon, mode: reqMode }, [], 30000);
         this.meta = info.meta;
         this.activeMode = info.mode || 'mono';
         this.threads = info.threads || 1;
@@ -438,12 +448,12 @@ export class NeuralPassageRecognizer {
       : hasStereoLines
         ? [{ leverPx: 0, flat: false, virtualStereo: true }]
         : isV4
-          ? this.deepRead && !kinematics.calibration?.isCalibrated
+          ? this.deepRead
             ? [
-                { leverPx: 0, flat: savedInvertY },
-                { leverPx: 0, flat: !savedInvertY },
+                { leverPx: 0, flat: savedInvertY, ignoreCalibration: true },
+                { leverPx: 0, flat: !savedInvertY, ignoreCalibration: true },
               ]
-            : [{ leverPx: kinematics.calibration?.isCalibrated ? savedLever : 0, flat: savedInvertY }]
+            : [{ leverPx: 0, flat: savedInvertY, ignoreCalibration: true }]
           : kinematics.calibration?.isCalibrated
             ? [{ leverPx: savedLever, flat: savedInvertY }]
             : this.deepRead
@@ -469,7 +479,10 @@ export class NeuralPassageRecognizer {
           kinematics.setConfig({ leverLengthPx: spec.leverPx, invertY: spec.flat });
         }
         for (const job of lineCandidates) {
-          let procPts = kinematics.getProcessedLinePoints(job.line, 'projected', { forNeural: true });
+          let procPts = kinematics.getProcessedLinePoints(job.line, 'projected', {
+            forNeural: true,
+            ignoreCalibration: Boolean(spec.ignoreCalibration),
+          });
           let packed;
           if (spec.nativeStereo && job.line.mode === 'stereo') {
             packed = packStereoLinePoints(procPts, stereoF >= 18 ? 9 : 5);
