@@ -1348,6 +1348,155 @@ kbd {
   transform: translate(-50%, 0);
 }
 
+/* Dual-Camera Stereo 3D Workbench Extensions */
+.lens-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 6px;
+}
+
+.lens-grid.stereo-active {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+}
+
+.stereo-frame {
+  border-left: 1px solid var(--border);
+}
+
+.stereo-picker-row {
+  width: 100%;
+  max-width: 220px;
+  margin-bottom: 8px;
+}
+
+.stereo-picker-row .select {
+  padding: 5px 26px 5px 8px;
+  font-size: 12px;
+}
+
+.stereo-panel {
+  margin-top: 10px;
+  border-color: color-mix(in oklch, var(--primary) 35%, var(--border));
+}
+
+.stereo-badge {
+  background: var(--surface-raised);
+  color: var(--muted);
+  border-color: var(--border-strong);
+}
+
+.stereo-badge.ok {
+  background: color-mix(in oklch, var(--ok) 14%, transparent);
+  color: var(--ok);
+  border-color: color-mix(in oklch, var(--ok) 45%, transparent);
+}
+
+.stereo-badge.warn {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: color-mix(in oklch, var(--accent) 45%, transparent);
+}
+
+.stereo-alert {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  margin-bottom: 8px;
+  border-radius: var(--radius-xs);
+  background: var(--accent-soft);
+  border: 1px solid color-mix(in oklch, var(--accent) 50%, transparent);
+  color: var(--ink);
+  font-size: var(--text-xs);
+  line-height: 1.4;
+}
+
+.stereo-tel-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xs);
+  background: var(--surface-raised);
+  margin: 8px 0;
+  overflow: hidden;
+}
+
+.stereo-tel-grid .tel-cell:last-child {
+  border-right: none;
+}
+
+.stereo-calib-controls {
+  gap: 8px;
+}
+
+.stereo-pen-len {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.stereo-pen-len .input {
+  width: 68px;
+  padding: 4px 7px;
+  font-size: 12px;
+}
+
+.stereo-wizard {
+  margin-top: 8px;
+  padding: 10px;
+  border-radius: var(--radius-xs);
+  background: var(--surface-raised);
+  border: 1px solid color-mix(in oklch, var(--primary) 45%, var(--border));
+}
+
+.stereo-wizard-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+
+.stereo-preflight {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+  font-size: var(--text-xs);
+  color: var(--ink-secondary);
+}
+
+.stereo-preflight summary {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--primary);
+  cursor: pointer;
+  user-select: none;
+}
+
+.stereo-preflight ul {
+  margin: 8px 0 0;
+  padding-left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  line-height: 1.45;
+}
+
+#btnToggleStereo.active {
+  background: var(--primary-soft);
+  color: var(--primary);
+  border-color: var(--primary);
+}
+
 /* Tablet Breakpoint */
 @media (max-width: 1024px) {
   .workspace {
@@ -1366,6 +1515,19 @@ kbd {
 
 /* Mobile Breakpoint (Zero horizontal scroll, crisp controls) */
 @media (max-width: 600px) {
+  .lens-grid.stereo-active {
+    grid-template-columns: 1fr;
+  }
+  .stereo-tel-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .stereo-tel-grid .tel-cell:nth-child(2) {
+    border-right: none;
+  }
+  .stereo-tel-grid .tel-cell:nth-child(3),
+  .stereo-tel-grid .tel-cell:nth-child(4) {
+    border-top: 1px solid var(--border);
+  }
   .topbar-inner {
     padding: 8px 12px;
     gap: 8px;

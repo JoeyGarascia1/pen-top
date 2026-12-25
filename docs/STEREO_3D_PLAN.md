@@ -1,6 +1,6 @@
 # PenTop Dual-Camera Stereo 3D Implementation Plan (MacBook + iPhone)
 
-> **Status:** Queued — ready to implement after `PenTop v4` (monocular 19-ch `12-Conv + 2-Attention`) finishes training, export, and validation.
+> **Status:** **Phase S1 implemented & verified** (7/7 synthetic 3D ground-truth gates passed + live dual-cam UI verified). Phase S2 (`PenTop v4-Stereo` 12-ch model) queued next after hardware testing.
 
 ---
 

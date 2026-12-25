@@ -96,16 +96,24 @@ export class PenPoseTracker {
     return (g[o] * (1 - a) + g[o + 1] * a) * (1 - b) + (g[o + im.w] * (1 - a) + g[o + im.w + 1] * a) * b;
   }
 
+  /** Resolution scale relative to canonical 1280px width (keeps 1080p Continuity Camera identical to 720p). */
+  resScale() {
+    return Math.max(0.5, Math.min(2.5, (this.hdW || 1280) / 1280));
+  }
+
   /** Local Radon search: angle and barrel width that give two long, straight, opposite edges around the click. */
   findBarrel(im, x, y, thMin = -72 * DEG, thMax = 72 * DEG, dth = 2 * DEG, wantW = 0) {
-    const at = PenPoseTracker.at, V = 44, best = { s: -1 };
+    const at = PenPoseTracker.at, sRes = this.resScale();
+    const V = Math.round(44 * sRes), uMin = Math.round(14 * sRes), uMax = Math.round(100 * sRes), uStep = Math.max(2, Math.round(3 * sRes));
+    const wMin = Math.max(5, Math.round(7 * sRes)), wMax = Math.round(56 * sRes);
+    const best = { s: -1 };
     for (let th = thMin; th <= thMax + 1e-9; th += dth) {
       const ux = Math.sin(th), uy = Math.cos(th), px = uy, py = -ux; // p: across the barrel
       const d = new Float32Array(2 * V + 1).fill(NaN);
       const sat = (g) => Math.max(-1, Math.min(1, g / 2.5));
       for (let v = -V + 2; v <= V - 2; v++) {
         let sum = 0, n = 0;
-        for (let u = 14; u <= 100; u += 3) {
+        for (let u = uMin; u <= uMax; u += uStep) {
           const X = x + ux * u + px * v, Y = y + uy * u + py * v;
           const g = (at(im, X + 1.5 * px, Y + 1.5 * py) - at(im, X - 1.5 * px, Y - 1.5 * py)) / 3;
           if (g === g) { sum += sat(g); n++; }
@@ -114,13 +122,13 @@ export class PenPoseTracker {
       }
       for (let a = 2; a < d.length - 10; a++) {
         if (!(Math.abs(d[a]) >= Math.abs(d[a - 1] || 0) && Math.abs(d[a]) >= Math.abs(d[a + 1] || 0))) continue;
-        for (let w = 7; w <= 56 && a + w < d.length - 2; w++) {
+        for (let w = wMin; w <= wMax && a + w < d.length - 2; w++) {
           const b = a + w, mid = (a + b) / 2 - V;
-          if (Math.abs(mid) > 4 + w * 0.42) continue; // the click must lie on the pen
+          if (Math.abs(mid) > 4 * sRes + w * 0.42) continue; // the click must lie on the pen
           if (!(d[a] * d[b] < 0)) continue;
           let s = Math.min(Math.abs(d[a]), Math.abs(d[b])) + 0.25 * Math.max(Math.abs(d[a]), Math.abs(d[b]));
-          s *= 1 - 0.012 * Math.abs(mid);
-          if (wantW) s *= Math.exp(-((w - wantW) ** 2) / 72);
+          s *= 1 - (0.012 / sRes) * Math.abs(mid);
+          if (wantW) s *= Math.exp(-((w - wantW) ** 2) / (72 * sRes * sRes));
           if (s > best.s) Object.assign(best, { s, th, w, mid });
         }
       }
@@ -129,11 +137,16 @@ export class PenPoseTracker {
   }
 
   makeGrid(halfW) {
-    const { len, over, margin, step } = this.o, U = [], Vv = [], wt = [];
+    const sRes = this.resScale();
+    const len = Math.round(this.o.len * sRes);
+    const over = Math.round(this.o.over * sRes);
+    const margin = Math.round(this.o.margin * sRes);
+    const step = Math.max(2, Math.round(this.o.step * sRes));
+    const U = [], Vv = [], wt = [];
     const vm = Math.ceil(halfW + margin);
     for (let u = -over; u <= len; u += step) for (let v = -vm; v <= vm; v += step) {
       U.push(u); Vv.push(v);
-      const inside = Math.abs(v) <= halfW + 1.5 && u >= -1;
+      const inside = Math.abs(v) <= halfW + 1.5 * sRes && u >= -1;
       wt.push((inside ? 1 : 0.35) * (u > len * 0.75 ? 0.6 : 1)); // the hand may cover the lower end
     }
     this.gU = Float32Array.from(U); this.gV = Float32Array.from(Vv); this.gW = Float32Array.from(wt);
@@ -245,11 +258,12 @@ export class PenPoseTracker {
 
   lockAt(normX, normY, bf, sample) {
     this.unlock();
-    const R = 130;
-    let im = this.grab(normX * this.hdW - R, normY * this.hdH - 40, normX * this.hdW + R, normY * this.hdH + 130, bf, sample);
+    const R0 = Math.round(130 * this.resScale());
+    let im = this.grab(normX * this.hdW - R0, normY * this.hdH - Math.round(40 * this.resScale()), normX * this.hdW + R0, normY * this.hdH + R0, bf, sample);
     if (!im) return false;
+    const sRes = this.resScale(), R = Math.round(130 * sRes);
     const x = normX * this.hdW, y = normY * this.hdH;
-    im = this.grab(x - R, y - 40, x + R, y + 130, bf, sample);
+    im = this.grab(x - R, y - Math.round(40 * sRes), x + R, y + R, bf, sample);
     const b = im && this.findBarrel(im, x, y);
     if (!b || b.s < 0.35) return false;
     const f = this.findBarrel(im, x, y, b.th - 2 * DEG, b.th + 2 * DEG, 0.4 * DEG, b.w) || b;
@@ -271,10 +285,11 @@ export class PenPoseTracker {
 
   trackFrame(timestampMs, bf, sample, procW = 384, procH = 216) {
     if (!this.active) return null;
-    const t0 = performance.now(), o = this.o;
-    const R = this.lostFrames > 1 ? Math.min(o.lostR, o.searchR + 14 * this.lostFrames) : o.searchR;
+    const t0 = performance.now(), o = this.o, sRes = this.resScale();
+    const searchR = o.searchR * sRes, lostR = o.lostR * sRes;
+    const R = this.lostFrames > 1 ? Math.min(lostR, searchR + 14 * sRes * this.lostFrames) : searchR;
     const px = this.x + this.vx * 0.8, py = this.y + this.vy * 0.8, pth = this.th + this.vth * 0.5;
-    const L = o.len + 8, ex = Math.sin(pth) * L, ey = Math.cos(pth) * L, m = R + this.halfW + 14;
+    const L = o.len * sRes + 8 * sRes, ex = Math.sin(pth) * L, ey = Math.cos(pth) * L, m = R + this.halfW + 14 * sRes;
     const im = this.grab(Math.min(px, px + ex) - m, py - m, Math.max(px, px + ex) + m, py + ey + m, bf, sample);
     if (!im) return this.lostResult(px, py, R, bf, procW, procH, t0);
 

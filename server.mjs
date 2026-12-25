@@ -446,7 +446,7 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === 'POST' && cleanUrl === '/api/training-sample') {
       try {
-        const body = await readJsonBody(req, 6 * 1024 * 1024);
+        const body = await readJsonBody(req, 12 * 1024 * 1024);
         const text = String(body.text || '').trim();
         const lines = Array.isArray(body.lines) ? body.lines : [];
         if (!text || lines.length === 0) {
@@ -460,6 +460,8 @@ const server = http.createServer(async (req, res) => {
           text,
           lines,
           ...(Array.isArray(body.rawLines) ? { rawLines: body.rawLines } : {}),
+          ...(Array.isArray(body.stereoRawLines) ? { stereoRawLines: body.stereoRawLines } : {}),
+          ...(body.stereoCalib && typeof body.stereoCalib === 'object' ? { stereoCalib: body.stereoCalib } : {}),
           source: String(body.source || 'webcam'),
           calibrated: Boolean(body.calibrated),
           leverLengthPx: Number(body.leverLengthPx || 0),

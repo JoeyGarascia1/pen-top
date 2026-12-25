@@ -17,6 +17,7 @@ import { SyntheticPenSimulator } from './simulator.js';
 import { LocalPassageRecognizer, decodePassageWithNeon } from './recognizer.js';
 import { NeuralPassageRecognizer } from './neural-recognizer.js';
 import { ExperimentLogger } from './experiment-log.js';
+import { StereoCalibrator, StereoReconstructor, makeIntrinsics } from './stereo-engine.js';
 
 const THEME_STORAGE_KEY = 'penTop_theme_v1';
 const API_HEADERS = { 'X-PenTop-Client': '1' };
@@ -87,6 +88,43 @@ class PenTopStudioApp {
     this.hdPatchCanvas.width = 280;
     this.hdPatchCanvas.height = 260;
     this.hdPatchCtx = this.hdPatchCanvas.getContext('2d', { willReadFrequently: true });
+
+    // Dual-Camera Stereo 3D (Cam 2: iPhone Continuity Camera over USB-C in Chrome)
+    this.stereoEnabled = false;
+    this.stereoDeviceId = '';
+    this.stereoStream = null;
+    this.stereoRunning = false;
+    this.stereoLoopToken = 0;
+    this.stereoStartToken = 0;
+    this.stereoTracker = new DirectHdTipTracker();
+    this.stereoCalibrator = null;
+    this.stereoReconstructor = new StereoReconstructor();
+    this.stereoCalibModel = null;
+    this.stereoBlindfoldRatio = 0.85;
+    this.stereoDraggingHorizon = false;
+    this.stereoFpsTimestamps = [];
+    this.stereoMeasuredFps = 0;
+    this.stereoLastTelMs = 0;
+    this.stereoLastTrack = null;
+    this.stereoRecCam1 = [];
+    this.stereoRecCam2 = [];
+    this.stereoHdCanvas = document.createElement('canvas');
+    this.stereoHdCanvas.width = 280;
+    this.stereoHdCanvas.height = 260;
+    this.stereoHdCtx = this.stereoHdCanvas.getContext('2d', { willReadFrequently: true });
+    this.stereoCalib = {
+      active: false,
+      capturing: false,
+      step: 0, // 0=wave(6s), 1=pivot(2s), 2=horiz(2s), 3=vert(2s)
+      wave1: [],
+      wave2: [],
+      pivot1: [],
+      pivot2: [],
+      horiz1: [],
+      horiz2: [],
+      vert1: [],
+      vert2: [],
+    };
 
     this.maskCanvas = document.createElement('canvas');
     this.maskCanvas.width = this.procW;
@@ -211,6 +249,11 @@ class PenTopStudioApp {
     this.lensFrame = $('lensFrame');
     this.opticalCanvas = $('opticalCanvas');
     this.opticalCtx = this.opticalCanvas.getContext('2d');
+    this.stereoVideo = $('stereoVideo');
+    this.stereoLensFrame = $('stereoLensFrame');
+    this.stereoCanvas = $('stereoCanvas');
+    this.stereoCtx = this.stereoCanvas?.getContext('2d') || null;
+    this.stereoEmptyOverlay = $('stereoEmptyOverlay');
     this.traceCanvas = $('traceCanvas');
     this.notebookScroll = $('notebookScroll');
 
@@ -237,12 +280,31 @@ class PenTopStudioApp {
       cancelAnimationFrame(rafId);
       rafId = requestAnimationFrame(() => {
         this.resizeOpticalCanvas();
+        this.resizeStereoCanvas();
         this.renderPassageCanvas();
       });
     });
     ro.observe(this.lensFrame);
+    if (this.stereoLensFrame) ro.observe(this.stereoLensFrame);
     ro.observe(this.notebookScroll);
     this.resizeOpticalCanvas();
+    this.resizeStereoCanvas();
+  }
+
+  resizeStereoCanvas() {
+    if (!this.stereoLensFrame || !this.stereoCanvas) return;
+    const rect = this.stereoLensFrame.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    const dpr = Math.min(2.5, window.devicePixelRatio || 1);
+    const bw = Math.round(rect.width * dpr);
+    const bh = Math.round(rect.height * dpr);
+    if (this.stereoCanvas.width !== bw || this.stereoCanvas.height !== bh) {
+      this.stereoCanvas.width = bw;
+      this.stereoCanvas.height = bh;
+    }
+    this.stereoLogicalW = rect.width;
+    this.stereoLogicalH = rect.height;
+    this.stereoDpr = dpr;
   }
 
   resizeOpticalCanvas() {
@@ -411,6 +473,74 @@ class PenTopStudioApp {
     $('btnSourceWebcam').addEventListener('click', () => this.switchSource('webcam'));
     $('btnSourceClip').addEventListener('click', () => this.switchSource('clip'));
     $('btnSourceSim').addEventListener('click', () => this.switchSource('simulator'));
+
+    // Dual-Camera Stereo 3D Controls & 12-Second Calibration Wizard
+    $('btnToggleStereo')?.addEventListener('click', () => this.toggleStereoMode());
+    $('selStereoCamera')?.addEventListener('change', (e) => {
+      this.stereoDeviceId = e.target.value;
+      if (this.stereoRunning) this.startStereoCamera();
+    });
+    $('btnRefreshStereoCams')?.addEventListener('click', async () => {
+      await this.refreshCameraList();
+      this.showToast('Refreshed camera list');
+    });
+    $('btnStartStereoCam')?.addEventListener('click', () => this.startStereoCamera());
+    $('btnStopStereoCam')?.addEventListener('click', () => this.stopStereoCamera());
+    $('btnUnlockStereo')?.addEventListener('click', () => {
+      this.stereoTracker.unlock();
+      $('btnUnlockStereo')?.classList.add('hidden');
+      this.showToast('Cam 2 unlocked — click pen top on Cam 2 to lock');
+    });
+    $('btnStereoCalibStart')?.addEventListener('click', () => this.startStereoCalibWizard());
+    $('btnStereoRecalibQuick')?.addEventListener('click', () => this.startStereoCalibWizard());
+    $('btnStereoCalibReset')?.addEventListener('click', () => this.resetStereoCalibration());
+    $('btnStereoStepAction')?.addEventListener('click', () => this.advanceStereoCalibStep());
+    $('btnStereoStepCancel')?.addEventListener('click', () => this.cancelStereoCalibWizard());
+
+    if (this.stereoCanvas) {
+      const isNearStereoHorizon = (e) => {
+        const rect = this.stereoCanvas.getBoundingClientRect();
+        const yNorm = (e.clientY - rect.top) / rect.height;
+        return Math.abs(yNorm - this.stereoBlindfoldRatio) < 0.055;
+      };
+      this.stereoCanvas.addEventListener('pointerdown', (e) => {
+        if (!this.stereoRunning) return;
+        const rect = this.stereoCanvas.getBoundingClientRect();
+        const xNorm = Math.max(0.01, Math.min(0.99, (e.clientX - rect.left) / rect.width));
+        const yNorm = Math.max(0.01, Math.min(0.99, (e.clientY - rect.top) / rect.height));
+        if (isNearStereoHorizon(e)) {
+          this.stereoDraggingHorizon = true;
+          this.stereoCanvas.setPointerCapture?.(e.pointerId);
+          e.preventDefault();
+          return;
+        }
+        if (yNorm < this.stereoBlindfoldRatio - 0.02) {
+          const locked = this.stereoTracker.lockAt(xNorm, yNorm, this.stereoBlindfoldRatio, (req) =>
+            this.sampleStereoHdPatch(req)
+          );
+          if (locked) {
+            $('btnUnlockStereo')?.classList.remove('hidden');
+            this.showToast(`Cam 2 pen locked (${Math.round(locked.angleDeg)}°)`);
+          } else {
+            this.showToast('Click directly on the top of your pen barrel in Cam 2.');
+          }
+        }
+      });
+      this.stereoCanvas.addEventListener('pointermove', (e) => {
+        const rect = this.stereoCanvas.getBoundingClientRect();
+        if (this.stereoDraggingHorizon) {
+          const yNorm = Math.max(0.25, Math.min(0.98, (e.clientY - rect.top) / rect.height));
+          this.stereoBlindfoldRatio = yNorm;
+          e.preventDefault();
+          return;
+        }
+        if (isNearStereoHorizon(e)) this.stereoCanvas.style.cursor = 'ns-resize';
+        else if ((e.clientY - rect.top) / rect.height < this.stereoBlindfoldRatio) this.stereoCanvas.style.cursor = 'crosshair';
+        else this.stereoCanvas.style.cursor = 'default';
+      });
+      this.stereoCanvas.addEventListener('pointerup', () => { this.stereoDraggingHorizon = false; });
+      this.stereoCanvas.addEventListener('pointercancel', () => { this.stereoDraggingHorizon = false; });
+    }
 
     // Clip controls
     $('btnSaveClip').addEventListener('click', () => this.toggleRawClipRecording());
@@ -907,6 +1037,10 @@ class PenTopStudioApp {
     this.simControls.classList.toggle('hidden', nextSource !== 'simulator');
     this.clipControls.classList.toggle('hidden', nextSource !== 'clip');
     $('btnSaveClip').classList.toggle('hidden', nextSource !== 'webcam');
+    $('btnToggleStereo')?.classList.toggle('hidden', nextSource !== 'webcam');
+    if (nextSource !== 'webcam' && this.stereoEnabled) {
+      this.toggleStereoMode(false);
+    }
 
     if (nextSource === 'simulator') {
       $('chkMirrorX').checked = false;
@@ -1185,6 +1319,32 @@ class PenTopStudioApp {
         sel.appendChild(opt);
       });
       if (prev) sel.value = prev;
+
+      const sel2 = $('selStereoCamera');
+      if (sel2) {
+        const prev2 = this.stereoDeviceId;
+        sel2.innerHTML = '<option value="">Select 2nd Camera…</option>';
+        let autoPick = '';
+        cams.forEach((cam, idx) => {
+          const opt = document.createElement('option');
+          opt.value = cam.deviceId;
+          const lbl = cam.label || `Camera ${idx + 1}`;
+          opt.textContent = lbl;
+          sel2.appendChild(opt);
+          if (!autoPick && /iphone|continuity|desk view/i.test(lbl)) autoPick = cam.deviceId;
+        });
+        if (!autoPick && cams.length >= 2) {
+          const primaryId = this.stream?.getVideoTracks?.()[0]?.getSettings?.()?.deviceId || this.selectedDeviceId;
+          const other = cams.find((c) => c.deviceId && c.deviceId !== primaryId);
+          if (other) autoPick = other.deviceId;
+        }
+        if (prev2 && cams.some((c) => c.deviceId === prev2)) {
+          sel2.value = prev2;
+        } else if (autoPick) {
+          sel2.value = autoPick;
+          this.stereoDeviceId = autoPick;
+        }
+      }
     } catch {
       // Ignore enumeration errors
     }
@@ -1356,6 +1516,13 @@ class PenTopStudioApp {
 
   toggleRecording() {
     if (this.kinematics.recording) {
+      // Offline zero-phase stereo reconstruction polish before splitting lines!
+      if (this.stereoEnabled && this.stereoCalibModel && this.stereoRecCam1.length >= 10 && this.stereoRecCam2.length >= 10) {
+        const offlineSeries = this.stereoReconstructor.reconstructSeries(this.stereoRecCam1, this.stereoRecCam2);
+        if (offlineSeries.length >= 6) {
+          this.kinematics.replaceLineWithStereoSeries(this.kinematics.currentLine, offlineSeries);
+        }
+      }
       this.kinematics.stopRecording();
       this.setStatus('Paused', 'ready');
       this.renderPassageCanvas();
@@ -1364,8 +1531,10 @@ class PenTopStudioApp {
       this.decodeToken++;
       this.lastAiResult = null;
       this.lastLocalResult = null;
+      this.stereoRecCam1 = [];
+      this.stereoRecCam2 = [];
       this.kinematics.startRecording();
-      this.setStatus('Recording', 'recording');
+      this.setStatus(this.stereoEnabled && this.stereoCalibModel ? 'Recording 3D' : 'Recording', 'recording');
     }
     this.updateRecordState();
   }
@@ -1423,25 +1592,27 @@ class PenTopStudioApp {
     if (videoEl && typeof videoEl.requestVideoFrameCallback === 'function' && !videoEl.paused) {
       videoEl.requestVideoFrameCallback((now, metadata) => {
         if (!this.running || token !== this.loopToken) return;
-        let captureMs = now;
+        const sharedClockMs =
+          typeof metadata?.captureTime === 'number' && metadata.captureTime > 0
+            ? metadata.captureTime
+            : typeof metadata?.presentationTime === 'number' && metadata.presentationTime > 0
+              ? metadata.presentationTime
+              : now;
+        let captureMs = sharedClockMs;
         if (this.source === 'clip' && typeof metadata?.mediaTime === 'number') {
           captureMs = metadata.mediaTime * 1000;
-        } else if (typeof metadata?.captureTime === 'number' && metadata.captureTime > 0) {
-          captureMs = metadata.captureTime;
-        } else if (typeof metadata?.mediaTime === 'number' && metadata.mediaTime > 0) {
-          captureMs = metadata.mediaTime * 1000;
         }
-        this.processLoopTick(captureMs, token, metadata?.mediaTime ?? null);
+        this.processLoopTick(captureMs, token, metadata?.mediaTime ?? null, sharedClockMs);
       });
     } else {
       requestAnimationFrame((ts) => {
         if (!this.running || token !== this.loopToken) return;
-        this.processLoopTick(ts, token, null);
+        this.processLoopTick(ts, token, null, ts);
       });
     }
   }
 
-  processLoopTick(timestampMs, token, mediaTimeSec) {
+  processLoopTick(timestampMs, token, mediaTimeSec, sharedClockMs = timestampMs) {
     try {
       let imageData = null;
       let hasNewVideoFrame = false;
@@ -1521,7 +1692,15 @@ class PenTopStudioApp {
           }
         }
 
-        const kin = this.kinematics.ingestTracking(track, this.procW, this.procH, timestampMs);
+        // Feed Cam 1 pose into Dual-Camera Stereo 3D ring buffer / calibration / recording when Stereo is active!
+        if (this.source === 'webcam' && this.stereoEnabled) {
+          this.handleStereoCam1Track(track, sharedClockMs);
+        }
+
+        const useStereoFusion = this.source === 'webcam' && this.stereoEnabled && Boolean(this.stereoCalibModel);
+        const kin = useStereoFusion
+          ? { valid: track.detected, penDown: this.kinematics.isPenDown, liftPx: 0, projCam: null, lineNumber: this.kinematics.lines.length, lineWrapped: false }
+          : this.kinematics.ingestTracking(track, this.procW, this.procH, timestampMs);
         this.lastTrackSnapshot = { track, kin };
 
         if (kin.lineWrapped) {
@@ -2090,6 +2269,27 @@ class PenTopStudioApp {
     if (lines.length === 0) return this.showToast('Record yourself writing the prompt first.');
 
     try {
+      const stereoExtra = {};
+      if (this.stereoEnabled && this.stereoCalibModel && this.stereoRecCam1.length >= 6 && this.stereoRecCam2.length >= 6) {
+        const packRaw = (arr) =>
+          arr.map((s) => ({
+            t: Math.round(s.t),
+            x: Number(s.x.toFixed(2)),
+            y: Number(s.y.toFixed(2)),
+            ux: Number(s.ux.toFixed(4)),
+            uy: Number(s.uy.toFixed(4)),
+            v: s.valid ? 1 : 0,
+          }));
+        stereoExtra.stereoRawLines = [{ cam1: packRaw(this.stereoRecCam1), cam2: packRaw(this.stereoRecCam2) }];
+        stereoExtra.stereoCalib = {
+          azimuthDeg: Number(this.stereoCalibModel.azimuthDeg.toFixed(2)),
+          dt0Ms: Number(this.stereoCalibModel.dt0Ms.toFixed(2)),
+          reprojPx: Number(this.stereoCalibModel.reprojPx.toFixed(3)),
+          pivotRmsMm: Number(this.stereoCalibModel.pivotRmsMm.toFixed(3)),
+          sigmaZMm: Number(this.stereoCalibModel.sigmaZMm.toFixed(3)),
+          penLengthMm: this.stereoCalibModel.penLengthMm,
+        };
+      }
       const res = await fetch('/api/training-sample', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...API_HEADERS },
@@ -2097,7 +2297,8 @@ class PenTopStudioApp {
           text,
           lines,
           rawLines,
-          source: this.source,
+          ...stereoExtra,
+          source: this.stereoEnabled && this.stereoCalibModel ? 'stereo-3d' : this.source,
           calibrated: this.kinematics.calibration.isCalibrated,
           leverLengthPx: this.kinematics.config.leverLengthPx,
           cameraAngleDeg: this.kinematics.config.cameraElevationDeg,
@@ -2235,6 +2436,547 @@ class PenTopStudioApp {
       el.classList.remove('visible');
       el.setAttribute('aria-hidden', 'true');
     }, 2800);
+  }
+
+  // ─── Dual-Camera Stereo 3D (MacBook + iPhone Continuity Camera) ───────────
+
+  toggleStereoMode(forceState = null) {
+    const next = forceState !== null ? Boolean(forceState) : !this.stereoEnabled;
+    this.stereoEnabled = next;
+    $('btnToggleStereo')?.classList.toggle('active', next);
+    if ($('btnToggleStereo')) {
+      $('btnToggleStereo').textContent = next ? '3D Dual-Cam ON' : '+ 2nd Cam (3D)';
+    }
+    $('lensGrid')?.classList.toggle('stereo-active', next);
+    this.stereoLensFrame?.classList.toggle('hidden', !next);
+    $('stereoPanel')?.classList.toggle('hidden', !next);
+
+    if (next) {
+      this.refreshCameraList();
+      requestAnimationFrame(() => {
+        this.resizeOpticalCanvas();
+        this.resizeStereoCanvas();
+      });
+    } else {
+      this.stopStereoCamera();
+      this.cancelStereoCalibWizard();
+      requestAnimationFrame(() => this.resizeOpticalCanvas());
+    }
+  }
+
+  async startStereoCamera() {
+    this.stopStereoCamera();
+    const myToken = ++this.stereoStartToken;
+    const deviceId = $('selStereoCamera')?.value || this.stereoDeviceId;
+
+    // Safari/WebKit dual-camera guard: detect if opening Cam 2 mutes or kills Cam 1's track!
+    const primaryTrack = this.stream?.getVideoTracks?.()[0] || null;
+    const onPrimaryDrop = () => {
+      $('stereoSafariBanner')?.classList.remove('hidden');
+      this.showToast('Camera 1 paused — use Chrome on macOS for dual-camera Continuity Stereo');
+    };
+    if (primaryTrack && primaryTrack.readyState === 'live') {
+      primaryTrack.addEventListener('ended', onPrimaryDrop, { once: true });
+      primaryTrack.addEventListener('mute', onPrimaryDrop, { once: true });
+      setTimeout(() => {
+        primaryTrack.removeEventListener('ended', onPrimaryDrop);
+        primaryTrack.removeEventListener('mute', onPrimaryDrop);
+      }, 2500);
+    }
+
+    try {
+      const constraints = {
+        width: { ideal: 1280, max: 1280 },
+        height: { ideal: 720, max: 720 },
+        frameRate: { ideal: 60 },
+      };
+      if (deviceId) constraints.deviceId = { exact: deviceId };
+      const stream2 = await navigator.mediaDevices.getUserMedia({ video: constraints, audio: false });
+      if (myToken !== this.stereoStartToken) {
+        stream2.getTracks().forEach((t) => t.stop());
+        return;
+      }
+      this.stereoStream = stream2;
+      this.stereoVideo.srcObject = stream2;
+      await this.stereoVideo.play();
+      if (myToken !== this.stereoStartToken) {
+        this.stopStereoCamera();
+        return;
+      }
+      this.stereoRunning = true;
+      this.stereoEmptyOverlay?.classList.add('hidden');
+      $('btnStopStereoCam')?.classList.remove('hidden');
+      $('stereoSafariBanner')?.classList.add('hidden');
+      this.resizeStereoCanvas();
+      await this.refreshCameraList();
+      this.showToast('Cam 2 live! Drag red line above paper & click pen top to lock.');
+      setTimeout(() => this.lockStereoAutoControls(stream2, myToken), 800);
+      const ltok = ++this.stereoLoopToken;
+      this.scheduleStereoFrame(ltok);
+    } catch (err) {
+      this.showToast(`Could not start Cam 2: ${err.message}`);
+    }
+  }
+
+  async lockStereoAutoControls(stream, token) {
+    if (token !== this.stereoStartToken || !stream) return;
+    const track = stream.getVideoTracks?.()[0];
+    if (!track || track.readyState !== 'live' || typeof track.getCapabilities !== 'function') return;
+    try {
+      const caps = track.getCapabilities();
+      const adv = {};
+      if (Array.isArray(caps.whiteBalanceMode) && caps.whiteBalanceMode.includes('manual')) adv.whiteBalanceMode = 'manual';
+      if (Array.isArray(caps.focusMode) && caps.focusMode.includes('manual')) adv.focusMode = 'manual';
+      if (Array.isArray(caps.exposureMode) && caps.exposureMode.includes('manual')) adv.exposureMode = 'manual';
+      if (Object.keys(adv).length > 0) await track.applyConstraints({ advanced: [adv] });
+    } catch {
+      // Safely ignore unsupported camera controls
+    }
+  }
+
+  stopStereoCamera() {
+    this.stereoStartToken++;
+    this.stereoLoopToken++;
+    this.stereoRunning = false;
+    this.stereoTracker.unlock();
+    this.stereoReconstructor.resetState();
+    this.stereoFpsTimestamps = [];
+    this.stereoMeasuredFps = 0;
+    this.stereoLastTrack = null;
+    if (this.stereoStream) {
+      this.stereoStream.getTracks().forEach((t) => t.stop());
+      this.stereoStream = null;
+    }
+    if (this.stereoVideo) this.stereoVideo.srcObject = null;
+    this.stereoEmptyOverlay?.classList.remove('hidden');
+    $('btnStopStereoCam')?.classList.add('hidden');
+    $('btnUnlockStereo')?.classList.add('hidden');
+    $('stereoBumpBanner')?.classList.add('hidden');
+    if ($('telStereoLock')) $('telStereoLock').textContent = 'STANDBY';
+    if ($('telStereoFps')) $('telStereoFps').textContent = '—';
+    if ($('telStereoMiss')) $('telStereoMiss').textContent = '—';
+    if ($('telStereoZ')) $('telStereoZ').textContent = '—';
+  }
+
+  sampleStereoHdPatch({ normX, normY, normW, normH, blindfoldRatio, maxW, maxH }) {
+    const vid = this.stereoVideo;
+    const hdW = vid?.videoWidth;
+    const hdH = vid?.videoHeight;
+    if (!hdW || !hdH || vid.readyState < 2) return null;
+    const blindfoldHdY = Math.floor(blindfoldRatio * hdH);
+    const srcX = Math.max(0, Math.floor(normX * hdW));
+    const srcY = Math.max(0, Math.floor(normY * hdH));
+    const srcX1 = Math.min(hdW, Math.ceil((normX + normW) * hdW));
+    const srcY1 = Math.min(blindfoldHdY, Math.ceil((normY + normH) * hdH));
+    const srcW = srcX1 - srcX;
+    const srcH = srcY1 - srcY;
+    if (srcW < 16 || srcH < 20) return null;
+    const scale = Math.min(1, maxW / srcW, maxH / srcH);
+    const pw = Math.max(16, Math.round(srcW * scale));
+    const ph = Math.max(20, Math.round(srcH * scale));
+    if (pw > this.stereoHdCanvas.width) this.stereoHdCanvas.width = pw;
+    if (ph > this.stereoHdCanvas.height) this.stereoHdCanvas.height = ph;
+    this.stereoHdCtx.drawImage(vid, srcX, srcY, srcW, srcH, 0, 0, pw, ph);
+    return {
+      imageData: this.stereoHdCtx.getImageData(0, 0, pw, ph),
+      srcX,
+      srcY,
+      srcW,
+      srcH,
+      hdW,
+      hdH,
+    };
+  }
+
+  scheduleStereoFrame(token) {
+    if (!this.stereoRunning || token !== this.stereoLoopToken) return;
+    const vid = this.stereoVideo;
+    if (vid && typeof vid.requestVideoFrameCallback === 'function' && !vid.paused) {
+      vid.requestVideoFrameCallback((now, metadata) => {
+        if (!this.stereoRunning || token !== this.stereoLoopToken) return;
+        const sharedMs =
+          typeof metadata?.captureTime === 'number' && metadata.captureTime > 0
+            ? metadata.captureTime
+            : typeof metadata?.presentationTime === 'number' && metadata.presentationTime > 0
+              ? metadata.presentationTime
+              : now;
+        this.processStereoTick(sharedMs, token);
+      });
+    } else {
+      requestAnimationFrame((ts) => {
+        if (!this.stereoRunning || token !== this.stereoLoopToken) return;
+        this.processStereoTick(ts, token);
+      });
+    }
+  }
+
+  handleStereoCam1Track(track, sharedMs) {
+    if (!track || !track.directHdLock) return;
+    const hdW = track.hdSize?.w || this.video.videoWidth || 1280;
+    const s1 = track.detected
+      ? {
+          t: sharedMs,
+          x: track.isoRawTip.x * hdW,
+          y: track.isoRawTip.y * hdW,
+          ux: track.rawShaftDown.x,
+          uy: track.rawShaftDown.y,
+          valid: true,
+          confidence: track.confidence,
+        }
+      : { t: sharedMs, x: 0, y: 0, ux: 0, uy: 1, valid: false, confidence: 0 };
+
+    this.stereoReconstructor.pushCam1(s1);
+    if (this.stereoCalib.capturing) {
+      const keys = ['wave1', 'pivot1', 'horiz1', 'vert1'];
+      this.stereoCalib[keys[this.stereoCalib.step]].push(s1);
+    }
+    if (this.kinematics.recording && this.stereoCalibModel) {
+      this.stereoRecCam1.push(s1);
+    }
+  }
+
+  processStereoTick(sharedMs, token) {
+    try {
+      const vid = this.stereoVideo;
+      if (vid && vid.readyState >= 2) {
+        const hdW = vid.videoWidth || 1280;
+        const hdH = vid.videoHeight || 720;
+        const procW = 384;
+        const procH = Math.max(120, Math.round((384 / (hdW / hdH)) / 2) * 2);
+
+        const track2 = this.stereoTracker.active
+          ? this.stereoTracker.trackFrame(sharedMs, this.stereoBlindfoldRatio, (req) => this.sampleStereoHdPatch(req), procW, procH)
+          : { detected: false, targetLocked: false, confidence: 0, paperPixelsInspected: 0 };
+        this.stereoLastTrack = track2;
+
+        if (this.stereoTracker.active) {
+          const s2 = track2.detected
+            ? {
+                t: sharedMs,
+                x: track2.isoRawTip.x * (track2.hdSize?.w || hdW),
+                y: track2.isoRawTip.y * (track2.hdSize?.w || hdW),
+                ux: track2.rawShaftDown.x,
+                uy: track2.rawShaftDown.y,
+                valid: true,
+                confidence: track2.confidence,
+              }
+            : { t: sharedMs, x: 0, y: 0, ux: 0, uy: 1, valid: false, confidence: 0 };
+
+          this.stereoReconstructor.pushCam2(s2);
+          if (this.stereoCalib.capturing) {
+            const keys = ['wave2', 'pivot2', 'horiz2', 'vert2'];
+            this.stereoCalib[keys[this.stereoCalib.step]].push(s2);
+          }
+          if (this.kinematics.recording && this.stereoCalibModel) {
+            this.stereoRecCam2.push(s2);
+          }
+
+          if (this.stereoCalibModel) {
+            const s3d = this.stereoReconstructor.reconstructLatest();
+            if (s3d) {
+              this.kinematics.ingestStereoSample(s3d);
+              if (this.kinematics.recording) {
+                this.updateActionButtons();
+                const nowP = performance.now();
+                if (nowP - this.lastPassageRenderMs >= 66) {
+                  this.lastPassageRenderMs = nowP;
+                  this.renderPassageCanvas();
+                }
+              }
+              this.updateStereoTelemetry(track2, s3d);
+            }
+          }
+        }
+
+        this.drawStereoLens(track2, procW, procH);
+
+        const nowUi = performance.now();
+        this.stereoFpsTimestamps.push(nowUi);
+        const cutoff = nowUi - 1000;
+        while (this.stereoFpsTimestamps.length > 0 && this.stereoFpsTimestamps[0] < cutoff) {
+          this.stereoFpsTimestamps.shift();
+        }
+        this.stereoMeasuredFps = this.stereoFpsTimestamps.length;
+
+        if (nowUi - this.stereoLastTelMs >= 120) {
+          this.stereoLastTelMs = nowUi;
+          if (!this.stereoCalibModel) this.updateStereoTelemetry(track2, null);
+          if (this.stereoCalib.capturing) {
+            const k1 = ['wave1', 'pivot1', 'horiz1', 'vert1'][this.stereoCalib.step];
+            const k2 = ['wave2', 'pivot2', 'horiz2', 'vert2'][this.stereoCalib.step];
+            const c1 = this.stereoCalib[k1].filter((s) => s.valid).length;
+            const c2 = this.stereoCalib[k2].filter((s) => s.valid).length;
+            if ($('stereoCalibCount')) $('stereoCalibCount').textContent = `Cam1 ${c1} · Cam2 ${c2} pts`;
+          }
+        }
+      }
+    } catch (err) {
+      console.error('PenTop stereo frame error:', err);
+    } finally {
+      this.scheduleStereoFrame(token);
+    }
+  }
+
+  updateStereoTelemetry(track2, s3d) {
+    const elMiss = $('telStereoMiss');
+    const elZ = $('telStereoZ');
+    const elLock = $('telStereoLock');
+    const elFps = $('telStereoFps');
+    if (elFps) elFps.textContent = this.stereoMeasuredFps >= 5 ? `${this.stereoMeasuredFps} fps` : '—';
+    if (elLock) {
+      if (track2?.detected) {
+        elLock.textContent = `${track2.confidence}%`;
+        elLock.className = track2.confidence >= 80 ? 'tel-val ok' : 'tel-val active';
+      } else {
+        elLock.textContent = track2?.targetLocked ? 'LOST' : 'UNLOCKED';
+        elLock.className = track2?.targetLocked ? 'tel-val warn' : 'tel-val';
+      }
+    }
+    if (s3d && elMiss && elZ) {
+      elMiss.textContent = `${s3d.missMm.toFixed(2)} mm`;
+      elMiss.className = s3d.missMm <= 2.0 ? 'tel-val ok' : s3d.missMm <= 3.5 ? 'tel-val active' : 'tel-val warn';
+      elZ.textContent = s3d.zValid ? `${s3d.zMm.toFixed(1)} mm` : '1-CAM';
+      elZ.className = s3d.zValid ? (s3d.penDown ? 'tel-val ok' : 'tel-val active') : 'tel-val warn';
+      $('stereoBumpBanner')?.classList.toggle('hidden', !s3d.bumpWarning);
+    }
+  }
+
+  drawStereoLens(track2, procW, procH) {
+    if (!this.stereoCtx) return;
+    if (!this.stereoLogicalW || !this.stereoLogicalH) this.resizeStereoCanvas();
+    const ctx = this.stereoCtx;
+    const cw = this.stereoLogicalW || 360;
+    const ch = this.stereoLogicalH || 240;
+    const dpr = this.stereoDpr || 1;
+    const theme = this.getCanvasTheme();
+
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, cw, ch);
+
+    const horizonPx = Math.round(this.stereoBlindfoldRatio * ch);
+
+    // Strictly clip live Cam 2 video ABOVE its blindfold horizon (0 paper pixels inspected!)
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, 0, cw, horizonPx);
+    ctx.clip();
+    if (this.stereoVideo && this.stereoVideo.readyState >= 2) {
+      ctx.drawImage(this.stereoVideo, 0, 0, cw, ch);
+    }
+    ctx.restore();
+
+    // Opaque Optical Exclusion Zone below Cam 2 horizon
+    ctx.fillStyle = theme.blindfold;
+    ctx.fillRect(0, horizonPx, cw, ch - horizonPx);
+    const hatch = this.getExclusionHatchPattern(ctx);
+    if (hatch) {
+      ctx.fillStyle = hatch;
+      ctx.fillRect(0, horizonPx, cw, ch - horizonPx);
+    }
+
+    // Draggable exclusion horizon line + grab handle
+    ctx.strokeStyle = theme.horizon;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(0, horizonPx);
+    ctx.lineTo(cw, horizonPx);
+    ctx.stroke();
+
+    const hw = 44;
+    ctx.fillStyle = theme.horizon;
+    ctx.fillRect(cw / 2 - hw / 2, horizonPx - 2.5, hw, 5);
+
+    // Cam 2 Tactical Tag & Exclusion Label
+    ctx.font = '600 10px "JetBrains Mono", ui-monospace, monospace';
+    ctx.fillStyle = 'rgba(12, 16, 22, 0.78)';
+    ctx.fillRect(8, 8, 94, 17);
+    ctx.fillStyle = theme.ray;
+    ctx.fillText('CAM 2 · 3D', 14, 20);
+
+    if (ch - horizonPx >= 24) {
+      ctx.textAlign = 'center';
+      ctx.fillStyle = 'rgba(148, 163, 184, 0.72)';
+      ctx.fillText('0 PAPER PX · CAM 2', cw / 2, horizonPx + Math.min(24, (ch - horizonPx) * 0.55));
+      ctx.textAlign = 'left';
+    }
+
+    // Cam 2 Target Lock Reticle + Barrel Axis
+    if (track2?.detected && track2.tip) {
+      const sx = cw / procW;
+      const sy = ch / procH;
+      const tx = track2.tip.x * sx;
+      const ty = track2.tip.y * sy;
+      const ux = track2.shaftDown.x;
+      const uy = track2.shaftDown.y;
+
+      ctx.strokeStyle = theme.ray;
+      ctx.lineWidth = 1.5;
+      ctx.setLineDash([4, 3]);
+      ctx.beginPath();
+      ctx.moveTo(tx, ty);
+      ctx.lineTo(tx + ux * 64, Math.min(ch - 6, ty + uy * 64));
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      const br = 11, arm = 4;
+      ctx.strokeStyle = theme.horizon;
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.moveTo(tx - br, ty - br + arm); ctx.lineTo(tx - br, ty - br); ctx.lineTo(tx - br + arm, ty - br);
+      ctx.moveTo(tx + br - arm, ty - br); ctx.lineTo(tx + br, ty - br); ctx.lineTo(tx + br, ty - br + arm);
+      ctx.moveTo(tx + br, ty + br - arm); ctx.lineTo(tx + br, ty + br); ctx.lineTo(tx + br - arm, ty + br);
+      ctx.moveTo(tx - br + arm, ty + br); ctx.lineTo(tx - br, ty + br); ctx.lineTo(tx - br, ty + br - arm);
+      ctx.stroke();
+
+      const degStr = Number.isFinite(track2.angleDeg) ? ` θ${track2.angleDeg >= 0 ? '+' : ''}${track2.angleDeg.toFixed(0)}°` : '';
+      const tag = `LCK ${track2.confidence}%${degStr}`;
+      const tw = ctx.measureText(tag).width + 10;
+      const lx = tx + br + 8 + tw < cw - 6 ? tx + br + 8 : Math.max(6, tx - br - 8 - tw);
+      const ly = Math.max(20, Math.min(horizonPx - 8, ty - 4));
+      ctx.fillStyle = 'rgba(12, 16, 22, 0.84)';
+      ctx.fillRect(lx, ly - 11, tw, 15);
+      ctx.strokeStyle = 'rgba(120, 210, 230, 0.45)';
+      ctx.lineWidth = 1;
+      ctx.strokeRect(lx, ly - 11, tw, 15);
+      ctx.fillStyle = theme.ray;
+      ctx.fillText(tag, lx + 5, ly);
+    }
+  }
+
+  startStereoCalibWizard() {
+    if (!this.running || !this.stereoRunning) {
+      return this.showToast('Start BOTH Webcam (Cam 1) and iPhone Cam 2 first.');
+    }
+    if (!this.directHd.active || !this.stereoTracker.active) {
+      return this.showToast('Click your pen cap on BOTH camera feeds to lock tracking first.');
+    }
+    const w1 = this.video.videoWidth || 1280, h1 = this.video.videoHeight || 720;
+    const w2 = this.stereoVideo.videoWidth || 1280, h2 = this.stereoVideo.videoHeight || 720;
+    const penMm = Math.max(90, Math.min(200, Number($('inpStereoPenMm')?.value) || 140));
+    this.stereoCalibrator = new StereoCalibrator({
+      cam1: makeIntrinsics(w1, h1, 0.785),
+      cam2: makeIntrinsics(w2, h2, 0.701),
+      penLengthMm: penMm,
+    });
+    this.stereoCalib = {
+      active: true,
+      capturing: false,
+      step: 0,
+      wave1: [], wave2: [],
+      pivot1: [], pivot2: [],
+      horiz1: [], horiz2: [],
+      vert1: [], vert2: [],
+    };
+    $('stereoCalibBox')?.classList.remove('hidden');
+    $('stereoBumpBanner')?.classList.add('hidden');
+    this.updateStereoWizardUI();
+  }
+
+  cancelStereoCalibWizard() {
+    this.stereoCalib.active = false;
+    this.stereoCalib.capturing = false;
+    $('stereoCalibBox')?.classList.add('hidden');
+  }
+
+  resetStereoCalibration() {
+    this.stereoCalibModel = null;
+    this.stereoReconstructor.setCalibration(null);
+    $('btnStereoCalibReset')?.classList.add('hidden');
+    $('stereoBumpBanner')?.classList.add('hidden');
+    const badge = $('stereoCalibBadge');
+    if (badge) {
+      badge.textContent = 'Uncalibrated';
+      badge.className = 'meta-badge stereo-badge';
+    }
+    this.showToast('Stereo 3D calibration cleared');
+  }
+
+  updateStereoWizardUI() {
+    const STEPS = [
+      {
+        label: 'Step 1/4 · 3D Pen Wave (6s)',
+        prompt: 'Wave the locked pen cap in a ~20 cm 3D figure-8 strictly ABOVE both red lines (left/right, up/down, forward/back).',
+      },
+      {
+        label: 'Step 2/4 · Nib-Pinned Pivot (2s)',
+        prompt: 'Plant your pen tip firmly on ONE stationary spot on the hidden paper and swirl the top in a ~20° circle.',
+      },
+      {
+        label: 'Step 3/4 · Horizontal Stroke (2s)',
+        prompt: 'Draw one straight horizontal line Left → Right on your hidden paper.',
+      },
+      {
+        label: 'Step 4/4 · Vertical Stroke (2s)',
+        prompt: 'Draw one straight vertical line Top → Bottom on your hidden paper.',
+      },
+    ];
+    const st = STEPS[this.stereoCalib.step] || STEPS[0];
+    if ($('stereoCalibStepLabel')) $('stereoCalibStepLabel').textContent = st.label;
+    if ($('stereoCalibPrompt')) $('stereoCalibPrompt').textContent = st.prompt;
+    if ($('btnStereoStepAction')) {
+      $('btnStereoStepAction').textContent = this.stereoCalib.capturing
+        ? `Finish Step ${this.stereoCalib.step + 1}`
+        : `Start Step ${this.stereoCalib.step + 1}`;
+    }
+    if (!this.stereoCalib.capturing && $('stereoCalibCount')) {
+      $('stereoCalibCount').textContent = 'Ready';
+    }
+  }
+
+  advanceStereoCalibStep() {
+    const sc = this.stereoCalib;
+    if (!sc.active) return;
+
+    if (!sc.capturing) {
+      const k1 = ['wave1', 'pivot1', 'horiz1', 'vert1'][sc.step];
+      const k2 = ['wave2', 'pivot2', 'horiz2', 'vert2'][sc.step];
+      sc[k1] = [];
+      sc[k2] = [];
+      sc.capturing = true;
+      this.updateStereoWizardUI();
+      return;
+    }
+
+    sc.capturing = false;
+    try {
+      if (sc.step === 0) {
+        const ext = this.stereoCalibrator.solveExtrinsicsFromWave(sc.wave1, sc.wave2);
+        this.showToast(`Step 1 OK · ${ext.azimuthDeg.toFixed(0)}° separation · Δt ${ext.dt0Ms.toFixed(0)} ms · ${ext.reprojPx.toFixed(2)} px`);
+        sc.step = 1;
+        this.updateStereoWizardUI();
+      } else if (sc.step === 1) {
+        const penMm = Math.max(90, Math.min(200, Number($('inpStereoPenMm')?.value) || 140));
+        const ps = this.stereoCalibrator.solvePenLengthFromPivot(sc.pivot1, sc.pivot2, penMm);
+        this.showToast(`Step 2 OK · Pivot RMS ${ps.pivotRmsMm.toFixed(2)} mm · Swirl ${ps.swingStdDeg.toFixed(0)}°`);
+        sc.step = 2;
+        this.updateStereoWizardUI();
+      } else if (sc.step === 2) {
+        if (sc.horiz1.filter((s) => s.valid).length < 10 || sc.horiz2.filter((s) => s.valid).length < 10) {
+          throw new Error('Too few frames on horizontal stroke — draw slowly Left → Right while locked.');
+        }
+        sc.step = 3;
+        this.updateStereoWizardUI();
+      } else {
+        const plane = this.stereoCalibrator.solvePaperPlaneFromL(sc.horiz1, sc.horiz2, sc.vert1, sc.vert2);
+        const model = this.stereoCalibrator.getCalibrationModel();
+        this.stereoCalibModel = model;
+        this.stereoReconstructor.setCalibration(model);
+        sc.active = false;
+        $('stereoCalibBox')?.classList.add('hidden');
+        $('btnStereoCalibReset')?.classList.remove('hidden');
+        $('btnRecord').disabled = false;
+        $('btnNewLine').disabled = false;
+        const badge = $('stereoCalibBadge');
+        if (badge) {
+          badge.textContent = `3D Locked · ${model.azimuthDeg.toFixed(0)}° · ±${plane.sigmaZMm.toFixed(2)} mm · Δt ${model.dt0Ms.toFixed(0)} ms`;
+          badge.className = 'meta-badge stereo-badge ok';
+        }
+        this.showToast(`Stereo 3D Locked! Press Record (R) and write flat on your desk.`);
+      }
+    } catch (err) {
+      this.showToast(`Step ${sc.step + 1} retry: ${err.message}`);
+      this.updateStereoWizardUI();
+    }
   }
 }
 

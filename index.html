@@ -61,33 +61,139 @@
     <div class="workspace">
       <!-- LEFT COLUMN: Blindfolded Camera Card -->
       <section class="card lens-column" aria-labelledby="headingCamera">
-        <div class="card-head">
-          <h2 id="headingCamera">Optical Feed</h2>
+        <div class="card-head card-head-wrap">
+          <div class="head-left">
+            <h2 id="headingCamera">Optical Feed</h2>
+            <button id="btnToggleStereo" class="btn btn-secondary btn-sm" type="button" title="Add a 2nd camera (iPhone via USB-C in Chrome) for true metric 3D stereo reconstruction">
+              + 2nd Cam (3D)
+            </button>
+          </div>
           <span id="lensHint" class="meta-caption">Click pen top to lock · Drag line to block paper</span>
         </div>
 
         <div class="lens-bezel">
-          <div class="lens-frame" id="lensFrame">
-            <video id="webcamVideo" playsinline muted hidden></video>
-            <video id="clipVideo" playsinline muted loop hidden></video>
-            <canvas id="opticalCanvas" aria-label="Blindfolded camera feed with pen-top lock"></canvas>
+          <div id="lensGrid" class="lens-grid">
+            <div class="lens-frame" id="lensFrame">
+              <video id="webcamVideo" playsinline muted hidden></video>
+              <video id="clipVideo" playsinline muted loop hidden></video>
+              <canvas id="opticalCanvas" aria-label="Blindfolded camera feed with pen-top lock"></canvas>
 
-            <div id="cameraEmptyOverlay" class="lens-empty">
-              <p class="lens-empty-title">Paper stays out of sight</p>
-              <p class="lens-empty-body">
-                Aim your camera so only the top of your pen appears above the red line.
-              </p>
-              <div class="lens-empty-actions">
-                <button id="btnEmptyStartCam" class="btn btn-primary" type="button">Start Webcam</button>
-                <button id="btnEmptyStartSim" class="btn btn-dark-subtle" type="button">Try Guided Demo</button>
+              <div id="cameraEmptyOverlay" class="lens-empty">
+                <p class="lens-empty-title">Paper stays out of sight</p>
+                <p class="lens-empty-body">
+                  Aim your camera so only the top of your pen appears above the red line.
+                </p>
+                <div class="lens-empty-actions">
+                  <button id="btnEmptyStartCam" class="btn btn-primary" type="button">Start Webcam</button>
+                  <button id="btnEmptyStartSim" class="btn btn-dark-subtle" type="button">Try Guided Demo</button>
+                </div>
+              </div>
+
+              <div id="calibOverlay" class="calib-pill hidden" role="status" aria-live="polite">
+                <span id="calibText">Calibrating background…</span>
+                <div class="calib-bar"><div id="calibFill" class="calib-fill"></div></div>
               </div>
             </div>
 
-            <div id="calibOverlay" class="calib-pill hidden" role="status" aria-live="polite">
-              <span id="calibText">Calibrating background…</span>
-              <div class="calib-bar"><div id="calibFill" class="calib-fill"></div></div>
+            <!-- Secondary Stereo 3D Feed (iPhone Continuity Camera via USB-C in Chrome) -->
+            <div class="lens-frame stereo-frame hidden" id="stereoLensFrame">
+              <video id="stereoVideo" playsinline muted hidden></video>
+              <canvas id="stereoCanvas" aria-label="Secondary iPhone Continuity Camera feed with pen-top lock"></canvas>
+
+              <div id="stereoEmptyOverlay" class="lens-empty">
+                <p class="lens-empty-title">Cam 2 · iPhone 3D View</p>
+                <p class="lens-empty-body">
+                  Place iPhone 60°–75° front-left, 35–45 cm away, landscape &amp; locked via USB-C in Chrome.
+                </p>
+                <div class="stereo-picker-row">
+                  <select id="selStereoCamera" class="select" aria-label="Secondary camera source">
+                    <option value="">Select 2nd Camera…</option>
+                  </select>
+                </div>
+                <div class="lens-empty-actions">
+                  <button id="btnStartStereoCam" class="btn btn-primary btn-sm" type="button">Start Cam 2</button>
+                  <button id="btnRefreshStereoCams" class="btn btn-dark-subtle btn-sm" type="button">Refresh</button>
+                </div>
+              </div>
             </div>
           </div>
+        </div>
+
+        <!-- Dual-Camera Stereo 3D Calibration & Live Telemetry Sub-Panel -->
+        <div id="stereoPanel" class="sub-panel stereo-panel hidden">
+          <div class="sub-panel-head">
+            <div class="head-left">
+              <span class="sub-label">Stereo 3D Rig</span>
+              <span id="stereoCalibBadge" class="meta-badge stereo-badge">Uncalibrated</span>
+            </div>
+            <div class="btn-row">
+              <button id="btnStopStereoCam" class="btn btn-ghost btn-sm hidden" type="button">Stop Cam 2</button>
+              <button id="btnUnlockStereo" class="btn btn-secondary btn-sm hidden" type="button">Unlock Cam 2</button>
+            </div>
+          </div>
+
+          <div id="stereoSafariBanner" class="stereo-alert hidden" role="alert">
+            <span>macOS Safari/WebKit pauses Camera 1 when opening a second local camera. Open PenTop in <strong>Chrome</strong> for wired USB-C Continuity Camera stereo!</span>
+          </div>
+
+          <div id="stereoBumpBanner" class="stereo-alert hidden" role="alert">
+            <span>Camera moved or Center Stage active (high epipolar residual) — Re-calibrate (12s).</span>
+            <button id="btnStereoRecalibQuick" class="btn btn-secondary btn-sm" type="button">Re-calibrate</button>
+          </div>
+
+          <div class="stereo-tel-grid">
+            <div class="tel-cell">
+              <span class="tel-label">Epipolar d_miss</span>
+              <span id="telStereoMiss" class="tel-val">—</span>
+            </div>
+            <div class="tel-cell">
+              <span class="tel-label">Nib Z Height</span>
+              <span id="telStereoZ" class="tel-val">—</span>
+            </div>
+            <div class="tel-cell">
+              <span class="tel-label">Cam 2 Lock</span>
+              <span id="telStereoLock" class="tel-val">STANDBY</span>
+            </div>
+            <div class="tel-cell">
+              <span class="tel-label">Cam 2 FPS</span>
+              <span id="telStereoFps" class="tel-val">—</span>
+            </div>
+          </div>
+
+          <div class="sub-panel-row stereo-calib-controls">
+            <label class="stereo-pen-len" for="inpStereoPenMm">
+              <span>Pen mm</span>
+              <input id="inpStereoPenMm" class="input mono" type="number" min="90" max="200" step="1" value="140" />
+            </label>
+            <div class="btn-row">
+              <button id="btnStereoCalibStart" class="btn btn-primary btn-sm" type="button">Calibrate 3D (12s)</button>
+              <button id="btnStereoCalibReset" class="btn btn-secondary btn-sm hidden" type="button">Reset 3D</button>
+            </div>
+          </div>
+
+          <div id="stereoCalibBox" class="stereo-wizard hidden">
+            <div class="stereo-wizard-head">
+              <span id="stereoCalibStepLabel" class="sub-label">Step 1/4 · 3D Pen Wave (6s)</span>
+              <span id="stereoCalibCount" class="status-mono">0 / 0 pts</span>
+            </div>
+            <p id="stereoCalibPrompt" class="field-help">
+              Lock BOTH cameras on the pen cap first, then wave the pen in a 3D figure-8 strictly above both red lines.
+            </p>
+            <div class="sub-panel-row">
+              <button id="btnStereoStepAction" class="btn btn-primary btn-sm" type="button">Start Step 1</button>
+              <button id="btnStereoStepCancel" class="btn btn-ghost btn-sm" type="button">Cancel</button>
+            </div>
+          </div>
+
+          <details class="stereo-preflight">
+            <summary>Pre-Flight Setup Spec (MacBook + iPhone USB-C)</summary>
+            <ul>
+              <li><strong>Browser:</strong> Chrome on macOS (USB-C Continuity Camera, iPhone screen locked in landscape).</li>
+              <li><strong>Angle:</strong> Place iPhone <strong>60°–75° front-left</strong> (front-right if left-handed), <strong>35–45 cm</strong> away (&gt;25 cm avoids Macro switch), tilted <strong>20°–35°</strong> above desk.</li>
+              <li><strong>Video Effects:</strong> Turn <strong>Center Stage OFF</strong> and <strong>Portrait Mode OFF</strong> in the macOS menu-bar green camera icon.</li>
+              <li><strong>Zero Paper Px:</strong> Drag both red exclusion lines above your notebook, then click the pen cap on both feeds.</li>
+            </ul>
+          </details>
         </div>
 
         <!-- Real Live Optical Telemetry Bar -->

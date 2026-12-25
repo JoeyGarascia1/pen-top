@@ -28,11 +28,12 @@ function percentile(sortedArr, p) {
   return sortedArr[idx];
 }
 
-function createLine(number) {
+function createLine(number, mode = 'mono') {
   return {
     number,
+    mode, // 'mono' | 'stereo'
     // Raw unsmoothed measurements (single source of truth -> zero desync between raw & projected!)
-    samples: [], // { tx, ty, ux, uy, t, rawPenDown, liftPx, gap }
+    samples: [], // { tx, ty, ux, uy, t, rawPenDown, liftPx, gap, xMm?, yMm?, zMm?, zValid?, fallback? }
     minX: Infinity,
     maxX: -Infinity,
     downCount: 0,
@@ -357,10 +358,11 @@ export class PassageKinematicsRecorder {
 
   stopRecording() {
     this.recording = false;
-    // Post-recording offline line splitting from pen-top return sweeps (100% accurate on 2-line wraps,
-    // works even without pen-up detection!). Preserves manual Enter splits and simulator auto-lift wraps.
+    // Post-recording offline line splitting from return sweeps (works in continuous, hmm, AND stereo!).
     if (this.config.autoLineWrap && this.lines.length === 1 && this.config.penUpMode !== 'auto-lift') {
-      const samples = this.lines[0].samples;
+      const line0 = this.lines[0];
+      const isStereo = line0.mode === 'stereo';
+      const samples = line0.samples;
       const valid = [];
       const origIdx = [];
       for (let i = 0; i < samples.length; i++) {
@@ -370,13 +372,14 @@ export class PassageKinematicsRecorder {
         }
       }
       if (valid.length >= 24) {
-        const ranges = splitWrittenLines(valid, { mirrorX: this.config.mirrorX });
+        // Stereo metric xMm is already oriented Left -> Right (never mirrored!)
+        const ranges = splitWrittenLines(valid, { mirrorX: isStereo ? false : this.config.mirrorX });
         if (ranges.length > 1) {
           const splitLines = [];
           for (let r = 0; r < ranges.length; r++) {
             const [s0, s1] = ranges[r];
             if (s1 <= s0) continue;
-            const nl = createLine(splitLines.length + 1);
+            const nl = createLine(splitLines.length + 1, line0.mode);
             nl.samples = samples.slice(origIdx[s0], origIdx[s1 - 1] + 1);
             for (const s of nl.samples) {
               if (!s.gap && s.rawPenDown) nl.downCount++;
@@ -390,6 +393,93 @@ export class PassageKinematicsRecorder {
         }
       }
     }
+  }
+
+  /**
+   * Ingest one reconstructed metric 3D stereo nib sample `(xMm, yMm, zMm, penDown, ...)`.
+   * Stores direct metric coordinates on `line.mode = 'stereo'` so monocular transforms are bypassed!
+   */
+  ingestStereoSample(sample) {
+    if (!sample || !sample.valid) {
+      this.insertBreak(sample?.t ?? performance.now());
+      return { valid: false, penDown: false, lineNumber: this.lines.length, lineWrapped: false };
+    }
+    const penDown = Boolean(sample.penDown);
+    const tx = sample.xMm / 180;
+    const ty = sample.yMm / 180;
+    if (this.recording) {
+      this.hadDropout = false;
+      const line = this.currentLine;
+      if (line.samples.length === 0) line.mode = 'stereo';
+      line.samples.push({
+        tx,
+        ty,
+        xMm: sample.xMm,
+        yMm: sample.yMm,
+        zMm: sample.zMm ?? 0,
+        zValid: Boolean(sample.zValid),
+        missMm: sample.missMm ?? 0,
+        fallback: Boolean(sample.fallback),
+        ux: 0,
+        uy: 1,
+        angleValid: false,
+        t: sample.t,
+        rawPenDown: penDown,
+        liftPx: 0,
+        gap: false,
+        aspect: 1,
+      });
+      if (penDown) {
+        line.downCount++;
+        if (tx < line.minX) line.minX = tx;
+        if (tx > line.maxX) line.maxX = tx;
+      }
+    }
+    this.isPenDown = penDown;
+    return { valid: true, penDown, lineNumber: this.lines.length, lineWrapped: false };
+  }
+
+  /**
+   * Replace the current stereo line's live samples with the exact post-recording offline
+   * zero-phase stereo reconstruction series (centered Catmull-Rom + 1-cam range bridging).
+   */
+  replaceLineWithStereoSeries(line, series) {
+    if (!line || !Array.isArray(series) || series.length < 4) return;
+    line.mode = 'stereo';
+    line.samples = [];
+    line.minX = Infinity;
+    line.maxX = -Infinity;
+    line.downCount = 0;
+    for (const s of series) {
+      if (!s || !s.valid) continue;
+      const tx = s.xMm / 180;
+      const ty = s.yMm / 180;
+      const penDown = Boolean(s.penDown);
+      line.samples.push({
+        tx,
+        ty,
+        xMm: s.xMm,
+        yMm: s.yMm,
+        zMm: s.zMm ?? 0,
+        zValid: Boolean(s.zValid),
+        missMm: s.missMm ?? 0,
+        fallback: Boolean(s.fallback),
+        ux: 0,
+        uy: 1,
+        angleValid: false,
+        t: s.t,
+        rawPenDown: penDown,
+        liftPx: 0,
+        gap: false,
+        aspect: 1,
+      });
+      if (penDown) {
+        line.downCount++;
+        if (tx < line.minX) line.minX = tx;
+        if (tx > line.maxX) line.maxX = tx;
+      }
+    }
+    this._configVersion++;
   }
 
   startCalibrationCapture() {
@@ -644,9 +734,71 @@ export class PassageKinematicsRecorder {
 
     // Per-line memoization avoids repeating O(N) Gaussian smoothing + Viterbi HMM on finished lines!
     // Includes leverLengthPx so lever sweeps never read stale cached coordinates!
-    const cacheKey = `${source}|${forNeural ? 'n' : 'v'}|${samples.length}|${this.config.leverLengthPx}|${this._configVersion}`;
+    const cacheKey = `${line.mode || 'mono'}|${source}|${forNeural ? 'n' : 'v'}|${samples.length}|${this.config.leverLengthPx}|${this._configVersion}`;
     const cached = this._lineCache.get(line);
     if (cached && cached.key === cacheKey) return cached.pts;
+
+    // ── Stereo 3D Metric Bypass: coordinates are already metric nib (xMm, yMm, zMm) on paper plane! ──
+    if (line.mode === 'stereo') {
+      const pts = [];
+      for (let i = 0; i < samples.length; i++) {
+        const s = samples[i];
+        if (s.gap) {
+          pts.push({ x: 0, y: 0, penDown: false, gap: true, t: s.t });
+          continue;
+        }
+        pts.push({
+          x: s.xMm / 180,
+          y: s.yMm / 180,
+          xMm: s.xMm,
+          yMm: s.yMm,
+          zMm: s.zMm ?? 0,
+          zValid: Boolean(s.zValid),
+          ux: NaN,
+          uy: NaN,
+          penDown: forNeural ? true : Boolean(s.rawPenDown),
+          gap: false,
+          t: s.t,
+          liftPx: 0,
+        });
+      }
+      if (source === 'ribbon') {
+        const valid = pts.filter((p) => !p.gap);
+        if (valid.length >= 4) {
+          const t0 = valid[0].t;
+          const tSpan = Math.max(100, valid[valid.length - 1].t - t0);
+          const ys = valid.filter((p) => p.penDown).map((p) => p.y).sort((a, b) => a - b);
+          const robustSpanY = ys.length >= 8 ? Math.max(0.012, percentile(ys, 0.92) - percentile(ys, 0.08)) : 0.03;
+          const totalDriftX = robustSpanY * Math.min(11, Math.max(4.5, tSpan / 1100));
+          for (let i = 0; i < pts.length; i++) {
+            if (!pts[i].gap) pts[i].x += ((pts[i].t - t0) / tSpan) * totalDriftX;
+          }
+        }
+      }
+      if (this.config.deskewLines && !forNeural) {
+        const downPts = pts.filter((p) => !p.gap && p.penDown);
+        if (downPts.length >= 12) {
+          let sx = 0, sy = 0;
+          for (const p of downPts) { sx += p.x; sy += p.y; }
+          const mx = sx / downPts.length, my = sy / downPts.length;
+          let sxx = 0, sxy = 0, minX = Infinity, maxX = -Infinity;
+          for (const p of downPts) {
+            const dx = p.x - mx;
+            sxx += dx * dx; sxy += dx * (p.y - my);
+            if (p.x < minX) minX = p.x; if (p.x > maxX) maxX = p.x;
+          }
+          if (maxX - minX >= 0.14 && sxx >= 1e-6) {
+            const maxSlope = Math.tan((15 * Math.PI) / 180);
+            const slope = Math.max(-maxSlope, Math.min(maxSlope, sxy / sxx));
+            for (let i = 0; i < pts.length; i++) {
+              if (!pts[i].gap) pts[i].y -= slope * (pts[i].x - mx);
+            }
+          }
+        }
+      }
+      this._lineCache.set(line, { key: cacheKey, pts });
+      return pts;
+    }
 
     // Linearly interpolate missing shaft angles (`angleValid === false`) between valid neighbors
     // instead of silently feeding stale angles into the smoother!
