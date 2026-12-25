@@ -1,6 +1,6 @@
 # PenTop Dual-Camera Stereo 3D Implementation Plan (MacBook + iPhone)
 
-> **Status:** **Phase S1 implemented & verified** (7/7 synthetic 3D ground-truth gates passed + live dual-cam UI verified). Phase S2 (`PenTop v4-Stereo` 12-ch model) queued next after hardware testing.
+> **Status:** **Phases S1 & S2 COMPLETE & VERIFIED** — 7/7 synthetic 3D ground-truth gates passed (`0.86 mm` XY / `0.35 mm` Z / `98.0%` pen-up F1), 100/100 12-ch feature parity passed (`2.45e-14`), live dual-cam UI verified, and dedicated `PenTop v4-Stereo` (`9.46 MB` FP16 ONNX) trained & sealed-test benchmarked (**`4.46%` unseen mean CER**, **`1.77%` everyday-English CER / `7.25%` WER**, **`0.62%` PenPal CER**, **`97.5%` pen-down F1**). Ready for dual-camera hardware testing and `--stereo` personal fine-tuning.
 
 ---
 

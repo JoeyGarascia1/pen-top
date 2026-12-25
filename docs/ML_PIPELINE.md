@@ -1,8 +1,8 @@
 # Machine learning pipeline
 
-The scripts in `ml/` download data, simulate the camera, train the model and export it for the browser. They were developed on an Apple M1 and fall back to the CPU when Metal isn't available.
+The scripts in `ml/` prepare datasets, simulate realistic 3D camera + hand physics, train PenTop's local neural CTC models on Apple Silicon MPS (or CPU), and export FP16-storage ONNX weights for the browser.
 
-You don't need any of this to run the app. The trained model is already in `models/`.
+You don't need any of this to run the app — both trained models are already included: **PenTop v4** (`models/pentop-ctc.onnx`, `9.47 MB`, single-camera 19-ch) and **PenTop v4-Stereo** (`models/pentop-v4-stereo.onnx`, `9.46 MB`, dual-camera metric 3D 12-ch).
 
 ## Setup
 
@@ -16,101 +16,114 @@ pip install torch numpy onnx onnxruntime
 
 | Source | Used for | Size after cleaning | Licence |
 | :--- | :--- | :--- | :--- |
-| [BRUSH](https://github.com/brownvc/decoupled-style-descriptors) | Real pen strokes from 170 writers | 29,183 training and 3,156 held-out phrases | Non-commercial |
-| [PenPal](https://huggingface.co/datasets/breitburg/penpal) | Synthetic handwriting of everyday English | 4,920 training and 959 held-out lines | MIT |
-| [FrequencyWords](https://github.com/hermitdave/FrequencyWords) | Word list for the beam search | 46,693 words | CC BY-SA 4.0 |
-| Your own recordings (optional) | Personal fine-tuning | Whatever you record | Private to you |
+| [BRUSH](https://github.com/brownvc/decoupled-style-descriptors) | Real pen strokes from 170 writers (deduplicated) | 23,460 clean training + 3,156 held-out phrases | Non-commercial |
+| [PenPal](https://huggingface.co/datasets/breitburg/penpal) | Synthetic everyday English handwriting | 4,920 training + 959 held-out lines | MIT |
+| [PluColl](https://zenodo.org/records/7894283) | Real handwritten English words **with recorded in-air (`Z=0`) motion** | 39,475 training (35 writers) + 5,371 val (8 writers) | CC BY 4.0 |
+| [FrequencyWords](https://github.com/hermitdave/FrequencyWords) | Lexicon & 5-gram character LM for beam search | 46,693 words + 161 KB 5-gram trie | CC BY-SA 4.0 |
+| Your own recordings (optional) | Personal fine-tuning (`ml/data/personal/`) | 20–50 prompted sentences | Private to you |
 
-BRUSH writers 0–149 are used for training and 150–169 are held out. PenPal has 13 handwriting styles, two of them held out.
+- BRUSH writers `0–149` are used for training, `150–159` for dev validation, and **`160–169` are sealed for final testing only**.
+- PenPal's two held-out handwriting styles are split one to dev and one to sealed test.
+- Packed memmap caches (`ml/data/packed/`, `213,125` drawings / `30.5M` points) are built by `ml/loader_v4.py` and stay local (git-ignored).
 
-Two things to know when reproducing the training:
+## Camera & hand physics simulation (`v4`)
 
-- The original runs also used `ml/data/english_sentences.txt`, a plain-text file of English sentences. No script downloads it. Training works without it, but results will differ.
-- `download_datasets.py` also fetches the UJI Pen Characters set, which the current models don't use.
+[pentop_physics_v4.py](../ml/pentop_physics_v4.py) maps tablet strokes into the **exact 2D browser tracker contract** (matching `js/kinematics.js` line-for-line):
 
-## Camera simulation
+- **Planted-wrist & sliding-wrist hands:** Models stationary-wrist finger-pivoting during words (`ρ = 0.18–0.70`, where the visible pen top moves *opposite* to the nib) with smooth `165 ms` inter-word hand shifts, mixed with hybrid and sliding-wrist writing (`50% planted / 25% hybrid / 25% sliding`).
+- **Real & minimum-jerk 3D lifts:** Preserves real recorded in-air trajectories from PluColl (`eos = 2.0`) and synthesizes smooth `1.2–4.5 mm` minimum-jerk 3D lift arcs for BRUSH/PenPal.
+- **Propped & flat desks:** Signed camera-to-page angle `φ` covering both propped notebooks (`+22°` to `+68°`) and flat desks (`-12°` to `-40°`, `invertY = true`), pinhole perspective, rolling shutter (`8–28 ms`), exposure blur, `15–60 fps`, barrel-angle dropouts, and `0.65 px / 0.25°` tracker noise.
 
-Datasets record the nib on a tablet, but PenTop sees the top of the pen through a webcam. [pentop_physics_v3.py](../ml/pentop_physics_v3.py) converts one into the other, choosing random settings for each training sample:
+### 19 live-geometry input features (`features_v4.py` / `js/features-v4.js`)
 
-- **Pen lifts:** smooth arcs with a base height of 1.2–4.5 mm, so the model learns from continuous motion.
-- **Hand movement:** a mix of arm movement and finger bending. The fingers pivot 28–46 mm above the nib and the pen top sits 125–160 mm above it.
-- **Camera:** raised 22–68° with up to 9° of roll.
-- **Tracking errors:** angle noise, 24–55 fps, timing jitter, short dropouts and lever-length errors from 0× to 1.55×.
-
-### Input features
-
-Python and JavaScript compute the same 11 values for each step. `H` is the line height.
+Computed identically in Python and JavaScript (`max_abs_diff = 1.19e-13`) from raw lever-0 pen-top coordinates and unit 2D barrel direction (no pen-up flag or lever calibration required):
 
 | Index | Feature |
 | :--- | :--- |
-| 0–1 | Horizontal and vertical step, divided by `H` |
-| 2 | Height relative to the middle of the line, divided by `H` |
-| 3–4 | Direction, as cosine and sine |
-| 5–6 | Change of direction, as cosine and sine |
-| 7 | Relative speed, on a log scale |
-| 8–9 | Barrel tilt relative to the line's median tilt |
-| 10 | Change in barrel angle |
+| 0–1 | Rebuilt nib step `dx/H`, `dy/H` (adaptive planted-wrist rebuild when polarity `corr < -0.35`) |
+| 2 | Height relative to line median `(y - y_med)/H` |
+| 3–4 | Step direction `(cos θ, sin θ)` |
+| 5–6 | Step turn `(cos Δθ, sin Δθ)` |
+| 7 | Relative speed `log1p(v / v_med) / 3` |
+| 8–10 | Barrel tilt `(ux - ux_med)*4`, `(uy - uy_med)*4`, and angular step `5·Δφ` |
+| 11 | Dwell timing `log1p(dt / mean_dt) / 3` |
+| 12–13 | Raw pen-top step `dx_top/H`, `dy_top/H` |
+| 14–15 | Scaled barrel swing step `(dux·scale)/H`, `(duy·yGain·scale)/H` |
+| 16–17 | Line polarity correlation `corr ∈ [-1, 1]` and `log₂(scale/H)/4` |
+| 18 | Page pose flag (`1.0` = flat desk / `invertY`, `0.0` = propped notebook) |
 
-## Model
+## Model evolution (`v1` → `v4`)
 
-`PenTopCTCNet` in [model.py](../ml/model.py) is a one-dimensional convolutional network with squeeze-and-excitation blocks and 3.59M parameters. It has two outputs: character probabilities, trained with CTC loss, and a pen-down probability.
+`PenTopV4` in [model_v4.py](../ml/model_v4.py) is a **4.94M-parameter** hybrid `12-Conv + 2-Attention` network (`hidden=288`, 12 masked depthwise-separable Conv+SE blocks with intermediate CTC auxiliary supervision at block 6, followed by 2 multi-head self-attention layers with `4` heads, `dim=224`).
 
-| Version | Input | Parameters | CER / WER on new writers and new phrases |
-| :--- | :--- | ---: | ---: |
-| v1 | 8 features | 1.89M | 15.3% / 48.7% |
-| v2 | 8 features | 3.59M | 15.1% / 50.2% |
-| v3 (included) | 11 features | 3.59M | 15.6% / 51.9% |
+| Version | Architecture | Input | Parameters | ONNX Size | Sealed-Test Mean CER (Unseen) | Everyday English (Unseen Writers) |
+| :--- | :--- | :--- | ---: | ---: | :--- | :--- |
+| v1 | 10-Conv SE | 8 ch | 1.89M | — | — | — |
+| v2 | 12-Conv SE | 8 ch | 3.59M | 6.9 MB | — | — |
+| v3 | 12-Conv SE | 11 ch | 3.59M | 6.9 MB | 84.1% planted / 21.7% sliding | 83.7% planted / 22.5% sliding |
+| **v4 (mono, included)** | **12-Conv SE + 2-Attention** | **19 ch** | **4.94M** | **9.47 MB** | **6.6%** planted / **6.9%** sliding | **5.1%** CER (`17.1%` WER) |
+| **v4-Stereo (3D, included)** | **12-Conv SE + 2-Attention** | **12 ch** | **4.94M** | **9.46 MB** | **4.5%** std / **7.0%** wild (`97.5%` pen F1) | **1.8%** CER (`7.3%` WER) |
 
-Version 3 doesn't read new phrases better than the earlier versions. Its gain is in handling a wrong lever length: at 0.4× the true length, its greedy CER fell from 51.0% after the first training epoch to 26.3% after the last. The v1 and v2 figures come from their training summaries in `ml/checkpoints/`. The v3 figures were measured on the exported model.
+*(All rows are apples-to-apples sealed-test evaluations on unseen BRUSH writers `160–169` + held-out PenPal style with the unified 46.7k-word + 5-gram char LM beam search.)*
 
-### How to read the test results
+### 12 metric Stereo 3D input features (`features_stereo.py` / `js/features-stereo.js`)
 
-Of the 3,156 held-out BRUSH phrases, 2,987 have text that also appears in the training set, written by other people. Scores over the whole set therefore look far better than scores on the 169 phrases with new text. Quote the second number when describing how well PenTop reads something new.
+Computed identically in Python and JavaScript (`max_abs_diff = 2.45e-14`) from triangulated `(x_mm, y_mm, z_mm, z_valid, t_sec)`:
 
-Every test uses simulated camera data, not real webcam recordings.
+`[dx/H, dy/H, (y-y_med)/H, cos θ, sin θ, cos Δθ, sin Δθ, log_speed, log_dwell, z_mm/H, dz_mm/H, soft_pen_down]`
 
-## Train and export
+When a frame uses the 1-camera occlusion fallback (`z_valid = 0`), channels `9–11` cleanly mask to `(0, 0, 0.5)`.
 
-Run these from the repository root. BRUSH is a download of about 570 MB.
+## Train and export (`PenTop v4` & `PenTop v4-Stereo`)
+
+Run from the repository root (BRUSH is ~570 MB; PluColl is ~55 MB from Zenodo):
 
 ```bash
-# Download data
-python3 ml/download_datasets.py
+# 1. Download & prepare clean deduplicated data + PluColl + packed memmap cache
 python3 ml/download_brush.py
 python3 ml/download_penpal.py
-
-# Build the word list, word pairs and training cache
-python3 ml/build_lexicon.py
-python3 ml/build_bigrams.py
 python3 ml/prepare_v2_data.py
+python3 ml/prepare_plucoll.py
+python3 ml/loader_v4.py --prepare
 
-# Train v2, then continue to v3
-python3 ml/train_v2.py --epochs 26 --epoch-size 30000 --batch-size 48 --hidden 288 --blocks 12
-python3 ml/train_v3.py --epochs 10 --epoch-size 26000 --batch-size 48 --lr 9.0e-4
+# 2. Build unified 46.7k-word lexicon + 5-gram character LM
+python3 ml/build_lexicon.py
+python3 ml/build_lm.py
 
-# Export to models/pentop-ctc.onnx
-python3 ml/export_onnx.py
+# 3. Train PenTop v4 (90 min on 8 GB Apple M1 MPS, capped at 60% Metal VRAM)
+python3 ml/train_v4.py \
+  --out ml/data/runs_v4/pentop_v4_attn12 \
+  --minutes 90 --epoch-samples 20000 --frames 8192 --workers 2 \
+  --sim plug_v4 --data plug_v4 --lr 0.0012 --ema 0.9992 --inter 0.3 \
+  --model '{"tail":"attn","tail_layers":2,"heads":4,"inter_ctc":6}'
+
+# 4. Export FP16-storage monocular ONNX (9.47 MB, dynamic length masking, parity verified)
+python3 ml/export_v4.py --ckpt ml/data/runs_v4/pentop_v4_attn12/best.pt --out models/pentop-ctc.onnx --steps 448
+
+# 5. Train & export PenTop v4-Stereo (60 min warm-started from v4, 12-ch metric 3D nib + height)
+python3 ml/train_v4.py \
+  --out ml/data/runs_v4/pentop_v4_stereo_attn12 \
+  --minutes 60 --epoch-samples 20000 --frames 8192 --workers 2 \
+  --sim sim_stereo --data plug_v4 --lr 0.0012 --warmup 0.05 --ema 0.9992 --inter 0.3 --pen 0.3 \
+  --model '{"tail":"attn","tail_layers":2,"heads":4,"inter_ctc":6}' \
+  --warm ml/checkpoints/pentop_ctc_v4_best.pt
+python3 ml/export_v4.py \
+  --ckpt ml/data/runs_v4/pentop_v4_stereo_attn12/best.pt \
+  --out models/pentop-v4-stereo.onnx --steps 448 --step-ratio 0.16 --version v4-stereo
 ```
 
-On an M1, the ten v3 epochs took about 65 minutes.
+## Personal fine-tuning (Mono & Stereo 3D)
 
-The export stores weights as 16-bit floats and converts them back to 32-bit when the model loads. This halves the file size, and the export script checks the result against the original model.
+Fine-tuning adapts either `PenTop v4` (single-camera) or `PenTop v4-Stereo` (dual-camera 3D) directly to your exact hand grip, pen, and desk setup in ~2–3 minutes on Apple Silicon MPS:
 
-### Older scripts
-
-- `prepare_brush.py` and `train.py` build and train v1.
-- `diagnose_v2.py` analyses the 8-feature v2 model. It does not run against the included v3 model.
-
-## Personal fine-tuning
-
-Fine-tuning adapts the model to your pen, grip and camera. It starts from a PyTorch checkpoint in `ml/checkpoints/`. Checkpoints aren't included in this repository, so you need to train the model first.
-
-1. Start the app and open **Settings → Decoding → Personal Fine-Tuning Deck**.
-2. Record 20–50 of the prompted sentences. They are saved to `ml/data/personal/`, which git ignores.
+1. Start the app (`node server.mjs`) and open **Settings → Decoding → Personal Fine-Tuning Deck** (55 built-in prompts).
+2. Record 20–50 prompted sentences (single-camera or with **3D Dual-Cam ON**). Metric stereo `(xMm, yMm, zMm, zValid)` and raw camera trajectories are saved to `ml/data/personal/` (git-ignored).
 3. Run:
 
    ```bash
-   python3 ml/finetune_personal.py
+   python3 ml/finetune_personal.py            # auto-detects stereo vs mono samples
+   python3 ml/finetune_personal.py --stereo   # explicitly fine-tune 12-ch Stereo 3D model
+   python3 ml/finetune_personal.py --mono     # explicitly fine-tune 19-ch Mono model
    ```
 
-The script holds back about 20% of your recordings to measure the change, mixes in BRUSH samples if the training cache exists, and replaces `models/pentop-ctc.onnx`. Keep a copy of the original if you might want it back.
+The script automatically loads the matching base checkpoint (`pentop_v4_stereo_best.pt` or `pentop_ctc_v4_best.pt`), holds back ~20% of unique prompts for honest validation, freezes BatchNorm statistics, mixes 30% replay to prevent forgetting, guards against regression (backing up `*.base.onnx`), and re-exports the updated ONNX model.

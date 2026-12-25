@@ -12,15 +12,20 @@
  */
 
 import { extractV4 } from './features-v4.js';
+import { extractStereoFromPacked } from './features-stereo.js';
 
 const ORT_MODULE_URL = '/vendor/ort/ort.wasm.min.mjs';
-const META_URL = '/models/pentop-ctc-meta.json';
+const META_URLS = {
+  mono: '/models/pentop-ctc-meta.json',
+  stereo: '/models/pentop-v4-stereo-meta.json',
+};
 const LEXICON_URL = '/models/lexicon-50k.json';
 const CHAR_LM_URL = '/models/charlm.json';
 
 let ort = null;
 let session = null;
 let meta = null;
+let activeMode = null;
 let vocab = null;
 let languageModel = null;
 let lexLoaded = false;
@@ -696,25 +701,60 @@ async function ensureLexiconLoaded() {
   if (lexRes?.ok && lmRes?.ok) languageModel = new LineLanguageModel(await lexRes.json(), await lmRes.json());
 }
 
-async function initEngine({ loadLexicon = false } = {}) {
-  if (!session || !meta) {
-    const metaRes = await fetch(META_URL);
-    if (!metaRes.ok) throw new Error(`Model metadata not found (${metaRes.status})`);
-    meta = await metaRes.json();
-    vocab = meta.vocab;
+async function initEngine({ loadLexicon = false, mode = 'mono' } = {}) {
+  const reqMode = mode === 'stereo' ? 'stereo' : 'mono';
+  if (!session || !meta || activeMode !== reqMode) {
+    let targetMode = reqMode;
+    let metaRes = await fetch(META_URLS[targetMode]).catch(() => null);
+    if ((!metaRes || !metaRes.ok) && targetMode === 'stereo') {
+      // Dedicated stereo ONNX not present yet: gracefully fall back to mono PenTop v4
+      targetMode = 'mono';
+      if (session && meta && activeMode === 'mono') {
+        if (loadLexicon) await ensureLexiconLoaded();
+        return {
+          ok: true,
+          meta,
+          mode: activeMode,
+          threads: ort?.env?.wasm?.numThreads || 1,
+          crossOriginIsolated: Boolean(self.crossOriginIsolated),
+          lexiconSize: languageModel?.size || 0,
+        };
+      }
+      metaRes = await fetch(META_URLS.mono);
+    }
+    if (!metaRes || !metaRes.ok) {
+      throw new Error(`Model metadata not found (${metaRes?.status || 'network'})`);
+    }
+    const nextMeta = await metaRes.json();
 
-    const ortMod = await import(ORT_MODULE_URL);
-    ort = ortMod.default || ortMod;
-    ort.env.wasm.wasmPaths = '/vendor/ort/';
-    // Enable 2-4 WASM threads automatically when COOP/COEP cross-origin isolation is active!
-    const hc = typeof navigator !== 'undefined' ? navigator.hardwareConcurrency || 2 : 1;
-    ort.env.wasm.numThreads = self.crossOriginIsolated ? Math.min(4, Math.max(2, Math.floor(hc / 2))) : 1;
+    if (!ort) {
+      const ortMod = await import(ORT_MODULE_URL);
+      ort = ortMod.default || ortMod;
+      ort.env.wasm.wasmPaths = '/vendor/ort/';
+      // Enable 2-4 WASM threads automatically when COOP/COEP cross-origin isolation is active!
+      const hc = typeof navigator !== 'undefined' ? navigator.hardwareConcurrency || 2 : 1;
+      ort.env.wasm.numThreads = self.crossOriginIsolated ? Math.min(4, Math.max(2, Math.floor(hc / 2))) : 1;
+    }
 
-    const modelUrl = `/${meta.modelFile.replace(/^\/+/, '')}`;
+    // Release previous ONNX session BEFORE loading the next one so 8 GB laptops never double WASM RAM!
+    if (session) {
+      try {
+        await session.release();
+      } catch {
+        // Ignore release errors on older ORT builds
+      }
+      session = null;
+      activeMode = null;
+    }
+
+    const modelUrl = `/${nextMeta.modelFile.replace(/^\/+/, '')}`;
     session = await ort.InferenceSession.create(modelUrl, {
       executionProviders: ['wasm'],
       graphOptimizationLevel: 'all',
     });
+    meta = nextMeta;
+    vocab = meta.vocab;
+    activeMode = targetMode;
   }
 
   if (loadLexicon) await ensureLexiconLoaded();
@@ -722,21 +762,27 @@ async function initEngine({ loadLexicon = false } = {}) {
   return {
     ok: true,
     meta,
+    mode: activeMode,
     threads: ort?.env?.wasm?.numThreads || 1,
     crossOriginIsolated: Boolean(self.crossOriginIsolated),
     lexiconSize: languageModel?.size || 0,
   };
 }
 
-async function runSingleCandidate(packed, stepRatio, maxSteps, inFeatures, padSteps, v4Opts = {}) {
+async function runSingleCandidate(packed, stepRatio, maxSteps, inFeatures, padSteps, opts = {}) {
   const featObj =
-    inFeatures >= 19
-      ? extractV4FromPacked(packed, {
-          yGain: v4Opts.yGain ?? 1.41,
-          flat: Boolean(v4Opts.flat),
+    opts.stereoMode || (inFeatures === 12 && meta?.version === 'v4-stereo')
+      ? extractStereoFromPacked(packed, {
+          zThreshMm: opts.zThreshMm ?? 1.0,
           maxSteps,
         })
-      : extractFromPacked(packed, stepRatio, maxSteps, inFeatures, padSteps);
+      : inFeatures >= 19
+        ? extractV4FromPacked(packed, {
+            yGain: opts.yGain ?? 1.41,
+            flat: Boolean(opts.flat),
+            maxSteps,
+          })
+        : extractFromPacked(packed, stepRatio, maxSteps, inFeatures, padSteps);
   if (!featObj) return null;
   const inputTensor = new ort.Tensor('float32', featObj.data, [1, featObj.tensorSteps, featObj.inFeatures]);
   let outputs = null;
@@ -754,15 +800,17 @@ async function runSingleCandidate(packed, stepRatio, maxSteps, inFeatures, padSt
   return { lpData: lpSlice, T: validT, C };
 }
 
-async function decodeLines({ lineCandidates, useLexicon, yGain = 1.41, flat = false }) {
-  if (!session) await initEngine({ loadLexicon: useLexicon });
+async function decodeLines({ lineCandidates, useLexicon, yGain = 1.41, flat = false, zThreshMm = 1.0, mode = null }) {
+  const wantMode = mode === 'stereo' ? 'stereo' : mode === 'mono' ? 'mono' : activeMode || 'mono';
+  if (!session || activeMode !== wantMode) await initEngine({ loadLexicon: useLexicon, mode: wantMode });
   else if (useLexicon && !lexLoaded) await ensureLexiconLoaded();
 
   const t0 = performance.now();
-  const stepRatio = meta?.stepRatio ?? 0.19;
+  const isStereo = activeMode === 'stereo' && (meta?.inFeatures === 12);
+  const stepRatio = meta?.stepRatio ?? (isStereo ? 0.16 : 0.19);
   const inFeatures = meta?.inFeatures ?? 11;
-  const maxSteps = meta?.maxSteps ?? (inFeatures >= 19 ? 448 : 288);
-  const padSteps = meta?.padSteps ?? (inFeatures >= 19 ? 0 : 288);
+  const maxSteps = meta?.maxSteps ?? (inFeatures >= 19 || isStereo ? 448 : 288);
+  const padSteps = meta?.padSteps ?? (inFeatures >= 19 || isStereo ? 0 : 288);
 
   // Read every line with every candidate configuration (levers for v3, or dual pose for v4 Deep Read).
   // readPassage() then judges each candidate on the whole passage and fuses N-best hypotheses.
@@ -774,6 +822,8 @@ async function decodeLines({ lineCandidates, useLexicon, yGain = 1.41, flat = fa
         await runSingleCandidate(cand.packed, stepRatio, maxSteps, inFeatures, padSteps, {
           yGain: cand.yGain ?? yGain,
           flat: cand.flat !== undefined ? Boolean(cand.flat) : Boolean(flat),
+          zThreshMm: cand.zThreshMm ?? zThreshMm,
+          stereoMode: isStereo,
         })
       );
     }
@@ -820,6 +870,7 @@ async function decodeLines({ lineCandidates, useLexicon, yGain = 1.41, flat = fa
 
   return {
     engine: 'neural-ctc',
+    modelMode: activeMode || 'mono',
     workerOffloaded: true,
     threads: ort?.env?.wasm?.numThreads || 1,
     text: fullText,

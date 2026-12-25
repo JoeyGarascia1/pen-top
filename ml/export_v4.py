@@ -47,13 +47,16 @@ def bench(path, steps=288, feats=11):
 
 if __name__ == "__main__":
     a = argparse.ArgumentParser(); a.add_argument("--ckpt"); a.add_argument("--random"); a.add_argument("--out", required=True)
-    a.add_argument("--steps", type=int, default=288); a.add_argument("--step-ratio", type=float, default=0.19); a = a.parse_args()
+    a.add_argument("--steps", type=int, default=288); a.add_argument("--step-ratio", type=float, default=0.19)
+    a.add_argument("--version", type=str, default="v4"); a = a.parse_args()
     if a.random is not None:
         net, meta = PenTopV4(ConfigV4(**json.loads(a.random))), {}
     else:
         ck = torch.load(a.ckpt, map_location="cpu", weights_only=False)
         net = PenTopV4(ck["config"]); net.load_state_dict(ck["model_state"]); meta = dict(epoch=ck.get("epoch"), dev=ck.get("dev"))
     r = export(net, a.out, a.steps); print(json.dumps({**r, **bench(a.out, a.steps, net.cfg.in_features)}))
+    arch = f"{net.cfg.blocks}-Conv + {net.cfg.tail_layers}-{net.cfg.tail.title()}"
     Path(a.out).with_name(Path(a.out).stem + "-meta.json").write_text(json.dumps(dict(
-        modelFile=f"models/{Path(a.out).name}", version="v4", quantized="FP16-WASM-FP32", vocab=VOCAB, inFeatures=net.cfg.in_features,
+        modelFile=f"models/{Path(a.out).name}", version=a.version, architecture=arch, params=r["params"],
+        quantized="FP16-WASM-FP32", vocab=VOCAB, inFeatures=net.cfg.in_features,
         stepRatio=a.step_ratio, maxSteps=a.steps, padSteps=0, sizeMB=r["mb"], maxOnnxParityDiff=r["max_diff"], **meta), indent=2))

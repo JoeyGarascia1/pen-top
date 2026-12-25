@@ -1,75 +1,70 @@
 # Architecture
 
-PenTop reconstructs handwriting from the motion of a pen's cap and upper barrel.
+PenTop reconstructs handwriting from the motion of a plain pen's cap and upper barrel without ever inspecting the paper below the blindfold horizon.
 
 ```mermaid
 flowchart LR
-    Cam["Webcam or saved clip"] --> Track["Pen tracker<br/>uses pixels above the horizon only"]
-    Track -->|"tip position, barrel angle, time"| Kin["Reconstruction<br/>smoothing, calibration,<br/>pen lifts, line breaks"]
-    Kin -->|"pen trajectory"| Worker["Web Worker<br/>ONNX model and beam search"]
-    Worker --> Local["Local transcript"]
-    Kin -->|"rendered passage image"| Server["Local server<br/>agy command-line tool"]
-    Server --> Gemini["Gemini transcript"]
+    Cam1["Cam 1 · Webcam / Clip"] --> Track1["PenPoseTracker<br/>96px barrel patch · 0 paper px"]
+    Cam2["Cam 2 · iPhone USB-C (Optional 3D)"] --> Track2["PenPoseTracker<br/>60 fps · 0 paper px"]
+    Track1 -->|"raw cap (x,y), barrel θ, captureTime"| Stereo["Stereo 3D Engine (Optional)<br/>Catmull-Rom sync · cap-ray + barrel-plane"]
+    Track2 --> Stereo
+    Track1 -->|"single-cam path"| Kin["Kinematics<br/>line-splitter, adaptive 3D rebuild, sheet"]
+    Stereo -->|"metric nib (x, y, z mm)"| Kin
+    Kin -->|"zero-copy Float32Array"| Worker["Web Worker (MT-WASM)<br/>4.94M PenTop v4 ONNX + 5-gram beam"]
+    Worker --> Local["Local Transcript"]
+    Kin -->|"rendered passage PNG"| Server["Local Server (127.0.0.1)<br/>sandboxed agy CLI"]
+    Server --> Gemini["Gemini 4 Neon Transcript"]
 ```
 
-## The horizon line
+## The optical exclusion horizon
 
-The user drags a horizontal line across the camera view, and the paper sits below it. Tracking uses only what is above the line.
+The user drags a red horizontal exclusion line across the camera feed (and independently across Camera 2 in Dual-Camera Stereo 3D mode) so the entire notebook sits below it.
 
-- **Main tracker** ([direct-hd-tracker.js](../js/direct-hd-tracker.js)): the crop taken from each video frame is cut off at the line before any pixels are read.
-- **Fallback tracker** ([vision-engine.js](../js/vision-engine.js)): a small copy of the whole frame is made, but every tracking loop stops at the line.
+- **Main tracker** ([pen-pose-tracker.js](../js/pen-pose-tracker.js)): crops each native-HD frame strictly above the blindfold line before any pixels are read (`0` paper pixels inspected).
+- **Fallback tracker** ([vision-engine.js](../js/vision-engine.js)): stops every background-subtraction and edge loop strictly above the horizon line.
 
-The line limits tracking, not recording. The live preview shows the full camera picture and saved clips contain it.
+The horizon restricts tracking and live visual display (replaced with a diagonal-hatched Optical Exclusion Zone); raw saved clips contain the full camera frame and remain local and git-ignored.
 
 ## Tracking
 
-- **Pen top:** a 15×15 Gaussian-weighted template is matched with zero-mean normalized cross-correlation. A brightness check stops it drifting onto clothing or background clutter.
-- **Barrel angle:** the tracker samples both edges of the barrel and fits lines with RANSAC. If the fit fails, the sample is marked `angleValid: false` and filled in later by interpolation.
-- **Timing:** `requestVideoFrameCallback` supplies the capture time of each frame, so display refresh jitter doesn't distort pen speed.
+- **Whole-barrel pose alignment (`PenPoseTracker`):** Click-to-lock runs a local Radon edge search around the cap to measure barrel angle and width, then tracks a rectified ~96 px barrel patch with coarse NCC + robust Tukey-weighted Gauss-Newton on `(x, y, θ)` simultaneously. Resolution scaling (`hdW / 1280`) keeps `720p` and `1080p` cameras identical.
+- **Anti-drift guards:** Anchor-template correlation and patch contrast checks prevent background sticking if the pen leaves the frame.
+- **Capture-accurate timing:** Uses `requestVideoFrameCallback` (`captureTime` / `presentationTime`) so display refresh jitter never corrupts velocities or dual-camera sync.
 
-## Reconstruction
+## Single-Camera Reconstruction vs. Dual-Camera Stereo 3D
 
-[kinematics.js](../js/kinematics.js) turns tracked points into lines of writing.
+[kinematics.js](../js/kinematics.js) turns raw tracked poses into multi-line passages:
 
-1. **Smoothing.** Tip position and barrel angle go through the same zero-phase Gaussian filter (σ = 0.55 frames), which adds no lag between them.
-2. **Projection.** The pen top doesn't move exactly like the nib. When the fingers bend, the top swings the opposite way. PenTop projects along the barrel by a *lever length* to estimate the nib position.
-3. **Pen lifts.** A two-state hidden Markov model labels each stretch of motion as pen down or pen up.
-4. **Line breaks.** A new line starts when the pen moves far enough left and down across several frames.
-
-### Calibration
-
-Four short strokes, made anywhere on the hidden paper, set the geometry:
-
-| Stroke | What it gives |
-| :--- | :--- |
-| Horizontal, moving the arm | Camera direction for "across" |
-| Vertical, moving the arm | Camera direction for "down". Together these two correct mirroring, roll, skew and foreshortening |
-| Small circles with the wrist planted | Lever length |
-| Lift and tap | How far the pen top moves when the pen leaves the paper |
+- **Single-camera mode:**
+  1. **Raw neural path (`forNeural: true`):** Passes unsmoothed, lever-0 raw pen-top coordinates and unit 2D barrel direction directly to the 19-channel `PenTop v4` neural decoder.
+  2. **Adaptive visual sheet rebuild:** When planted-wrist finger-pivoting is detected (`corr < -0.35`, where the pen top moves opposite the nib), automatically rebuilds upright nib coordinates for the Passage Sheet and optional Gemini 4 Neon image.
+  3. **Post-recording line splitting ([line-splitter.js](../js/line-splitter.js)):** Splits multi-line passages from fast right-to-left carriage-return sweeps while guarding against backward planted-wrist word swings.
+- **Dual-camera Stereo 3D mode ([stereo-engine.js](../js/stereo-engine.js)):**
+  1. **12-second zero-checkerboard calibration:** Solves asynchronous USB/ISP lag `Δt₀`, extrinsics `(R, t)`, click-height offset `Δu₂` via 7-DOF Levenberg–Marquardt BA, closed-form nib-pinned pen length `L_u`, and SVD 3D paper plane `(p₀, eₓ, eᵧ, nₚ, z_thresh)`.
+  2. **Metric 3D nib reconstruction:** Resamples Cam 1 (`30 fps`) onto Cam 2 (`60 fps`) with 4-point non-uniform Catmull-Rom cubic interpolation, triangulates 3D cap `T` by ray midpoint, intersects the two 3D barrel planes `n₁ × n₂` for exact 3D rod direction `d` (zero aperture error), and projects `N = T + L_u d` onto the metric paper plane `(x_mm, y_mm, z_mm)` with `~0.86 mm` XY / `~0.35 mm` Z RMS and `98%` 2 mm pen-up F1.
+  3. **Fault tolerance:** Brief 1-camera occlusions use a closed-form rigid-rod circle-plane fallback with two-sided Hermite depth bridging; a 15-frame `d_miss` watchdog alerts if a camera is bumped or Center Stage turns on.
 
 ## Decoding
 
-### Local reader
+### Local neural readers (`PenTop v4` & `PenTop v4-Stereo`)
 
-[neural-worker.js](../js/neural-worker.js) runs in a Web Worker so the interface stays responsive.
+[neural-worker.js](../js/neural-worker.js) runs entirely off the UI thread in an ES-module Web Worker using ONNX Runtime Web (`2–4` WASM SIMD threads when COOP/COEP cross-origin isolated), automatically swapping between single-camera and stereo models while calling `session.release()` first so browser RAM never doubles:
 
-1. Each line is resampled into evenly spaced steps with 11 features per step. The [pipeline guide](ML_PIPELINE.md#input-features) lists them.
-2. The features are padded to 288 steps, to match training, and passed to a 3.59M-parameter convolutional network. The model file is 6.9 MB.
-3. A CTC beam search combines the network's output with a 46,693-word list and 10,438 word pairs.
+1. **Single-camera (`PenTop v4`):** [features-v4.js](../js/features-v4.js) extracts **19 live-geometry features** (exact mirror of [ml/features_v4.py](../ml/features_v4.py), max diff `1.2e-13`) for `models/pentop-ctc.onnx` (**4.94M parameters**, `9.47 MB` FP16, `4.6–11.3 ms` per line in 4-thread CPU ORT).
+2. **Dual-camera Stereo 3D (`PenTop v4-Stereo`):** [features-stereo.js](../js/features-stereo.js) extracts **12 metric nib + height features** (exact mirror of [ml/features_stereo.py](../ml/features_stereo.py), max diff `2.45e-14`) for `models/pentop-v4-stereo.onnx` (**4.94M parameters**, `9.46 MB` FP16, `6.1–13.6 ms` per line in 4-thread CPU ORT).
+3. Both models use `12` masked depthwise-separable Conv+SE blocks + `2` multi-head self-attention layers (`maxSteps = 448`, `padSteps = 0`), decoded by a unified CTC prefix beam search fusing a **46,693-word lexicon** (`models/lexicon-50k.json`) with a **5-gram character backoff LM** (`models/charlm.json`), verified bit-identical to [ml/beam_search.py](../ml/beam_search.py).
 
-When the lever length is uncertain, the worker tries several values on the longest line, including zero, and keeps the one the model is most confident about.
+If ONNX cannot load, [recognizer.js](../js/recognizer.js) falls back to template matching.
 
-If the model can't load, [recognizer.js](../js/recognizer.js) falls back to simple letter template matching.
+### Optional Gemini 4 Neon reader
 
-### Gemini reader
-
-The reconstructed passage is rendered as a PNG and posted to the local server, which passes it to the `agy` command-line tool. `agy` sends the image to Google. If `agy` isn't installed, the app turns this option off and uses the local reader. Replies that don't match the expected JSON format are rejected.
+When enabled and the local `agy` CLI is installed, the rendered Passage Sheet PNG is posted to the local server, which invokes `agy` in read-only `--mode plan --sandbox` mode and validates strict JSON schema output.
 
 ## Server security
 
-[server.mjs](../server.mjs) is meant for use on your own computer only.
+[server.mjs](../server.mjs) is strictly local-only:
 
-- It listens on `127.0.0.1` and checks the `Host` header, which blocks DNS rebinding.
-- API requests need an `X-PenTop-Client: 1` header and a same-origin request, so other websites can't call them. Cross-origin preflight requests are refused.
-- `agy` runs in plan mode with its sandbox on, and is stopped after 90 seconds.
-- Static files come from an allowlist: the interface, `js/`, `models/`, `vendor/ort/` and `clips/`. The `captures/` and `ml/` folders are never served.
+- Binds `127.0.0.1` only and validates the `Host` header (blocks DNS rebinding).
+- All `/api/*` endpoints require same-origin `Origin` and custom `X-PenTop-Client: 1` headers (blocks cross-site POSTs and refuses cross-origin `OPTIONS` preflights).
+- Runs `agy` in read-only `--mode plan --sandbox` with a hard 90-second kill timeout.
+- Serves static assets from a strict allowlist (`index.html`, `styles.css`, `js/`, `models/`, `vendor/ort/`, `vendor/fonts/`, `clips/`). Never serves `server.mjs`, `captures/`, `.claude/`, or `ml/`.

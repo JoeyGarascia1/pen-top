@@ -541,7 +541,7 @@ NEVER THE PAPER</textarea>
         <div class="drawer-group">
           <h3>Local Neural CTC (ONNX)</h3>
           <p class="drawer-desc">
-            Runs our custom 4.9M-param 12-Conv + 2-Attention continuous-ink neural network locally in your browser with a 46.7k-word + char 5-gram beam search — trained for both planted-wrist and sliding-wrist writing.
+            Runs our 4.94M-param 12-Conv + 2-Attention continuous-ink neural networks locally in a Web Worker with a 46.7k-word + char 5-gram beam search — automatically switching between 19-ch single-camera (<code>PenTop v4</code>) and 12-ch dual-camera 3D (<code>PenTop v4-Stereo</code>).
           </p>
           <label class="toggle-control">
             <input id="chkUseNeuralCtc" type="checkbox" checked />
@@ -559,10 +559,10 @@ NEVER THE PAPER</textarea>
         <div class="drawer-group">
           <h3>Personal Fine-Tuning Deck</h3>
           <p class="drawer-desc">
-            Record 20–50 real sentences with your pen &amp; webcam to adapt the neural model directly to your exact hand grip and camera angle.
+            Record 20–50 real sentences (single-cam or <strong>3D Dual-Cam ON</strong>) to adapt the neural model directly to your exact hand grip and camera setup.
           </p>
           <div class="sub-panel">
-            <span id="ftPromptIndex" class="meta-caption">Prompt 1 / 40</span>
+            <span id="ftPromptIndex" class="meta-caption">Prompt 1 / 55</span>
             <input id="inpFtPrompt" class="input mono" type="text" value="i want to run with you" />
             <div class="sub-panel-row">
               <button id="btnFtSaveSample" class="btn btn-primary btn-sm" type="button">Save Sample</button>
@@ -573,7 +573,7 @@ NEVER THE PAPER</textarea>
             <span id="ftSavedCount" class="meta-caption">0 personal samples saved</span>
           </div>
           <p class="field-help">
-            Fine-tuning needs a trained checkpoint in <code>ml/checkpoints/</code>, which the GitHub download doesn't include. See <code>docs/ML_PIPELINE.md</code>. With a checkpoint in place, run <code>python3 ml/finetune_personal.py</code>, then reload this page.
+            Fine-tuning needs a trained checkpoint in <code>ml/checkpoints/</code>, which the GitHub download doesn't include. See <code>docs/ML_PIPELINE.md</code>. With a checkpoint in place, run <code>python3 ml/finetune_personal.py</code> (or <code>--stereo</code>), then reload this page.
           </p>
         </div>
 

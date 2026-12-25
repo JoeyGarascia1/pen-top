@@ -63,6 +63,21 @@ const PERSONAL_FT_PROMPTS = [
   'almost done with testing',
   'great job training locally',
   'ready for real sentences',
+  'two cameras see in depth',
+  'stereo vision beats flat glass',
+  'hold the pen like normal',
+  'write across the lined page',
+  'lift between each crisp word',
+  'quiet labs make clean data',
+  'friday night code sprint',
+  'sharp angles give clear lines',
+  'fresh ink dries very fast',
+  'north wind blows cold air',
+  'five bright stars shine high',
+  'my desk lamp lights the cap',
+  'steady hands draw clean curves',
+  'pack fifty clips for tuning',
+  'final sentence on the sheet',
 ];
 
 const $ = (id) => document.getElementById(id);
@@ -372,27 +387,40 @@ class PenTopStudioApp {
     $('neonStatusNote').textContent = reason;
   }
 
-  ensureNeuralReady() {
+  updateNeuralStatusNote() {
+    const note = $('neuralStatusNote');
+    if (!note) return;
+    if (this.neuralRecognizer.ready && this.neuralRecognizer.meta) {
+      const m = this.neuralRecognizer.meta;
+      const lexK = this.neuralRecognizer.lexiconSize
+        ? `${(this.neuralRecognizer.lexiconSize / 1000).toFixed(1)}k words + char 5-gram`
+        : 'greedy';
+      const featTag =
+        m.inFeatures === 12 && m.version === 'v4-stereo'
+          ? '12ch stereo v4'
+          : m.inFeatures >= 19
+            ? '19ch live v4'
+            : m.inFeatures >= 11
+              ? '11ch shaft'
+              : '8ch';
+      const mtTag = this.neuralRecognizer.crossOriginIsolated
+        ? `${this.neuralRecognizer.threads}T MT-WASM`
+        : 'WASM';
+      note.textContent = `Ready · ${m.sizeMB} MB (${featTag}, ${mtTag}) · ${lexK}`;
+    } else {
+      note.textContent = 'Model not exported yet — using template fallback';
+    }
+  }
+
+  ensureNeuralReady(mode = null) {
     const useNeural = $('chkUseNeuralCtc')?.checked !== false;
     const note = $('neuralStatusNote');
     if (!useNeural) return Promise.resolve(false);
-    if (this.neuralRecognizer.ready) return Promise.resolve(true);
-    if (note) note.textContent = 'Loading local FP16 ONNX Worker…';
-    return this.neuralRecognizer.init({ loadLexicon: true }).then((ok) => {
-      if (!note) return ok;
-      if (ok && this.neuralRecognizer.meta) {
-        const m = this.neuralRecognizer.meta;
-        const lexK = this.neuralRecognizer.lexiconSize
-          ? `${(this.neuralRecognizer.lexiconSize / 1000).toFixed(1)}k words + char 5-gram`
-          : 'greedy';
-        const featTag = m.inFeatures >= 19 ? '19ch live v4' : m.inFeatures >= 11 ? '11ch shaft' : '8ch';
-        const mtTag = this.neuralRecognizer.crossOriginIsolated
-          ? `${this.neuralRecognizer.threads}T MT-WASM`
-          : 'WASM';
-        note.textContent = `Ready · ${m.sizeMB} MB (${featTag}, ${mtTag}) · ${lexK}`;
-      } else {
-        note.textContent = 'Model not exported yet — using template fallback';
-      }
+    const reqMode = mode || (this.stereoEnabled && this.stereoCalibModel ? 'stereo' : 'mono');
+    if (this.neuralRecognizer.ready && this.neuralRecognizer.activeMode === reqMode) return Promise.resolve(true);
+    if (note) note.textContent = reqMode === 'stereo' ? 'Loading 3D Stereo ONNX Worker…' : 'Loading local FP16 ONNX Worker…';
+    return this.neuralRecognizer.init({ loadLexicon: true, mode: reqMode }).then((ok) => {
+      this.updateNeuralStatusNote();
       return ok;
     });
   }
@@ -2068,8 +2096,11 @@ class PenTopStudioApp {
   async runLocalDecoder() {
     const useNeural = $('chkUseNeuralCtc')?.checked !== false;
     if (useNeural) {
-      await this.ensureNeuralReady();
-      const neuralRes = await this.neuralRecognizer.decodeKinematics(this.kinematics);
+      const hasStereo = this.kinematics.lines.some((l) => l.mode === 'stereo' && l.samples?.length >= 4);
+      await this.ensureNeuralReady(hasStereo ? 'stereo' : 'mono');
+      const zThreshMm = this.stereoCalibModel?.zThreshMm ?? 1.0;
+      const neuralRes = await this.neuralRecognizer.decodeKinematics(this.kinematics, { zThreshMm });
+      this.updateNeuralStatusNote();
       if (neuralRes) return neuralRes;
     }
     const passageLines = this.kinematics.getPassageLines('projected');
@@ -2098,7 +2129,11 @@ class PenTopStudioApp {
       outEl.classList.remove('hidden', 'transcript-placeholder');
       outEl.textContent = localRes.text || '(No letters detected)';
       $('btnCopyText')?.classList.toggle('hidden', !localRes.text);
-      badgeEl.textContent = isNeural ? 'Local Neural CTC' : 'Offline Matcher';
+      badgeEl.textContent = isNeural
+        ? localRes.modelMode === 'stereo'
+          ? 'Local 3D Stereo CTC'
+          : 'Local Neural CTC'
+        : 'Offline Matcher';
       badgeEl.classList.remove('hidden');
       const msStr = isNeural && localRes.elapsedMs ? ` · ${localRes.elapsedMs}ms` : '';
       metaEl.textContent = `${localRes.lineResults.length} line${localRes.lineResults.length === 1 ? '' : 's'} · ${localRes.confidence}%${msStr}`;
@@ -2242,15 +2277,25 @@ class PenTopStudioApp {
     for (const line of this.kinematics.lines) {
       if (!line.samples || line.samples.length < 6) continue;
       const pts = this.kinematics.getProcessedLinePoints(line, 'projected', { forNeural: true });
-      const compact = pts.map((p) => ({
-        x: Number(p.x.toFixed(5)),
-        y: Number(p.y.toFixed(5)),
-        ux: Number((p.ux ?? 0).toFixed(4)),
-        uy: Number((p.uy ?? 1).toFixed(4)),
-        t: Math.round(p.t),
-        penDown: Boolean(p.penDown),
-        gap: Boolean(p.gap),
-      }));
+      const isStereoLine = line.mode === 'stereo';
+      const compact = pts.map((p) => {
+        const pt = {
+          x: Number(p.x.toFixed(5)),
+          y: Number(p.y.toFixed(5)),
+          ux: Number((Number.isFinite(p.ux) ? p.ux : 0).toFixed(4)),
+          uy: Number((Number.isFinite(p.uy) ? p.uy : 1).toFixed(4)),
+          t: Math.round(p.t),
+          penDown: Boolean(p.penDown),
+          gap: Boolean(p.gap),
+        };
+        if (isStereoLine && Number.isFinite(p.xMm) && Number.isFinite(p.yMm)) {
+          pt.xMm = Number(p.xMm.toFixed(3));
+          pt.yMm = Number(p.yMm.toFixed(3));
+          pt.zMm = Number((p.zMm ?? 0).toFixed(3));
+          pt.zValid = Boolean(p.zValid);
+        }
+        return pt;
+      });
       // Also preserve raw camera-space (tx, ty, ux, uy, t) so recordings survive future v4 geometry upgrades!
       const rawCompact = line.samples.map((s) => ({
         tx: Number((s.tx ?? 0).toFixed(5)),
@@ -2287,6 +2332,7 @@ class PenTopStudioApp {
           reprojPx: Number(this.stereoCalibModel.reprojPx.toFixed(3)),
           pivotRmsMm: Number(this.stereoCalibModel.pivotRmsMm.toFixed(3)),
           sigmaZMm: Number(this.stereoCalibModel.sigmaZMm.toFixed(3)),
+          zThreshMm: Number((this.stereoCalibModel.zThreshMm ?? 1.0).toFixed(3)),
           penLengthMm: this.stereoCalibModel.penLengthMm,
         };
       }

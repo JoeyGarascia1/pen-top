@@ -10,6 +10,7 @@
  */
 
 export { extractV4, extractV4FromPoints } from './features-v4.js';
+export { extractStereo12ch, extractStereoFromPacked } from './features-stereo.js';
 
 function percentileSorted(sorted, q) {
   if (sorted.length === 0) return 0;
@@ -279,12 +280,35 @@ function packLinePoints(pts) {
   return buf;
 }
 
+function packStereoLinePoints(pts) {
+  const n = pts.length;
+  const buf = new Float32Array(n * 5);
+  let t0 = 0;
+  for (let i = 0; i < n; i++) {
+    if (!pts[i].gap && Number.isFinite(pts[i].t)) {
+      t0 = pts[i].t;
+      break;
+    }
+  }
+  for (let i = 0; i < n; i++) {
+    const p = pts[i];
+    const b = i * 5;
+    buf[b] = Number.isFinite(p.xMm) ? p.xMm : 0;
+    buf[b + 1] = Number.isFinite(p.yMm) ? p.yMm : 0;
+    buf[b + 2] = Number.isFinite(p.zMm) ? p.zMm : 0;
+    buf[b + 3] = Number.isFinite(p.t) ? p.t - t0 : 0;
+    buf[b + 4] = (p.penDown ? 1 : 0) | (p.gap ? 2 : 0) | (p.zValid ? 4 : 0);
+  }
+  return buf;
+}
+
 export class NeuralPassageRecognizer {
   constructor() {
     this.worker = null;
     this.reqId = 0;
     this.pending = new Map();
     this.meta = null;
+    this.activeMode = null; // 'mono' | 'stereo'
     this.threads = 1;
     this.crossOriginIsolated = false;
     this.lexiconSize = 0;
@@ -338,17 +362,21 @@ export class NeuralPassageRecognizer {
     }
     this.pending.clear();
     this.ready = false;
+    this.activeMode = null;
+    this.meta = null;
     this.loadingPromise = null;
   }
 
-  async init({ loadLexicon = false } = {}) {
-    if (this.ready && (!loadLexicon || this.lexiconSize > 0)) return true;
-    if (this.loadingPromise) return this.loadingPromise;
+  async init({ loadLexicon = false, mode = 'mono' } = {}) {
+    const reqMode = mode === 'stereo' ? 'stereo' : 'mono';
+    if (this.loadingPromise) await this.loadingPromise;
+    if (this.ready && this.activeMode === reqMode && (!loadLexicon || this.lexiconSize > 0)) return true;
 
     this.loadingPromise = (async () => {
       try {
-        const info = await this._callWorker('init', { loadLexicon });
+        const info = await this._callWorker('init', { loadLexicon, mode: reqMode });
         this.meta = info.meta;
+        this.activeMode = info.mode || 'mono';
         this.threads = info.threads || 1;
         this.crossOriginIsolated = Boolean(info.crossOriginIsolated);
         this.lexiconSize = info.lexiconSize || 0;
@@ -359,6 +387,7 @@ export class NeuralPassageRecognizer {
       } catch (err) {
         this.loadError = err.message;
         this.ready = false;
+        this.activeMode = null;
         return false;
       } finally {
         this.loadingPromise = null;
@@ -371,39 +400,44 @@ export class NeuralPassageRecognizer {
   /**
    * Prepare packed zero-copy Float32Array line points
    * and offload the network and the beam search to the Web Worker.
+   * Automatically swaps to the dedicated 12-ch Stereo 3D model when stereo lines are present
+   * (releasing the mono ONNX session first so browser RAM never doubles!), and falls back
+   * cleanly to the virtual-45° mono bridge if the stereo ONNX file is absent.
    */
-  async decodeKinematics(kinematics) {
-    if (!this.ready) {
-      const ok = await this.init({ loadLexicon: this.useLexicon });
+  async decodeKinematics(kinematics, { zThreshMm = 1.0 } = {}) {
+    const hasStereoLines = kinematics.lines.some((l) => l.mode === 'stereo' && l.samples?.length >= 4);
+    const desiredMode = hasStereoLines ? 'stereo' : 'mono';
+    if (!this.ready || this.activeMode !== desiredMode) {
+      const ok = await this.init({ loadLexicon: this.useLexicon, mode: desiredMode });
       if (!ok) return null;
     }
 
+    const useNativeStereo = hasStereoLines && this.activeMode === 'stereo' && (this.meta?.inFeatures === 12);
     const isV4 = (this.meta?.inFeatures || 11) >= 19;
-    const hasStereoLines = kinematics.lines.some((l) => l.mode === 'stereo' && l.samples?.length >= 4);
     const savedLever = kinematics.config.leverLengthPx;
     const savedInvertY = Boolean(kinematics.config.invertY);
     const yGain = hasStereoLines ? 1.41 : Number(kinematics.config.yGain) || 1.41;
 
-    // For Stereo 3D lines (Phase S1 zero-retrain), project metric (xMm, yMm, zMm) through an ideal
-    // 45° virtual camera into PenTop v4's clean sweet spot (single pass, flat=false, yGain=1.41).
-    const candidateSpecs = hasStereoLines
-      ? [{ leverPx: 0, flat: false, virtualStereo: true }]
-      : isV4
-        ? this.deepRead && !kinematics.calibration?.isCalibrated
-          ? [
-              { leverPx: 0, flat: savedInvertY },
-              { leverPx: 0, flat: !savedInvertY },
-            ]
-          : [{ leverPx: kinematics.calibration?.isCalibrated ? savedLever : 0, flat: savedInvertY }]
-        : kinematics.calibration?.isCalibrated
-          ? [{ leverPx: savedLever, flat: savedInvertY }]
-          : this.deepRead
+    const candidateSpecs = useNativeStereo
+      ? [{ leverPx: 0, flat: false, nativeStereo: true }]
+      : hasStereoLines
+        ? [{ leverPx: 0, flat: false, virtualStereo: true }]
+        : isV4
+          ? this.deepRead && !kinematics.calibration?.isCalibrated
             ? [
                 { leverPx: 0, flat: savedInvertY },
-                { leverPx: 24, flat: savedInvertY },
-                { leverPx: 48, flat: savedInvertY },
+                { leverPx: 0, flat: !savedInvertY },
               ]
-            : [{ leverPx: 0, flat: savedInvertY }];
+            : [{ leverPx: kinematics.calibration?.isCalibrated ? savedLever : 0, flat: savedInvertY }]
+          : kinematics.calibration?.isCalibrated
+            ? [{ leverPx: savedLever, flat: savedInvertY }]
+            : this.deepRead
+              ? [
+                  { leverPx: 0, flat: savedInvertY },
+                  { leverPx: 24, flat: savedInvertY },
+                  { leverPx: 48, flat: savedInvertY },
+                ]
+              : [{ leverPx: 0, flat: savedInvertY }];
 
     const lineCandidates = [];
     const transfers = [];
@@ -412,17 +446,26 @@ export class NeuralPassageRecognizer {
         if (line.samples?.length >= 4) lineCandidates.push({ lineNumber: line.number, candidates: [], line });
       }
       for (const spec of candidateSpecs) {
-        if (!spec.virtualStereo && (spec.leverPx !== kinematics.config.leverLengthPx || spec.flat !== Boolean(kinematics.config.invertY))) {
+        if (
+          !spec.nativeStereo &&
+          !spec.virtualStereo &&
+          (spec.leverPx !== kinematics.config.leverLengthPx || spec.flat !== Boolean(kinematics.config.invertY))
+        ) {
           kinematics.setConfig({ leverLengthPx: spec.leverPx, invertY: spec.flat });
         }
         for (const job of lineCandidates) {
           let procPts = kinematics.getProcessedLinePoints(job.line, 'projected', { forNeural: true });
-          if (spec.virtualStereo && job.line.mode === 'stereo') {
-            procPts = metricStereoToVirtualV4(procPts);
+          let packed;
+          if (spec.nativeStereo && job.line.mode === 'stereo') {
+            packed = packStereoLinePoints(procPts);
+          } else {
+            if (spec.virtualStereo && job.line.mode === 'stereo') {
+              procPts = metricStereoToVirtualV4(procPts);
+            }
+            packed = packLinePoints(procPts);
           }
-          const packed = packLinePoints(procPts);
           transfers.push(packed.buffer);
-          job.candidates.push({ leverPx: spec.leverPx, flat: spec.flat, yGain, packed });
+          job.candidates.push({ leverPx: spec.leverPx, flat: spec.flat, yGain, zThreshMm, packed });
         }
       }
       for (const job of lineCandidates) delete job.line;
@@ -435,7 +478,14 @@ export class NeuralPassageRecognizer {
     if (lineCandidates.length === 0) return null;
     return this._callWorker(
       'decode',
-      { lineCandidates, useLexicon: this.useLexicon, yGain, flat: hasStereoLines ? false : savedInvertY },
+      {
+        lineCandidates,
+        useLexicon: this.useLexicon,
+        yGain,
+        flat: hasStereoLines ? false : savedInvertY,
+        zThreshMm,
+        mode: useNativeStereo ? 'stereo' : 'mono',
+      },
       transfers
     );
   }
