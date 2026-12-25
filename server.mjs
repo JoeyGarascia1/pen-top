@@ -22,6 +22,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const JS_DIR = path.join(__dirname, 'js');
 const MODELS_DIR = path.join(__dirname, 'models');
 const VENDOR_ORT_DIR = path.join(__dirname, 'vendor', 'ort');
+const VENDOR_FONTS_DIR = path.join(__dirname, 'vendor', 'fonts');
 const CAPTURES_DIR = path.join(__dirname, 'captures');
 const CLIPS_DIR = path.join(__dirname, 'clips');
 const PERSONAL_ML_DIR = path.join(__dirname, 'ml', 'data', 'personal');
@@ -70,6 +71,7 @@ const MIME_TYPES = {
   '.mjs': 'application/javascript; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
   '.wasm': 'application/wasm',
+  '.woff2': 'font/woff2',
   '.onnx': 'application/octet-stream',
   '.webm': 'video/webm',
   '.mp4': 'video/mp4',
@@ -301,6 +303,12 @@ function resolveAllowedStaticPath(decodedPath) {
     if (!/^[a-z0-9._-]+\.(mjs|js|wasm)$/i.test(rel)) return null;
     const candidate = path.resolve(VENDOR_ORT_DIR, rel);
     return candidate.startsWith(VENDOR_ORT_DIR + path.sep) ? candidate : null;
+  }
+  if (decodedPath.startsWith('/vendor/fonts/')) {
+    const rel = decodedPath.slice('/vendor/fonts/'.length);
+    if (!/^[a-z0-9._-]+\.woff2$/i.test(rel)) return null;
+    const candidate = path.resolve(VENDOR_FONTS_DIR, rel);
+    return candidate.startsWith(VENDOR_FONTS_DIR + path.sep) ? candidate : null;
   }
   return null;
 }
@@ -535,7 +543,7 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
-    const isImmutableVendor = cleanUrl.startsWith('/vendor/ort/');
+    const isImmutableVendor = cleanUrl.startsWith('/vendor/ort/') || cleanUrl.startsWith('/vendor/fonts/');
     const etag = `W/"${stats.size}-${Math.floor(stats.mtimeMs)}"`;
     const baseHeaders = {
       'Content-Type': contentType,

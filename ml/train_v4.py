@@ -1,0 +1,217 @@
+#!/usr/bin/env python3
+"""PenTop v4 trainer: resumable, scored on dev writers in LIVE geometry after every epoch, for a sliding and a planted hand.
+
+  python3 ml/loader_v4.py --prepare                         # once
+  python3 ml/train_v4.py --out runs/v4 --minutes 180        # re-run the same command to resume
+
+Plug-ins: --sim MODULE (simulator + features, see sim_live.py) and --data MODULE (line generator, see loader_v4.py).
+Loss: CTC + inter * CTC(middle layer) + pen * pen-down [+ cr * consistency between two masked copies].
+Weights are averaged (EMA). Both raw and averaged weights are scored; the averaged ones are saved as best.pt.
+Sealed test writers are never read here: the packed index holds dev lines only.
+"""
+import argparse, importlib, json, math, os, pickle, sys, time
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+ML = Path(__file__).resolve().parent
+sys.path.insert(0, str(ML))
+import loader_v4
+from beam_search import compute_cer_wer
+from model import CHARS, greedy_ctc_decode
+from model_v4 import ConfigV4, PenTopV4, save_dict, warm_start
+
+clock = time.monotonic            # does not advance while a Mac sleeps, so --minutes means minutes of work
+
+
+def dev_features(sim):
+    dev = pickle.load(open(loader_v4.PACKED / "index.pkl", "rb"))["dev"]
+    out = {}
+    for view, kw, _ in sim.EVAL_VIEWS:
+        for name, rows in dev.items():                     # same seeds as evalkit.logits
+            fs = [(t, sim.eval_sample(d, 9000 + i, **kw)) for i, (t, d) in enumerate(rows)]
+            out[view, name] = [(t, f) for t, f in fs if f is not None]
+    return out
+
+
+@torch.no_grad()
+def predict(net, feats, device, width, batch=32):
+    """Log-probabilities for a list of feature arrays, at one fixed batch shape."""
+    net.eval()
+    order, out = np.argsort([len(f) for f in feats]), [None] * len(feats)
+    for s in range(0, len(order), batch):
+        ids = order[s:s + batch]
+        x = np.zeros((batch, width, feats[0].shape[1]), np.float32); n = np.ones(batch, np.int64)
+        for j, i in enumerate(ids):
+            f = feats[i][:width]; x[j, :len(f)] = f; n[j] = len(f)
+        lp = net(torch.from_numpy(x).to(device), torch.from_numpy(n).to(device))[0].cpu().numpy()
+        for j, i in enumerate(ids):
+            out[i] = lp[j, :(n[j] + 1) // 2]
+    return out
+
+
+def evaluate(net, dev, device, width, chosen):
+    """CER and WER per condition and set. score = mean over the chosen conditions of their mean CER."""
+    r = {}
+    for (view, name), rows in dev.items():
+        hyp = [greedy_ctc_decode(l) for l in predict(net, [f for _, f in rows], device, width)]
+        cer, wer = compute_cer_wer([t for t, _ in rows], hyp)
+        r[f"{view}/{name}"] = (round(cer, 2), round(wer, 2))
+    for view in dict.fromkeys(v for v, _ in dev):          # phrases whose text was seen in training do not count
+        r[f"{view}/mean"] = round(float(np.mean([r[f"{v}/{n}"][0] for v, n in dev if v == view and n != "seen_phrases"])), 2)
+    r["score"] = round(float(np.mean([r[f"{v}/mean"] for v in chosen])), 2)
+    return r
+
+
+def table(r):
+    views = [k[:-5] for k in r if k.endswith("/mean")]
+    return "\n".join(f"      {v:13s} mean CER {r[v + '/mean']:5.1f} | " + ", ".join(
+        f"{k.split('/')[1]} {x[0]:.1f}/{x[1]:.1f}" for k, x in r.items() if k.startswith(v + "/") and not k.endswith("/mean")) for v in views)
+
+
+def lr_at(p, warm, final):
+    return p / warm if p < warm else final + (1 - final) * 0.5 * (1 + math.cos(math.pi * min(1.0, (p - warm) / (1 - warm))))
+
+
+def time_mask(x, lengths, share, span):
+    """Blank random spans (input frames). Used to make the two copies of a line differ for --cr."""
+    B, T, _ = x.shape
+    n = max(1, int(T * share / span))
+    start = (torch.rand(B, n) * lengths[:, None].cpu()).long()
+    t = torch.arange(T)[None, None]
+    hide = ((t >= start[..., None]) & (t < start[..., None] + span)).any(1)
+    return x * (~hide).to(x.dtype)[..., None].to(x.device)
+
+
+def main():
+    a = argparse.ArgumentParser()
+    a.add_argument("--out", required=True); a.add_argument("--minutes", type=float, default=0); a.add_argument("--samples", type=int, default=0)
+    a.add_argument("--epoch-samples", type=int, default=20000); a.add_argument("--frames", type=int, default=13824, help="frames per batch (lines x width)")
+    a.add_argument("--workers", type=int, default=2); a.add_argument("--sim", default="sim_live"); a.add_argument("--data", default="loader_v4")
+    a.add_argument("--lr", type=float, default=1e-3); a.add_argument("--wd", type=float, default=1e-2); a.add_argument("--warmup", type=float, default=0.08)
+    a.add_argument("--final-lr", type=float, default=0.02); a.add_argument("--clip", type=float, default=1.5); a.add_argument("--ema", type=float, default=0.999)
+    a.add_argument("--inter", type=float, default=0.3); a.add_argument("--pen", type=float, default=0.3)
+    a.add_argument("--smooth", type=float, default=0.0, help="label smoothing: KL to uniform over characters")
+    a.add_argument("--cr", type=float, default=0.0, help="consistency weight (CR-CTC uses 0.2); doubles the cost of a line")
+    a.add_argument("--model", default="{}", help="JSON overrides for ConfigV4"); a.add_argument("--warm", default=str(ML / "checkpoints/pentop_ctc_v3_best.pt"))
+    a.add_argument("--save-every", type=float, default=3.0, help="minutes between last.pt saves"); a.add_argument("--mem", type=float, default=0.6)
+    a.add_argument("--log-every", type=float, default=30.0, help="seconds")
+    a.add_argument("--device", default="mps" if torch.backends.mps.is_available() else "cpu")
+    a.add_argument("--seed", type=int, default=1); a.add_argument("--fresh", action="store_true"); a.add_argument("--eval-epochs", type=int, default=1)
+    a = a.parse_args()
+    assert a.minutes or a.samples, "give --minutes or --samples"
+    assert CHARS == loader_v4.CHARS
+    out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
+    device = torch.device(a.device)
+    if device.type == "mps":
+        torch.mps.set_per_process_memory_fraction(a.mem)    # fail loudly instead of swapping an 8 GB Mac
+    torch.manual_seed(a.seed)
+    sim = importlib.import_module(a.sim); width = loader_v4.widths(sim.MAX_STEPS)[-1]
+
+    cfg = ConfigV4(**{"in_features": sim.IN_FEATURES, **json.loads(a.model)})
+    net = PenTopV4(cfg)
+    st = dict(step=0, samples=0, elapsed=0.0, epoch=0, best=1e9, history=[])
+    last = out / "last.pt"; ck = None
+    if last.exists() and not a.fresh:
+        ck = torch.load(last, map_location="cpu", weights_only=False)
+        net = PenTopV4(ck["config"]); net.load_state_dict(ck["model_state"]); st = ck["st"]
+        print(f"resumed at {st['samples']} lines, {st['elapsed'] / 60:.1f} min", flush=True)
+    elif a.warm and Path(a.warm).exists():
+        print("warm start:", warm_start(net, torch.load(a.warm, map_location="cpu", weights_only=False)["model_state"]), "tensors from", Path(a.warm).name)
+    net.to(device)
+    ema = PenTopV4(net.cfg).to(device); ema.load_state_dict(ck["ema"] if ck else net.state_dict()); ema.requires_grad_(False)
+    decay = [p for p in net.parameters() if p.ndim > 1]; plain = [p for p in net.parameters() if p.ndim <= 1]
+    opt = torch.optim.AdamW([{"params": decay, "weight_decay": a.wd}, {"params": plain, "weight_decay": 0.0}], lr=a.lr, betas=(0.9, 0.98))
+    if ck:
+        opt.load_state_dict(ck["opt"])
+    e_f = [v for v in ema.state_dict().values() if v.is_floating_point()]
+    n_f = [v for v in net.state_dict().values() if v.is_floating_point()]
+    del ck
+
+    def save(path, model, **kw):
+        torch.save(save_dict(model, args=vars(a), **kw), str(path) + ".tmp"); os.replace(str(path) + ".tmp", path)
+
+    def checkpoint():
+        save(last, net, ema={k: v.cpu() for k, v in ema.state_dict().items()}, opt=opt.state_dict(), st=st)
+
+    dev = dev_features(sim); chosen = [v for v, _, use in sim.EVAL_VIEWS if use]
+    print(f"{device} params={sum(p.numel() for p in net.parameters()):,} cfg={net.cfg}\nargs={vars(a)}", flush=True)
+    data = loader_v4.Stream(a.sim, a.data, a.seed + 7919 * st["step"], a.frames, a.workers)
+    base, t0, t_save = st["elapsed"], clock(), clock()
+    ep_t, ep_n, wait, losses = clock(), 0, 0.0, []
+    per_width, t_log = {}, clock()                         # step time by batch width, to spot swapping or slow shapes
+    progress = lambda: max(st["elapsed"] / 60 / a.minutes if a.minutes else 0.0, st["samples"] / a.samples if a.samples else 0.0)
+    try:
+        while progress() < 1.0:
+            w0 = clock(); x, n, pen, tg, tl = data.next(); wait += clock() - w0
+            net.train()
+            for g in opt.param_groups:
+                g["lr"] = a.lr * lr_at(progress(), a.warmup, a.final_lr)
+            x, n, pen, tg, tl = map(torch.from_numpy, (x, n, pen, tg, tl))
+            ol, B = (n + 1) // 2, len(n)
+            xd, nd = x.to(device), n.to(device)
+            if a.cr:
+                xd = torch.cat([time_mask(xd, n, .15, 6), time_mask(xd, n, .15, 6)]); nd = nd.repeat(2)
+                pen, ol, tl, tg = pen.repeat(2, 1), ol.repeat(2), tl.repeat(2), tg.repeat(2)
+            lp, pp, inter = net(xd, nd, True)
+            mask = (torch.arange(lp.shape[1])[None] < ol[:, None]).float().to(device)
+            ctc = lambda p: F.ctc_loss(p.transpose(0, 1).to("cpu"), tg, ol, tl, zero_infinity=True).to(device)
+            loss = main_ctc = ctc(lp)
+            if a.inter and inter is not None:
+                loss = (1 - a.inter) * loss + a.inter * ctc(inter)
+            pd = pen.to(device); pm = mask * (pd >= 0)
+            loss = loss + a.pen * (F.binary_cross_entropy_with_logits(pp, pd.clamp(min=0), reduction="none") * pm).sum() / pm.sum().clamp(min=1)
+            if a.smooth:
+                loss = loss - a.smooth * (lp.mean(-1) * mask).sum() / mask.sum()
+            if a.cr:
+                p, q = lp[:B], lp[B:]
+                kl = (q.detach().exp() * (q.detach() - p) + p.detach().exp() * (p.detach() - q)).sum(-1)
+                loss = loss + a.cr * 0.5 * (kl * mask[:B]).sum() / B
+            opt.zero_grad(set_to_none=True); loss.backward()
+            gn = torch.nn.utils.clip_grad_norm_(net.parameters(), a.clip)
+            v = float(main_ctc.detach())
+            if math.isfinite(v) and math.isfinite(float(gn)):
+                opt.step(); losses.append(v)
+                d = min(a.ema, (1 + st["step"]) / (10 + st["step"]))
+                with torch.no_grad():
+                    torch._foreach_lerp_(e_f, n_f, 1 - d)
+            q = per_width.setdefault(x.shape[1], []); q.append(clock() - w0)
+            if clock() - t_log > a.log_every:
+                gb = f" metal {torch.mps.driver_allocated_memory() / 1e9:.2f} GB" if device.type == "mps" else ""
+                print(f"  {st['elapsed'] / 60:5.1f} min, {st['samples']} lines, ctc {np.mean(losses[-40:]):.2f}, ms/step by width "
+                      + str({k: round(1000 * float(np.median(v))) for k, v in sorted(per_width.items())}) + gb, flush=True)
+                per_width, t_log = {}, clock()
+            st["step"] += 1; st["samples"] += B; ep_n += B; st["elapsed"] = base + clock() - t0
+            if device.type == "mps" and st["step"] % 25 == 0:
+                torch.mps.empty_cache()
+            done = progress() >= 1.0
+            if st["samples"] >= (st["epoch"] + 1) * a.epoch_samples or done:
+                st["epoch"] += 1
+                sec = clock() - ep_t
+                row = dict(epoch=st["epoch"], samples=st["samples"], min=round(st["elapsed"] / 60, 2), ctc=round(float(np.mean(losses)), 3),
+                           lines_per_s=round(ep_n / sec, 1), data_wait_s=round(wait, 1))
+                if done or st["epoch"] % a.eval_epochs == 0:
+                    if device.type == "mps":
+                        torch.mps.empty_cache()
+                    row["raw"], row["ema"] = evaluate(net, dev, device, width, chosen), evaluate(ema, dev, device, width, chosen)
+                    if row["ema"]["score"] < st["best"]:
+                        st["best"] = row["ema"]["score"]; save(out / "best.pt", ema, epoch=st["epoch"], dev=row["ema"])
+                st["history"].append(row)
+                print(json.dumps({k: v for k, v in row.items() if k not in ("raw", "ema")}), flush=True)
+                if "ema" in row:
+                    print(f"      dev score (mean of {' and '.join(chosen)}): EMA {row['ema']['score']}, raw {row['raw']['score']}\n{table(row['ema'])}", flush=True)
+                (out / "history.json").write_text(json.dumps(st["history"], indent=1))
+                checkpoint(); t_save = clock()
+                ep_t, ep_n, wait, losses = clock(), 0, 0.0, []
+            elif clock() - t_save > a.save_every * 60:
+                checkpoint(); t_save = clock()
+            st["elapsed"] = base + clock() - t0
+    finally:
+        data.close()
+    print("best dev score", st["best"], "->", out / "best.pt")
+
+
+if __name__ == "__main__":
+    main()

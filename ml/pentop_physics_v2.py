@@ -53,6 +53,68 @@ def strokes_to_3d_nib_trajectory(drawing_xy_eos: np.ndarray, rng: np.random.Gene
     pts = drawing_xy_eos[:, :2].astype(np.float32)
     eos = drawing_xy_eos[:, 2].astype(np.float32)
 
+    # Support BOTH standard (0=down, 1=end-of-stroke) AND real recorded in-air trajectories (2=pen-up sample, e.g. PluColl)!
+    has_real_air = bool(np.any(eos > 1.5))
+    if has_real_air:
+        down_mask = eos < 1.5
+        if down_mask.sum() < 4:
+            return None
+        q10, q90 = np.percentile(pts[down_mask, 1], [10, 90])
+        H_px = float(max(8.0, q90 - q10))
+        letter_h_mm = float(rng.uniform(5.5, 15.5) if augment else 9.0)
+        px_to_mm = letter_h_mm / H_px
+        base_lift_mm = float(rng.uniform(1.2, 4.5) if augment else 2.2)
+
+        # Compute typical pen-down step for synthetic inter-word arcs (eos == 1.0 between words)
+        dd_diffs = np.linalg.norm(np.diff(pts, axis=0), axis=1)
+        valid_dd = dd_diffs[down_mask[:-1] & down_mask[1:] & (eos[:-1] < 0.5)]
+        med_step_px = float(np.median(valid_dd)) if len(valid_dd) else max(1.0, H_px * 0.05)
+        med_step_px = max(med_step_px, H_px * 0.015)
+        air_speed_factor = float(rng.uniform(1.8, 3.8) if augment else 2.5)
+
+        out_xyz = []
+        out_down = []
+        i, N = 0, len(pts)
+        while i < N:
+            if eos[i] > 1.5:
+                # Contiguous REAL recorded in-air segment!
+                j = i
+                while j < N and eos[j] > 1.5:
+                    j += 1
+                seg_mm = pts[i:j] * px_to_mm
+                u = np.linspace(0.0, 1.0, len(seg_mm) + 2, dtype=np.float32)[1:-1]
+                z_air = (base_lift_mm * np.sin(np.pi * u))[:, None]
+                out_xyz.append(np.concatenate([seg_mm, z_air], axis=1))
+                out_down.append(np.zeros(len(seg_mm), dtype=np.float32))
+                i = j
+            else:
+                # Contiguous pen-down stroke (ends at eos == 1.0 or before a real air run eos == 2.0)
+                j = i
+                while j < N and eos[j] < 1.5:
+                    if eos[j] >= 0.5:
+                        j += 1
+                        break
+                    j += 1
+                seg_mm = pts[i:j] * px_to_mm
+                out_xyz.append(np.concatenate([seg_mm, np.zeros((len(seg_mm), 1), dtype=np.float32)], axis=1))
+                out_down.append(np.ones(len(seg_mm), dtype=np.float32))
+                # If stroke ended with synthetic eos==1.0 and another pen-down stroke follows directly, bridge with arc
+                if j < N and eos[j - 1] >= 0.5 and eos[j] < 1.5:
+                    p0, p1 = pts[j - 1], pts[j]
+                    dist_px = float(np.linalg.norm(p1 - p0))
+                    n_air = int(np.clip(round(dist_px / (med_step_px * air_speed_factor)), 2, 24))
+                    lift_mm = base_lift_mm * float(np.clip(0.65 + 0.35 * (dist_px / H_px), 0.5, 1.6))
+                    out_xyz.append(_minimum_jerk_arc_3d(p0 * px_to_mm, p1 * px_to_mm, n_air, lift_mm))
+                    out_down.append(np.zeros(n_air, dtype=np.float32))
+                i = j
+
+        xyz = np.concatenate(out_xyz, axis=0)
+        pen_down = np.concatenate(out_down, axis=0)
+        xyz[:, 0] -= float(np.mean(xyz[:, 0]))
+        xyz[:, 1] -= float(np.median(xyz[:, 1]))
+        t_sec = np.arange(len(xyz), dtype=np.float32) * 0.01
+        return xyz, t_sec, pen_down, letter_h_mm
+
     strokes = []
     start = 0
     for i in range(len(pts)):

@@ -130,6 +130,8 @@ class PenTopStudioApp {
     this.notebookPose = 'tilted'; // 'tilted' | 'flat'
     this.fpsTimestamps = [];
     this.measuredFps = 0;
+    this.hudTrail = [];
+    this.hatchPattern = null;
     this.showMask = true;
     this.showLever = true;
     this.showAirTrails = false;
@@ -157,8 +159,8 @@ class PenTopStudioApp {
 
   initTheme() {
     const saved = localStorage.getItem(THEME_STORAGE_KEY);
-    const prefersDark = window.matchMedia?.('(prefers-color-scheme: dark)').matches;
-    const theme = saved || (prefersDark ? 'dark' : 'light');
+    // Default to Dark Intelligence Console (user can switch to Tactical Light anytime!)
+    const theme = saved || 'dark';
     this.applyTheme(theme, false);
   }
 
@@ -294,7 +296,7 @@ class PenTopStudioApp {
     // Lazy-load local ONNX Neural CTC Worker on demand so idle page uses ~0 MB WASM RAM!
     const note = $('neuralStatusNote');
     if (note) {
-      note.textContent = 'Standby · Loads on demand (6.9 MB FP16)';
+      note.textContent = 'Standby · Loads on demand (9.5 MB FP16)';
     }
     this.refreshPersonalSampleCount();
     this.updateCalibrationStatusUI();
@@ -321,7 +323,7 @@ class PenTopStudioApp {
         const lexK = this.neuralRecognizer.lexiconSize
           ? `${(this.neuralRecognizer.lexiconSize / 1000).toFixed(1)}k words + char 5-gram`
           : 'greedy';
-        const featTag = m.inFeatures >= 11 ? '11ch shaft' : '8ch';
+        const featTag = m.inFeatures >= 19 ? '19ch live v4' : m.inFeatures >= 11 ? '11ch shaft' : '8ch';
         const mtTag = this.neuralRecognizer.crossOriginIsolated
           ? `${this.neuralRecognizer.threads}T MT-WASM`
           : 'WASM';
@@ -494,6 +496,16 @@ class PenTopStudioApp {
 
     // Read & Export
     $('btnReadPassage').addEventListener('click', () => this.readPassage());
+    $('btnCopyText')?.addEventListener('click', async () => {
+      const txt = ($('transcriptOutput')?.textContent || '').trim();
+      if (!txt || $('transcriptOutput')?.classList.contains('transcript-placeholder')) return;
+      try {
+        await navigator.clipboard.writeText(txt);
+        this.showToast('Copied decoded transcript');
+      } catch {
+        this.showToast('Clipboard copy unavailable');
+      }
+    });
     $('btnCopySheet').addEventListener('click', () => this.copySheetToClipboard());
     $('btnDownloadSheet').addEventListener('click', () => this.downloadSheet());
 
@@ -900,20 +912,21 @@ class PenTopStudioApp {
       $('chkMirrorX').checked = false;
       this.kinematics.setConfig({
         mirrorX: false,
-        leverLengthPx: 115,
-        yGain: 1.15,
-        liftThresholdPx: 18.5,
-        penUpMode: 'auto-lift',
+        invertY: false,
+        leverLengthPx: 114,
+        yGain: 1.41,
+        liftThresholdPx: 3.5,
+        penUpMode: 'hmm',
         autoLineWrap: true,
         deskewLines: true,
       });
-      $('selPenUpMode').value = 'auto-lift';
-      $('rngLever').value = '115';
-      $('valLever').textContent = '115 px';
-      $('rngYGain').value = '1.15';
-      $('valYGain').textContent = '1.15×';
-      $('rngLiftThresh').value = '18.5';
-      $('valLiftThresh').textContent = '18.5 px';
+      $('selPenUpMode').value = 'hmm';
+      $('rngLever').value = '114';
+      $('valLever').textContent = '114 px';
+      $('rngYGain').value = '1.41';
+      $('valYGain').textContent = '1.41×';
+      $('rngLiftThresh').value = '3.5';
+      $('valLiftThresh').textContent = '3.5 px';
       $('btnStartCamera').textContent = 'Run Demo';
     } else if (nextSource === 'clip') {
       $('chkMirrorX').checked = true;
@@ -989,6 +1002,7 @@ class PenTopStudioApp {
     this.lastVideoMediaTime = -1;
     this.fpsTimestamps = [];
     this.measuredFps = 0;
+    this.hudTrail = [];
     this.directHd.unlock();
     this.vision.unlockTarget();
     this.updateLockUI();
@@ -1009,6 +1023,7 @@ class PenTopStudioApp {
     $('btnStartCamera').textContent =
       this.source === 'simulator' ? 'Run Demo' : this.source === 'clip' ? 'Play Clip' : 'Start Webcam';
     $('quietTelemetry').textContent = 'Paper blocked · Ready';
+    this.updateTelemetryStrip(null);
     this.setStatus('Ready', '');
   }
 
@@ -1375,6 +1390,7 @@ class PenTopStudioApp {
     this.updateLineCounter();
     this.updateActionButtons();
     $('transcriptSourceBadge').classList.add('hidden');
+    $('btnCopyText')?.classList.add('hidden');
     $('transcriptMeta').textContent = 'Waiting for writing';
     $('transcriptSkeleton').classList.add('hidden');
     $('transcriptOutput').classList.remove('hidden');
@@ -1548,6 +1564,7 @@ class PenTopStudioApp {
               ? `Paper blocked · Return pen to circle${fpsStr}`
               : `Paper blocked · Click pen top to lock${fpsStr}`;
           }
+          this.updateTelemetryStrip(track);
         }
 
         // Throttle live passage canvas redraws (~15fps) while recording to keep frame times tiny on long passages!
@@ -1567,8 +1584,62 @@ class PenTopStudioApp {
     }
   }
 
+  updateTelemetryStrip(track) {
+    const elAngle = $('telAngle');
+    const elConf = $('telConf');
+    const elMs = $('telMs');
+    const elFps = $('telFps');
+    if (!elAngle) return;
+
+    if (!track) {
+      elAngle.textContent = '—';
+      elAngle.className = 'tel-val';
+      elConf.textContent = 'STANDBY';
+      elConf.className = 'tel-val';
+      elMs.textContent = '—';
+      elFps.textContent = '—';
+      return;
+    }
+
+    elFps.textContent = this.measuredFps >= 5 ? `${this.measuredFps} fps` : '—';
+    elMs.textContent = track.computeMs ? `${track.computeMs.toFixed(1)} ms` : '—';
+
+    if (track.detected) {
+      const deg = Number.isFinite(track.angleDeg) ? track.angleDeg : null;
+      elAngle.textContent = deg !== null ? `${deg >= 0 ? '+' : ''}${deg.toFixed(1)}°` : '—';
+      elAngle.className = deg !== null ? 'tel-val active' : 'tel-val';
+      elConf.textContent = `${track.confidence}%`;
+      elConf.className = track.confidence >= 80 ? 'tel-val ok' : 'tel-val active';
+    } else {
+      elAngle.textContent = '—';
+      elAngle.className = 'tel-val';
+      elConf.textContent = track.targetLocked ? 'LOST' : 'SEARCH';
+      elConf.className = track.targetLocked ? 'tel-val warn' : 'tel-val';
+    }
+  }
+
+  getExclusionHatchPattern(ctx) {
+    if (this.hatchPattern) return this.hatchPattern;
+    const pCanvas = document.createElement('canvas');
+    pCanvas.width = 12;
+    pCanvas.height = 12;
+    const pCtx = pCanvas.getContext('2d');
+    pCtx.strokeStyle = 'rgba(148, 163, 184, 0.09)';
+    pCtx.lineWidth = 1;
+    pCtx.beginPath();
+    pCtx.moveTo(-2, 14);
+    pCtx.lineTo(14, -2);
+    pCtx.moveTo(-2, 2);
+    pCtx.lineTo(2, -2);
+    pCtx.moveTo(10, 14);
+    pCtx.lineTo(14, 10);
+    pCtx.stroke();
+    this.hatchPattern = ctx.createPattern(pCanvas, 'repeat');
+    return this.hatchPattern;
+  }
+
   /**
-   * Retina-sharp optical monitor drawing using live CSS theme colors and legible 13px text.
+   * Retina-sharp tactical optical HUD using live CSS theme colors and precision telemetry overlays.
    */
   drawOpticalLens(imageData, track, kin) {
     if (!this.opticalLogicalW || !this.opticalLogicalH) this.resizeOpticalCanvas();
@@ -1633,36 +1704,55 @@ class PenTopStudioApp {
     }
     ctx.restore();
 
-    // Matte blindfold below horizon (theme-aware)
+    // Matte optical exclusion curtain below horizon + subtle architectural sensor hatch
     ctx.fillStyle = theme.blindfold;
     ctx.fillRect(0, horizonPx, cw, ch - horizonPx);
+    const hatch = this.getExclusionHatchPattern(ctx);
+    if (hatch) {
+      ctx.fillStyle = hatch;
+      ctx.fillRect(0, horizonPx, cw, ch - horizonPx);
+    }
 
-    // Crisp, legible 13px caption inside blindfold zone (readable on desktop & phone!)
+    // Precision corner registration L-brackets on the optical viewport
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.35)';
+    ctx.lineWidth = 1.25;
+    const m = 10;
+    const arm = 12;
+    ctx.beginPath();
+    ctx.moveTo(m, m + arm); ctx.lineTo(m, m); ctx.lineTo(m + arm, m);
+    ctx.moveTo(cw - m - arm, m); ctx.lineTo(cw - m, m); ctx.lineTo(cw - m, m + arm);
+    ctx.moveTo(m, ch - m - arm); ctx.lineTo(m, ch - m); ctx.lineTo(m + arm, ch - m);
+    ctx.moveTo(cw - m - arm, ch - m); ctx.lineTo(cw - m, ch - m); ctx.lineTo(cw - m, ch - m - arm);
+    ctx.stroke();
+
+    // Crisp monospace caption inside exclusion curtain (readable on desktop & mobile!)
     const blindH = ch - horizonPx;
     if (blindH >= 24) {
       ctx.fillStyle = theme.blindfoldText;
-      ctx.font = '500 13px -apple-system, BlinkMacSystemFont, sans-serif';
+      ctx.font = '500 11.5px "JetBrains Mono", "SF Mono", ui-monospace, monospace';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillText('Paper blocked below this line', cw / 2, horizonPx + blindH * 0.54);
+      ctx.fillText('OPTICAL EXCLUSION ZONE  ·  0 PAPER PX INSPECTED', cw / 2, horizonPx + blindH * 0.54);
       ctx.textAlign = 'left';
       ctx.textBaseline = 'alphabetic';
     }
 
-    // Crisp horizon line + touch-friendly drag pill
+    // Crisp crimson exclusion horizon + machined drag handle with ruler ticks
     ctx.strokeStyle = theme.horizon;
-    ctx.lineWidth = 2;
+    ctx.lineWidth = 1.75;
     ctx.beginPath();
     ctx.moveTo(0, horizonPx);
     ctx.lineTo(cw, horizonPx);
     ctx.stroke();
 
     ctx.fillStyle = theme.horizon;
-    ctx.beginPath();
-    ctx.roundRect(cw / 2 - 24, horizonPx - 3, 48, 6, 3);
-    ctx.fill();
+    ctx.fillRect(cw / 2 - 26, horizonPx - 2.5, 52, 5);
+    ctx.fillStyle = theme.blindfold;
+    ctx.fillRect(cw / 2 - 12, horizonPx - 1, 2, 2);
+    ctx.fillRect(cw / 2 - 1, horizonPx - 1, 2, 2);
+    ctx.fillRect(cw / 2 + 10, horizonPx - 1, 2, 2);
 
-    // Target-Lock search gate circle
+    // Target-Lock search gate (clipped strictly above horizon)
     if (track.lockGate) {
       const gx = track.lockGate.x * sx;
       const gy = track.lockGate.y * sy;
@@ -1672,50 +1762,102 @@ class PenTopStudioApp {
       ctx.rect(0, 0, cw, horizonPx);
       ctx.clip();
       ctx.strokeStyle = track.lockGate.lost ? theme.horizon : theme.ray;
-      ctx.globalAlpha = track.lockGate.lost ? 0.85 : 0.55;
-      ctx.lineWidth = 1.5;
-      ctx.setLineDash([5, 5]);
+      ctx.globalAlpha = track.lockGate.lost ? 0.85 : 0.45;
+      ctx.lineWidth = 1.25;
+      ctx.setLineDash([4, 4]);
       ctx.beginPath();
       ctx.arc(gx, gy, gr, 0, Math.PI * 2);
       ctx.stroke();
       ctx.restore();
     }
 
-    // Tracked pen-top reticle + projected axis
+    // Tracked pen-top tactical reticle + kinematic trail + projected ray + live callout
     if (track.detected) {
       const tipX = track.tip.x * sx;
       const tipY = track.tip.y * sy;
+
+      // Update short kinematic trail above horizon
+      if (tipY < horizonPx) {
+        this.hudTrail.push({ x: tipX, y: tipY });
+        if (this.hudTrail.length > 20) this.hudTrail.shift();
+      }
+
+      // Draw tapering velocity telemetry tail (clipped above blindfold!)
+      if (this.hudTrail.length >= 2) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(0, 0, cw, horizonPx);
+        ctx.clip();
+        ctx.lineCap = 'round';
+        for (let i = 1; i < this.hudTrail.length; i++) {
+          const a = this.hudTrail[i - 1];
+          const b = this.hudTrail[i];
+          if (Math.hypot(b.x - a.x, b.y - a.y) > 90) continue;
+          const frac = i / this.hudTrail.length;
+          ctx.strokeStyle = theme.ray;
+          ctx.globalAlpha = frac * 0.55;
+          ctx.lineWidth = 1 + frac * 1.4;
+          ctx.beginPath();
+          ctx.moveTo(a.x, a.y);
+          ctx.lineTo(b.x, b.y);
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
 
       if (this.showLever && kin.valid) {
         const projX = kin.projCam.x * sx;
         const projY = kin.projCam.y * sy;
         ctx.save();
         ctx.strokeStyle = theme.ray;
-        ctx.globalAlpha = kin.penDown ? 0.8 : 0.35;
-        ctx.lineWidth = 1.75;
-        ctx.setLineDash([4, 5]);
+        ctx.globalAlpha = kin.penDown ? 0.85 : 0.35;
+        ctx.lineWidth = 1.5;
+        ctx.setLineDash([3, 4]);
         ctx.beginPath();
         ctx.moveTo(tipX, tipY);
         ctx.lineTo(projX, projY);
         ctx.stroke();
         ctx.restore();
 
+        ctx.strokeStyle = theme.ray;
+        ctx.lineWidth = 1.4;
         ctx.beginPath();
         ctx.arc(projX, projY, 4.5, 0, Math.PI * 2);
-        ctx.fillStyle = theme.ray;
-        ctx.fill();
+        ctx.stroke();
       }
 
+      // Machined [ + ] target-acquisition corner brackets around locked pen top
+      const br = track.targetLocked ? 12 : 14;
+      const bArm = 5;
       ctx.strokeStyle = theme.horizon;
-      ctx.lineWidth = 2;
+      ctx.lineWidth = 1.75;
       ctx.beginPath();
-      ctx.arc(tipX, tipY, 7.5, 0, Math.PI * 2);
+      ctx.moveTo(tipX - br, tipY - br + bArm); ctx.lineTo(tipX - br, tipY - br); ctx.lineTo(tipX - br + bArm, tipY - br);
+      ctx.moveTo(tipX + br - bArm, tipY - br); ctx.lineTo(tipX + br, tipY - br); ctx.lineTo(tipX + br, tipY - br + bArm);
+      ctx.moveTo(tipX - br, tipY + br - bArm); ctx.lineTo(tipX - br, tipY + br); ctx.lineTo(tipX - br + bArm, tipY + br);
+      ctx.moveTo(tipX + br - bArm, tipY + br); ctx.lineTo(tipX + br, tipY + br); ctx.lineTo(tipX + br, tipY + br - bArm);
       ctx.stroke();
 
+      // Precision center pip
       ctx.fillStyle = theme.horizon;
-      ctx.beginPath();
-      ctx.arc(tipX, tipY, 2.4, 0, Math.PI * 2);
-      ctx.fill();
+      ctx.fillRect(tipX - 1.5, tipY - 1.5, 3, 3);
+
+      // Compact live telemetry HUD callout beside reticle
+      const degStr = Number.isFinite(track.angleDeg) ? ` θ${track.angleDeg >= 0 ? '+' : ''}${track.angleDeg.toFixed(0)}°` : '';
+      const tag = `${track.targetLocked ? 'LCK' : 'TRK'} ${track.confidence}%${degStr}`;
+      ctx.font = '600 10px "JetBrains Mono", "SF Mono", ui-monospace, monospace';
+      const tw = ctx.measureText(tag).width + 10;
+      const tx = tipX + br + 8 + tw < cw - 6 ? tipX + br + 8 : Math.max(6, tipX - br - 8 - tw);
+      const ty = Math.max(18, Math.min(horizonPx - 10, tipY - 6));
+      ctx.fillStyle = 'rgba(12, 16, 22, 0.84)';
+      ctx.fillRect(tx, ty - 11, tw, 15);
+      ctx.strokeStyle = 'rgba(120, 210, 230, 0.45)';
+      ctx.lineWidth = 1;
+      ctx.strokeRect(tx, ty - 11, tw, 15);
+      ctx.fillStyle = theme.ray;
+      ctx.fillText(tag, tx + 5, ty);
+    } else if (this.hudTrail.length > 0) {
+      this.hudTrail.length = 0;
     }
   }
 
@@ -1776,6 +1918,7 @@ class PenTopStudioApp {
       skelEl.classList.add('hidden');
       outEl.classList.remove('hidden', 'transcript-placeholder');
       outEl.textContent = localRes.text || '(No letters detected)';
+      $('btnCopyText')?.classList.toggle('hidden', !localRes.text);
       badgeEl.textContent = isNeural ? 'Local Neural CTC' : 'Offline Matcher';
       badgeEl.classList.remove('hidden');
       const msStr = isNeural && localRes.elapsedMs ? ` · ${localRes.elapsedMs}ms` : '';
@@ -1833,6 +1976,7 @@ class PenTopStudioApp {
       skelEl.classList.add('hidden');
       outEl.classList.remove('hidden', 'transcript-placeholder');
       outEl.textContent = neonRes.passage || '(Could not read strokes clearly)';
+      $('btnCopyText')?.classList.toggle('hidden', !neonRes.passage);
       metaEl.textContent = `${neonRes.confidence}% confidence${secs}`;
 
       const notes = [];
@@ -1855,12 +1999,13 @@ class PenTopStudioApp {
       badgeEl.textContent = isNeural ? 'Local Neural Fallback' : 'Offline Fallback';
       metaEl.textContent = 'Neon unavailable';
       outEl.textContent = localRes.text || '(No letters detected)';
+      $('btnCopyText')?.classList.toggle('hidden', !localRes.text);
       secEl.textContent = err.message;
       secEl.classList.remove('hidden');
     } finally {
       if (myDecodeToken === this.decodeToken) {
         btn.disabled = !this.kinematics.hasAnyWriting();
-        btn.textContent = 'Read Passage';
+        btn.innerHTML = 'Read Passage <kbd>D</kbd>';
       }
     }
   }

@@ -2,7 +2,7 @@
 """
 PenTop Personal Fine-Tuner (~2-3 min on Apple Silicon MPS).
 
-Loads the newest base checkpoint in `ml/checkpoints/` (v3, then v2, then v1) and
+Loads the newest base checkpoint in `ml/checkpoints/` (v4, then v3, v2, v1) and
 fine-tunes it directly on your own real webcam recordings saved via PenTop's
 "Personal Fine-Tuning Deck" (`ml/data/personal/*.json`), mixed with 30% replay
 from BRUSH so it adapts to your exact hand grip, pen, and camera angle
@@ -24,9 +24,12 @@ import torch.nn.functional as F
 from torch.utils.data import Dataset, DataLoader
 
 from model import PenTopCTCNet, IN_FEATURES, NUM_CLASSES, encode_text, greedy_ctc_decode, normalize_target_text
+from model_v4 import PenTopV4
+from features_v4 import extract_v4
 from pentop_physics import extract_continuous_features
 from pentop_physics_v2 import apply_spec_augment, sample_to_v2_features
 from pentop_physics_v3 import extract_11ch_features, sample_to_v3_features
+import plug_v4
 from beam_search import WordLexicon, ctc_prefix_beam_search, compute_cer_wer
 
 ROOT = Path(__file__).resolve().parent
@@ -36,8 +39,29 @@ V2_DATA = ROOT / "data" / "v2_dataset.pt"
 LEXICON_PATH = ROOT.parent / "models" / "lexicon-50k.json"
 
 
-def load_personal_lines():
-    """Load all recorded (xy, t_sec, norm_text) line samples from ml/data/personal/*.json."""
+def _raw_to_lever0_page(raw_pts, mirror_x=True, invert_y=False, y_gain=1.41, aspect=0.5625):
+    valid = [p for p in raw_pts if not p.get("gap") and np.isfinite(p.get("tx", np.nan)) and np.isfinite(p.get("ty", np.nan))]
+    if len(valid) < 10:
+        return None
+    tx = np.asarray([float(p["tx"]) for p in valid], dtype=np.float64)
+    ty = np.asarray([float(p["ty"]) for p in valid], dtype=np.float64)
+    ux = np.asarray([float(p.get("ux", 0.0)) for p in valid], dtype=np.float64)
+    uy = np.asarray([float(p.get("uy", 1.0)) for p in valid], dtype=np.float64)
+    t0 = float(valid[0].get("t", 0.0))
+    t_sec = np.asarray([(float(p.get("t", t0)) - t0) / 1000.0 for p in valid], dtype=np.float32)
+    x = (1.0 - tx) if mirror_x else tx
+    ux = (-ux) if mirror_x else ux
+    y = (aspect - ty) if invert_y else ty
+    uy = (-uy) if invert_y else uy
+    y = aspect * 0.5 + (y - aspect * 0.5) * y_gain
+    xy = np.stack([x, y], axis=1).astype(np.float32)
+    sh = np.stack([ux, uy], axis=1).astype(np.float32)
+    pd = np.ones(len(valid), dtype=np.float32)
+    return xy, t_sec, sh, pd
+
+
+def load_personal_lines(prefer_raw_lever0: bool = False):
+    """Load all recorded (xy, t_sec, shaft_u, pd, norm_text, fname, y_gain, flat) line samples."""
     if not PERSONAL_DIR.exists():
         return []
     out = []
@@ -45,37 +69,51 @@ def load_personal_lines():
         try:
             obj = json.loads(f.read_text(encoding="utf-8"))
             text_lines = [ln.strip() for ln in str(obj.get("text", "")).splitlines() if ln.strip()]
+            raw_lines = obj.get("rawLines") or []
             rec_lines = obj.get("lines") or []
-            if not text_lines or not rec_lines:
+            use_raw = prefer_raw_lever0 and len(raw_lines) > 0
+            src_lines = raw_lines if use_raw else rec_lines
+            if not text_lines or not src_lines:
                 continue
+            y_gain = float(obj.get("yGain", 1.41))
+            flat = bool(obj.get("invertY", False))
+            mirror_x = bool(obj.get("mirrorX", True))
             # Match 1:1 if line counts agree, else join all text onto first/concatenated line
-            if len(text_lines) == len(rec_lines):
-                pairs = list(zip(text_lines, rec_lines))
+            if len(text_lines) == len(src_lines):
+                pairs = list(zip(text_lines, src_lines))
             else:
-                pairs = [(" ".join(text_lines), [p for ln in rec_lines for p in ln])]
+                pairs = [(" ".join(text_lines), [p for ln in src_lines for p in ln])]
             for raw_txt, pts in pairs:
                 norm = normalize_target_text(raw_txt)
-                valid = [p for p in pts if not p.get("gap") and np.isfinite(p.get("x", np.nan)) and np.isfinite(p.get("y", np.nan))]
-                if len(norm) < 2 or len(valid) < 10:
+                if len(norm) < 2:
                     continue
-                xy = np.asarray([[float(p["x"]), float(p["y"])] for p in valid], dtype=np.float32)
-                has_u = any("ux" in p and "uy" in p for p in valid)
-                shaft_u = (
-                    np.asarray([[float(p.get("ux", 0.0)), float(p.get("uy", 1.0))] for p in valid], dtype=np.float32)
-                    if has_u
-                    else None
-                )
-                t0 = float(valid[0].get("t", 0.0))
-                t_sec = np.asarray([(float(p.get("t", t0)) - t0) / 1000.0 for p in valid], dtype=np.float32)
-                pd = np.asarray([1.0 if p.get("penDown", True) else 0.0 for p in valid], dtype=np.float32)
-                out.append((xy, t_sec, shaft_u, pd, norm, f.name))
+                if use_raw:
+                    conv = _raw_to_lever0_page(pts, mirror_x=mirror_x, invert_y=flat, y_gain=y_gain)
+                    if conv is None:
+                        continue
+                    xy, t_sec, shaft_u, pd = conv
+                else:
+                    valid = [p for p in pts if not p.get("gap") and np.isfinite(p.get("x", np.nan)) and np.isfinite(p.get("y", np.nan))]
+                    if len(valid) < 10:
+                        continue
+                    xy = np.asarray([[float(p["x"]), float(p["y"])] for p in valid], dtype=np.float32)
+                    has_u = any("ux" in p and "uy" in p for p in valid)
+                    shaft_u = (
+                        np.asarray([[float(p.get("ux", 0.0)), float(p.get("uy", 1.0))] for p in valid], dtype=np.float32)
+                        if has_u
+                        else None
+                    )
+                    t0 = float(valid[0].get("t", 0.0))
+                    t_sec = np.asarray([(float(p.get("t", t0)) - t0) / 1000.0 for p in valid], dtype=np.float32)
+                    pd = np.asarray([1.0 if p.get("penDown", True) else 0.0 for p in valid], dtype=np.float32)
+                out.append((xy, t_sec, shaft_u, pd, norm, f.name, y_gain, flat))
         except Exception:
             continue
     return out
 
 
 class PersonalFineTuneDataset(Dataset):
-    def __init__(self, personal_items, replay_phrases, in_features: int = 11, samples_per_epoch: int = 800, seed: int = 99):
+    def __init__(self, personal_items, replay_phrases, in_features: int = 19, samples_per_epoch: int = 800, seed: int = 99):
         self.personal = personal_items
         self.replay = replay_phrases
         self.in_features = in_features
@@ -93,7 +131,7 @@ class PersonalFineTuneDataset(Dataset):
         rng = np.random.default_rng(self.seed + self.epoch * 10007 + idx)
         # 70% user's real webcam samples (lightly augmented), 30% general handwriting replay
         if rng.random() < 0.70 or not self.replay:
-            xy, t_sec, shaft_u, pen_down, text, _ = self.personal[int(rng.integers(0, len(self.personal)))]
+            xy, t_sec, shaft_u, pen_down, text, _, y_gain, flat = self.personal[int(rng.integers(0, len(self.personal)))]
             xy = xy.copy()
             q10, q90 = np.percentile(xy[:, 1], [10, 90])
             H = max(1e-4, float(q90 - q10))
@@ -109,7 +147,9 @@ class PersonalFineTuneDataset(Dataset):
                 shaft_u = np.stack([shaft_u[:, 0] * sx + shaft_u[:, 1] * shear, shaft_u[:, 1] * sy], axis=1)
                 shaft_u = (shaft_u / np.maximum(1e-6, np.linalg.norm(shaft_u, axis=1, keepdims=True))).astype(np.float32)
             xy += rng.normal(0.0, H * float(rng.uniform(0.0, 0.02)), size=xy.shape).astype(np.float32)
-            if self.in_features >= 11:
+            if self.in_features >= 19:
+                feats = extract_v4(xy, t_sec, shaft_u, y_gain=y_gain, max_steps=448, flat=flat)
+            elif self.in_features >= 11:
                 feats, _ = extract_11ch_features(xy, t_sec, shaft_u, pen_down, step_ratio=0.19, max_steps=288)
             else:
                 feats, _ = extract_continuous_features(xy, t_sec, pen_down, step_ratio=0.19, max_steps=288)
@@ -118,7 +158,10 @@ class PersonalFineTuneDataset(Dataset):
             feats = apply_spec_augment(feats, rng)
         else:
             _, text, draw_f16 = self.replay[int(rng.integers(0, len(self.replay)))]
-            if self.in_features >= 11:
+            if self.in_features >= 19:
+                res = plug_v4.train_sample(draw_f16.astype(np.float32), rng)
+                feats = res[0] if res is not None else None
+            elif self.in_features >= 11:
                 feats, _ = sample_to_v3_features(draw_f16.astype(np.float32), rng, mode="train", step_ratio=0.19, max_steps=288)
             else:
                 feats, _ = sample_to_v2_features(draw_f16.astype(np.float32), rng, mode="train", step_ratio=0.19, max_steps=288)
@@ -136,9 +179,11 @@ def collate(batch):
     batch = [b for b in batch if b is not None]
     if not batch:
         return None
-    max_t = 288  # the browser always pads to 288; squeeze-excite averages over the padding
     B = len(batch)
     F_dim = batch[0][0].shape[1]
+    # v4 masks lengths dynamically; v3/v2 pad to fixed 288 to match training SE/BN stats
+    max_t = max(f.shape[0] for f, _, _ in batch) if F_dim >= 19 else 288
+    max_t += max_t % 2
     feats = torch.zeros(B, max_t, F_dim, dtype=torch.float32)
     feat_lens = torch.zeros(B, dtype=torch.long)
     targets = []
@@ -156,25 +201,31 @@ def collate(batch):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--epochs", type=int, default=16)
-    parser.add_argument("--lr", type=float, default=2.5e-4)
+    parser.add_argument("--lr", type=float, default=2.0e-4)
     parser.add_argument("--base-ckpt", type=str, default="")
     parser.add_argument("--force", action="store_true", help="install the model even if the held-out lines did not improve")
     args = parser.parse_args()
 
-    items = load_personal_lines()
+    base_path = Path(args.base_ckpt) if args.base_ckpt else next(
+        (p for p in [
+            CKPT_DIR / "pentop_ctc_v4_best.pt",
+            CKPT_DIR / "pentop_ctc_v3_best.pt",
+            CKPT_DIR / "pentop_ctc_v2_best.pt",
+            CKPT_DIR / "pentop_ctc_best.pt",
+        ] if p.exists()),
+        CKPT_DIR / "pentop_ctc_v4_best.pt",
+    )
+    ckpt = torch.load(base_path, map_location="cpu", weights_only=False)
+    is_v4 = "config" in ckpt
+    in_features = int(ckpt["config"].in_features) if is_v4 else int(ckpt.get("in_features", IN_FEATURES))
+    hidden = int(ckpt["config"].hidden) if is_v4 else int(ckpt.get("hidden", 224))
+    num_blocks = int(ckpt["config"].blocks) if is_v4 else int(ckpt.get("num_blocks", 10))
+
+    items = load_personal_lines(prefer_raw_lever0=is_v4)
     if len(items) < 5:
         print(f"Found only {len(items)} personal samples in {PERSONAL_DIR}.")
         print("Record at least 10-40 real sentences in PenTop (Settings -> Decoding -> Personal Fine-Tuning Deck) first!")
         sys.exit(1)
-
-    base_path = Path(args.base_ckpt) if args.base_ckpt else (
-        CKPT_DIR / "pentop_ctc_v3_best.pt" if (CKPT_DIR / "pentop_ctc_v3_best.pt").exists()
-        else (CKPT_DIR / "pentop_ctc_v2_best.pt" if (CKPT_DIR / "pentop_ctc_v2_best.pt").exists() else CKPT_DIR / "pentop_ctc_best.pt")
-    )
-    ckpt = torch.load(base_path, map_location="cpu", weights_only=False)
-    in_features = int(ckpt.get("in_features", IN_FEATURES))
-    hidden = int(ckpt.get("hidden", 224))
-    num_blocks = int(ckpt.get("num_blocks", 10))
 
     # Hold out ~20% of user's own recordings for honest personal validation!
     # Split by prompt: the deck cycles, so the same sentence can be recorded twice and must not sit on both sides.
@@ -193,11 +244,14 @@ def main():
         replay = v2c.get("train_phrases", [])[:4000]
 
     device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
-    model = PenTopCTCNet(in_features=in_features, num_classes=NUM_CLASSES, hidden=hidden, num_blocks=num_blocks).to(device)
+    if is_v4:
+        model = PenTopV4(ckpt["config"]).to(device)
+    else:
+        model = PenTopCTCNet(in_features=in_features, num_classes=NUM_CLASSES, hidden=hidden, num_blocks=num_blocks).to(device)
     model.load_state_dict(ckpt["model_state"])
 
     print(
-        f"Fine-tuning from {base_path.name} ({in_features}ch) on {device} | personal train={len(train_items)}, personal val={len(val_items)} | epochs={args.epochs}",
+        f"Fine-tuning from {base_path.name} ({'v4 ' if is_v4 else ''}{in_features}ch) on {device} | personal train={len(train_items)}, personal val={len(val_items)} | epochs={args.epochs}",
         flush=True,
     )
 
@@ -207,16 +261,22 @@ def main():
     def eval_personal():
         model.eval()
         refs, hyps, bhyps = [], [], []
-        for xy, t_sec, shaft_u, pen_down, text, _ in val_items:
-            if in_features >= 11:
+        for xy, t_sec, shaft_u, pen_down, text, _, y_gain, flat in val_items:
+            if is_v4:
+                feats = extract_v4(xy, t_sec, shaft_u, y_gain=y_gain, max_steps=448, flat=flat)
+            elif in_features >= 11:
                 feats, _ = extract_11ch_features(xy, t_sec, shaft_u, pen_down, step_ratio=0.19, max_steps=288)
             else:
                 feats, _ = extract_continuous_features(xy, t_sec, pen_down, step_ratio=0.19, max_steps=288)
             if feats is None:
                 continue
-            x = torch.zeros(1, 288, feats.shape[1])
-            x[0, : len(feats)] = torch.from_numpy(feats)
-            lp, _ = model(x.to(device))
+            if is_v4:
+                x = torch.from_numpy(feats).unsqueeze(0).to(device)
+                lp = model(x, torch.tensor([len(feats)], device=device))[0]
+            else:
+                x = torch.zeros(1, 288, feats.shape[1])
+                x[0, : len(feats)] = torch.from_numpy(feats)
+                lp, _ = model(x.to(device))
             lp_np = lp[0, : (len(feats) + 1) // 2].cpu().numpy()
             refs.append(text)
             hyps.append(greedy_ctc_decode(lp_np))
@@ -230,7 +290,7 @@ def main():
     print(f"Before fine-tuning on your real clips -> Greedy CER={pre_g:.2f}% | Beam CER={pre_b:.2f}%", flush=True)
 
     ds = PersonalFineTuneDataset(train_items, replay, in_features=in_features, samples_per_epoch=max(320, len(train_items) * 16))
-    loader = DataLoader(ds, batch_size=24, shuffle=True, num_workers=0, collate_fn=collate, drop_last=True)
+    loader = DataLoader(ds, batch_size=16 if is_v4 else 24, shuffle=True, num_workers=0, collate_fn=collate, drop_last=True)
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.epochs * len(loader))
 
@@ -252,7 +312,10 @@ def main():
             feats, feat_lens, targets, target_lens, _ = batch
             out_lens = (feat_lens + 1) // 2
             opt.zero_grad(set_to_none=True)
-            lp, _ = model(feats.to(device))
+            if is_v4:
+                lp = model(feats.to(device), feat_lens.to(device))[0]
+            else:
+                lp, _ = model(feats.to(device))
             loss = F.ctc_loss(lp.transpose(0, 1).to("cpu"), targets, out_lens, target_lens, blank=0, zero_infinity=True).to(device)
             if not torch.isfinite(loss):
                 continue
@@ -272,20 +335,20 @@ def main():
     out_ckpt = CKPT_DIR / "pentop_ctc_personal_best.pt"
     if best_cer >= pre_g and not args.force:
         out_ckpt = CKPT_DIR / "pentop_ctc_personal_rejected.pt"
-    torch.save(
-        {
-            "model_state": best_state,
-            "in_features": in_features,
-            "hidden": hidden,
-            "num_blocks": num_blocks,
-            "epoch": args.epochs,
-            "val_clean_cer": best_cer,
-            "val_noisy_cer": ckpt.get("val_noisy_cer", 0),
-            "pen_f1": ckpt.get("pen_f1", 0),
-            "version": f"{ckpt.get('version', 'v3')}-personal",
-        },
-        out_ckpt,
-    )
+    save_obj = {
+        "model_state": best_state,
+        "in_features": in_features,
+        "hidden": hidden,
+        "num_blocks": num_blocks,
+        "epoch": args.epochs,
+        "val_clean_cer": best_cer,
+        "val_noisy_cer": ckpt.get("val_noisy_cer", 0),
+        "pen_f1": ckpt.get("pen_f1", 0),
+        "version": f"{'v4' if is_v4 else ckpt.get('version', 'v3')}-personal",
+    }
+    if is_v4:
+        save_obj["config"] = ckpt["config"]
+    torch.save(save_obj, out_ckpt)
     print(f"\nPersonal fine-tuning complete in {(time.time()-t0)/60:.1f} min! Saved {out_ckpt.name} (Personal CER {pre_g:.1f}% -> {best_cer:.1f}%)")
     if out_ckpt.name.endswith("rejected.pt"):
         print(f"Held-out lines did not improve ({pre_g:.1f}% -> {best_cer:.1f}%), so the browser model was left alone. Use --force to install it anyway.")
@@ -296,7 +359,10 @@ def main():
         shutil.copy2(live, backup)
         print(f"Kept the previous model as {backup.name}")
     print("Exporting updated models/pentop-ctc.onnx ...")
-    subprocess.run([sys.executable, str(ROOT / "export_onnx.py"), "--ckpt", str(out_ckpt)], check=True)
+    if is_v4:
+        subprocess.run([sys.executable, str(ROOT / "export_v4.py"), "--ckpt", str(out_ckpt), "--out", str(live), "--steps", "448"], check=True)
+    else:
+        subprocess.run([sys.executable, str(ROOT / "export_onnx.py"), "--ckpt", str(out_ckpt)], check=True)
     print("Done! Hard-refresh http://localhost:4173 to use your personalized PenTop neural model.")
 
 

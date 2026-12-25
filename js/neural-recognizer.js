@@ -9,6 +9,8 @@
  * when offline neural decoding is toggled off.
  */
 
+export { extractV4, extractV4FromPoints } from './features-v4.js';
+
 function percentileSorted(sorted, q) {
   if (sorted.length === 0) return 0;
   const idx = (sorted.length - 1) * q;
@@ -191,12 +193,13 @@ function packLinePoints(pts) {
   for (let i = 0; i < n; i++) {
     const p = pts[i];
     const b = i * 6;
+    const hasU = Number.isFinite(p.ux) && Number.isFinite(p.uy);
     buf[b] = p.x || 0;
     buf[b + 1] = p.y || 0;
-    buf[b + 2] = Number.isFinite(p.ux) ? p.ux : 0;
-    buf[b + 3] = Number.isFinite(p.uy) ? p.uy : 1;
+    buf[b + 2] = hasU ? p.ux : 0;
+    buf[b + 3] = hasU ? p.uy : 1;
     buf[b + 4] = Number.isFinite(p.t) ? p.t - t0 : 0;
-    buf[b + 5] = (p.penDown ? 1 : 0) | (p.gap ? 2 : 0);
+    buf[b + 5] = (p.penDown ? 1 : 0) | (p.gap ? 2 : 0) | (hasU ? 4 : 0);
   }
   return buf;
 }
@@ -300,14 +303,30 @@ export class NeuralPassageRecognizer {
       if (!ok) return null;
     }
 
-    // Uncalibrated clips default to raw pen top (lever 0) for instant speed (~70ms).
-    // When Deep Read is enabled, evaluate [0, 24, 48] and fuse N-best candidates via exact CTC rescoring!
+    const isV4 = (this.meta?.inFeatures || 11) >= 19;
     const savedLever = kinematics.config.leverLengthPx;
-    const candidateLevers = kinematics.calibration?.isCalibrated
-      ? [savedLever]
-      : this.deepRead
-        ? [0, 24, 48]
-        : [0];
+    const savedInvertY = Boolean(kinematics.config.invertY);
+    const yGain = Number(kinematics.config.yGain) || 1.41;
+
+    // PenTop v4 (19-ch) expects raw pen-top coordinates (lever 0) and performs adaptive planted/sliding
+    // reconstruction internally. Deep Read on v4 evaluates both Tilted & Flat page poses and fuses via CTC rescoring.
+    // Legacy v3 (11-ch) evaluates lever 0 by default, or [0, 24, 48] when Deep Read is enabled.
+    const candidateSpecs = isV4
+      ? this.deepRead && !kinematics.calibration?.isCalibrated
+        ? [
+            { leverPx: 0, flat: savedInvertY },
+            { leverPx: 0, flat: !savedInvertY },
+          ]
+        : [{ leverPx: kinematics.calibration?.isCalibrated ? savedLever : 0, flat: savedInvertY }]
+      : kinematics.calibration?.isCalibrated
+        ? [{ leverPx: savedLever, flat: savedInvertY }]
+        : this.deepRead
+          ? [
+              { leverPx: 0, flat: savedInvertY },
+              { leverPx: 24, flat: savedInvertY },
+              { leverPx: 48, flat: savedInvertY },
+            ]
+          : [{ leverPx: 0, flat: savedInvertY }];
 
     const lineCandidates = [];
     const transfers = [];
@@ -315,23 +334,27 @@ export class NeuralPassageRecognizer {
       for (const line of kinematics.lines) {
         if (line.samples?.length >= 4) lineCandidates.push({ lineNumber: line.number, candidates: [], line });
       }
-      for (const leverPx of candidateLevers) {
-        if (leverPx !== kinematics.config.leverLengthPx) kinematics.setConfig({ leverLengthPx: leverPx });
+      for (const spec of candidateSpecs) {
+        if (spec.leverPx !== kinematics.config.leverLengthPx || spec.flat !== Boolean(kinematics.config.invertY)) {
+          kinematics.setConfig({ leverLengthPx: spec.leverPx, invertY: spec.flat });
+        }
         for (const job of lineCandidates) {
           const packed = packLinePoints(kinematics.getProcessedLinePoints(job.line, 'projected', { forNeural: true }));
           transfers.push(packed.buffer);
-          job.candidates.push({ leverPx, packed });
+          job.candidates.push({ leverPx: spec.leverPx, flat: spec.flat, yGain, packed });
         }
       }
       for (const job of lineCandidates) delete job.line;
     } finally {
-      if (kinematics.config.leverLengthPx !== savedLever) kinematics.setConfig({ leverLengthPx: savedLever });
+      if (kinematics.config.leverLengthPx !== savedLever || Boolean(kinematics.config.invertY) !== savedInvertY) {
+        kinematics.setConfig({ leverLengthPx: savedLever, invertY: savedInvertY });
+      }
     }
 
     if (lineCandidates.length === 0) return null;
     return this._callWorker(
       'decode',
-      { lineCandidates, useLexicon: this.useLexicon },
+      { lineCandidates, useLexicon: this.useLexicon, yGain, flat: savedInvertY },
       transfers
     );
   }

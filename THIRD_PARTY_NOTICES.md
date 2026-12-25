@@ -25,11 +25,18 @@ From [Generating Handwriting via Decoupled Style Descriptors](https://github.com
 
 [breitburg/penpal](https://huggingface.co/datasets/breitburg/penpal), MIT licence. This is synthetic handwriting. The dataset itself is not included in this repository.
 
-## Word list: `models/lexicon-50k.json`
+### PluColl dataset
 
-Derived from the 2018 English list in [FrequencyWords](https://github.com/hermitdave/FrequencyWords) by Hermit Dave, which is based on OpenSubtitles. The words were filtered and their counts converted to log-probabilities.
+[PluColl Online Handwriting Dataset](https://zenodo.org/records/7894283) (`Plucoll-hwr-lbl.tgz`), [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Real handwritten English word recordings including in-air (`Z=0`) pen trajectories. The dataset itself is not included in this repository.
 
-Licence: [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/).
+## Word list and character language model: `models/lexicon-50k.json`, `models/charlm.json`
+
+Derived from the 2018 English list in [FrequencyWords](https://github.com/hermitdave/FrequencyWords) by Hermit Dave, which is based on OpenSubtitles (`lexicon-50k.json`, [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)). `models/charlm.json` is a compact 5-gram character backoff model built by `ml/build_lm.py`.
+
+## Self-hosted typography: `vendor/fonts/`
+
+- **IBM Plex Sans** (variable `.woff2`): Copyright © IBM Corp., [SIL Open Font License 1.1](https://scripts.sil.org/OFL).
+- **JetBrains Mono** (variable `.woff2`): Copyright © JetBrains s.r.o., [SIL Open Font License 1.1](https://scripts.sil.org/OFL).
 
 ## Word pairs: `models/bigrams.json`
 

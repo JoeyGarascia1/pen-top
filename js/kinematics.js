@@ -554,10 +554,12 @@ export class PassageKinematicsRecorder {
         this.trimLiftRamp(this.currentLine);
       }
 
-      // Multi-frame carriage-return line wrapping (works across 10-30 smooth return frames!):
-      // Tracks cumulative leftward return from line.maxX — works in auto-lift, spacebar, AND hmm!
+      // Multi-frame carriage-return line wrapping:
+      // In auto-lift/spacebar modes wrap live on pen-up return; in HMM mode defer cleanly to
+      // post-recording splitWrittenLines() so leftward carriage-return tails never bleed into the next line.
       const allowAutoWrap =
-        this.config.autoLineWrap && this.config.penUpMode !== 'continuous';
+        this.config.autoLineWrap &&
+        (this.config.penUpMode === 'auto-lift' || this.config.penUpMode === 'spacebar');
 
       if (allowAutoWrap) {
         const line = this.currentLine;
@@ -726,6 +728,13 @@ export class PassageKinematicsRecorder {
       });
     }
 
+    // 1b. Adaptive 3D finger-pivot visual reconstruction (Passage Sheet & Gemini PNG ONLY — never alters forNeural!)
+    // When uncalibrated planted-wrist writing is detected (raw pen-top moves opposite to barrel swing, corr < -0.35),
+    // fixed 2D lever projection inverts vertical letter strokes. Rebuild from raw pen-top + barrel swing!
+    if (!forNeural && source === 'projected' && !useCalib) {
+      this.applyAdaptiveVisualRebuild(samples, sTx, sTy, sUx, sUy, pts);
+    }
+
     // 2. Post-recording 2-state Viterbi HMM pen-up/down classification (visual sheet only; neural uses all frames!)
     if (!forNeural && this.config.penUpMode === 'hmm' && pts.length >= 12) {
       this.applyViterbiPenUpHmm(pts);
@@ -782,6 +791,105 @@ export class PassageKinematicsRecorder {
 
     this._lineCache.set(line, { key: cacheKey, pts });
     return pts;
+  }
+
+  /**
+   * Adaptive planted-wrist visual reconstruction for the Passage Sheet (and Gemini 4 Neon image).
+   * Mirrors the exact physics gate in js/features-v4.js: when fast pen-top motion is anti-correlated
+   * with fast barrel swing (corr < -0.35), replaces fixed-lever coordinates with the 3D finger-pivot rebuild.
+   */
+  applyAdaptiveVisualRebuild(samples, sTx, sTy, sUx, sUy, pts) {
+    const idx = [];
+    for (let i = 0; i < samples.length; i++) {
+      if (!samples[i].gap && !pts[i].gap) idx.push(i);
+    }
+    const N = idx.length;
+    if (N < 12) return;
+
+    const mirrorX = this.config.mirrorX;
+    const invertY = this.config.invertY;
+    const yGain = this.config.yGain || 1.41;
+
+    const x = new Float64Array(N);
+    const y = new Float64Array(N);
+    const ux = new Float64Array(N);
+    const uy = new Float64Array(N);
+    const t = new Float64Array(N);
+    const t0 = samples[idx[0]].t || 0;
+
+    for (let k = 0; k < N; k++) {
+      const i = idx[k];
+      const asp = samples[i].aspect || 0.75;
+      const um = Math.hypot(sUx[i], sUy[i]) || 1;
+      const nx = sUx[i] / um;
+      const ny = sUy[i] / um;
+      let cx = sTx[i];
+      let cy = sTy[i];
+      if (mirrorX) cx = 1 - cx;
+      if (invertY) cy = asp - cy;
+      cy = asp * 0.5 + (cy - asp * 0.5) * yGain;
+      x[k] = cx;
+      y[k] = cy;
+      ux[k] = mirrorX ? -nx : nx;
+      uy[k] = invertY ? -ny : ny;
+      t[k] = ((samples[i].t || t0) - t0) / 1000;
+    }
+
+    const dts = new Float64Array(N - 1);
+    for (let k = 1; k < N; k++) dts[k - 1] = t[k] - t[k - 1];
+    const sortedDt = Array.from(dts).sort((a, b) => a - b);
+    const dtm = Math.max(1e-3, percentile(sortedDt, 0.5));
+
+    const smooth1d = (arr, sigma) => {
+      if (N < 5 || sigma < 0.25) return Float64Array.from(arr);
+      const r = Math.max(1, Math.min(25, Math.ceil(sigma * 2.5)));
+      const kern = new Float64Array(2 * r + 1);
+      let sum = 0;
+      for (let j = -r; j <= r; j++) sum += kern[j + r] = Math.exp(-(j * j) / (2 * sigma * sigma));
+      const out = new Float64Array(N);
+      for (let i = 0; i < N; i++) {
+        let v = 0;
+        for (let j = -r; j <= r; j++) v += kern[j + r] * arr[Math.max(0, Math.min(N - 1, i + j))];
+        out[i] = v / sum;
+      }
+      return out;
+    };
+
+    const sHp = 0.12 / dtm;
+    const hp = (a) => {
+      const b = smooth1d(a, sHp);
+      return smooth1d(Float64Array.from(a, (v, i) => v - b[i]), 0.6);
+    };
+    const tx = hp(x), ty = hp(y), qx = hp(ux), qy = hp(uy);
+    let c = 0, ct = 0, cq = 0;
+    const aFlat = invertY ? 0 : 1;
+    for (let k = 0; k < N; k++) {
+      const q = qy[k] * yGain;
+      c += tx[k] * qx[k] + aFlat * ty[k] * q;
+      ct += tx[k] * tx[k] + aFlat * ty[k] * ty[k];
+      cq += qx[k] * qx[k] + aFlat * q * q;
+    }
+    if (!(ct > 0 && cq > 1e-12)) return;
+    const corr = c / Math.sqrt(ct * cq);
+    if (corr >= -0.35) return;
+
+    // Estimate horizontal finger-pivot lever cleanly from fast (x, ux) regression (avoids uy parabola distortion!)
+    let cxq = 0, cqx = 0;
+    for (let k = 0; k < N; k++) {
+      cxq += tx[k] * qx[k];
+      cqx += qx[k] * qx[k];
+    }
+    const kX = cqx > 1e-12 ? 1.75 * Math.abs(cxq / cqx) : 1.75 * Math.abs(c / cq);
+    const mx = percentile(Array.from(ux).sort((a, b) => a - b), 0.5);
+    const by = smooth1d(y, 0.25 / dtm);
+
+    for (let k = 0; k < N; k++) {
+      pts[idx[k]].x = x[k] + kX * (ux[k] - mx);
+      pts[idx[k]].y = invertY ? y[k] : by[k] - (y[k] - by[k]) * 0.65;
+      // Clear raw 2D lever-height lift (which inverts under finger-pivoting) so Viterbi HMM
+      // classifies air jumps cleanly from reconstructed nib speed + curvature instead.
+      pts[idx[k]].liftPx = 0;
+    }
   }
 
   /**

@@ -11,6 +11,8 @@
  *  - Uncalibrated clips: every lever length is read, and the readings are combined into one text per line
  */
 
+import { extractV4 } from './features-v4.js';
+
 const ORT_MODULE_URL = '/vendor/ort/ort.wasm.min.mjs';
 const META_URL = '/models/pentop-ctc-meta.json';
 const LEXICON_URL = '/models/lexicon-50k.json';
@@ -218,6 +220,62 @@ function extractFromPacked(packed, stepRatio = 0.19, maxSteps = 288, inFeatures 
     tensorSteps,
     validOutT: Math.floor((nSteps + 1) / 2),
     inFeatures: F,
+  };
+}
+
+/**
+ * Unpack zero-copy Float32Array [x, y, ux, uy, t, flags] (stride 6) and extract
+ * 19-ch PenTop v4 features (raw lever-0 pen-top + unit 2D barrel + page pose).
+ * ExportV4 detects padding dynamically, so no zero-padding tail is required.
+ */
+function extractV4FromPacked(packed, { yGain = 1.41, flat = false, maxSteps = 448 } = {}) {
+  const rawN = Math.floor(packed.length / 6);
+  if (rawN < 4) return null;
+
+  const validIdx = [];
+  for (let i = 0; i < rawN; i++) {
+    const b = i * 6;
+    const flags = packed[b + 5];
+    if ((flags & 2) === 0 && Number.isFinite(packed[b]) && Number.isFinite(packed[b + 1])) {
+      validIdx.push(i);
+    }
+  }
+  const N = validIdx.length;
+  if (N < 4) return null;
+
+  const x = new Float64Array(N);
+  const y = new Float64Array(N);
+  const ux = new Float64Array(N);
+  const uy = new Float64Array(N);
+  const t = new Float64Array(N);
+  let hasShaft = false;
+  const t0 = packed[validIdx[0] * 6 + 4] || 0;
+
+  for (let i = 0; i < N; i++) {
+    const b = validIdx[i] * 6;
+    x[i] = packed[b];
+    y[i] = packed[b + 1];
+    const uxi = packed[b + 2];
+    const uyi = packed[b + 3];
+    t[i] = ((packed[b + 4] || 0) - t0) / 1000;
+    const flags = packed[b + 5];
+    const validU = ((flags & 4) !== 0) || (Number.isFinite(uxi) && Number.isFinite(uyi) && (Math.abs(uxi) > 1e-6 || Math.abs(uyi - 1) > 1e-6));
+    if (validU) hasShaft = true;
+    ux[i] = Number.isFinite(uxi) ? uxi : 0;
+    uy[i] = Number.isFinite(uyi) ? uyi : 1;
+  }
+
+  const out = extractV4(
+    { x, y, ux: hasShaft ? ux : null, uy: hasShaft ? uy : null, t },
+    { yGain, flat, maxSteps }
+  );
+  if (!out) return null;
+  return {
+    data: out.data,
+    validSteps: out.steps,
+    tensorSteps: out.steps,
+    validOutT: Math.floor((out.steps + 1) / 2),
+    inFeatures: out.inFeatures,
   };
 }
 
@@ -670,8 +728,15 @@ async function initEngine({ loadLexicon = false } = {}) {
   };
 }
 
-async function runSingleCandidate(packed, stepRatio, maxSteps, inFeatures, padSteps) {
-  const featObj = extractFromPacked(packed, stepRatio, maxSteps, inFeatures, padSteps);
+async function runSingleCandidate(packed, stepRatio, maxSteps, inFeatures, padSteps, v4Opts = {}) {
+  const featObj =
+    inFeatures >= 19
+      ? extractV4FromPacked(packed, {
+          yGain: v4Opts.yGain ?? 1.41,
+          flat: Boolean(v4Opts.flat),
+          maxSteps,
+        })
+      : extractFromPacked(packed, stepRatio, maxSteps, inFeatures, padSteps);
   if (!featObj) return null;
   const inputTensor = new ort.Tensor('float32', featObj.data, [1, featObj.tensorSteps, featObj.inFeatures]);
   let outputs = null;
@@ -689,23 +754,28 @@ async function runSingleCandidate(packed, stepRatio, maxSteps, inFeatures, padSt
   return { lpData: lpSlice, T: validT, C };
 }
 
-async function decodeLines({ lineCandidates, useLexicon }) {
+async function decodeLines({ lineCandidates, useLexicon, yGain = 1.41, flat = false }) {
   if (!session) await initEngine({ loadLexicon: useLexicon });
   else if (useLexicon && !lexLoaded) await ensureLexiconLoaded();
 
   const t0 = performance.now();
   const stepRatio = meta?.stepRatio ?? 0.19;
-  const maxSteps = meta?.maxSteps ?? 288;
-  const padSteps = meta?.padSteps ?? 288;
   const inFeatures = meta?.inFeatures ?? 11;
+  const maxSteps = meta?.maxSteps ?? (inFeatures >= 19 ? 448 : 288);
+  const padSteps = meta?.padSteps ?? (inFeatures >= 19 ? 0 : 288);
 
-  // Read every line with every candidate lever. readPassage() then judges each lever on the whole passage and lets the
-  // good ones vote together, line by line. (A single candidate is simply decoded.)
+  // Read every line with every candidate configuration (levers for v3, or dual pose for v4 Deep Read).
+  // readPassage() then judges each candidate on the whole passage and fuses N-best hypotheses.
   const readings = [];
   for (const job of lineCandidates) {
     const row = [];
     for (const cand of job.candidates) {
-      row.push(await runSingleCandidate(cand.packed, stepRatio, maxSteps, inFeatures, padSteps));
+      row.push(
+        await runSingleCandidate(cand.packed, stepRatio, maxSteps, inFeatures, padSteps, {
+          yGain: cand.yGain ?? yGain,
+          flat: cand.flat !== undefined ? Boolean(cand.flat) : Boolean(flat),
+        })
+      );
     }
     readings.push(row);
   }

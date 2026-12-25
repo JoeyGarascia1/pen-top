@@ -244,7 +244,7 @@ def main():
         w_chars = val_chars_by_writer.setdefault(wid, {}) if is_val else train_chars_by_writer.setdefault(wid, {})
 
         for f in sorted(wdir.iterdir()):
-            if not f.is_file() or f.name.startswith("."):
+            if not f.is_file() or not f.name.isdigit():  # "_inter" files are 5x-scale copies of the same drawings
                 continue
             try:
                 with open(f, "rb") as fp:

@@ -99,8 +99,9 @@ export class SyntheticPenSimulator {
     this.path = [];
     this.passage = 'TRACK ONLY THE TOP\nNEVER THE PAPER';
     this.wrappedLines = [];
-    this.penLengthPx = 115;
-    this.gripRatio = 0.36;
+    this.penLength3D = 230;
+    this.penLengthPx = 114;
+    this.gripRatio = 0.43;
     this.speedPtsPerFrame = 1.65;
     this.cursorFloat = 0;
 
@@ -170,33 +171,51 @@ export class SyntheticPenSimulator {
     const charH = Math.min(17, Math.max(12, charW * 1.15));
 
     const samples = [];
-    const pushInterp = (x0, y0, x1, y1, penDown, stepPx = 1.6, liftHeight = 30) => {
+    const pushInterp = (x0, y0, x1, y1, penDown, stepPx = 1.8, liftHeight = 28, wordIdx = 0, flatLift = false) => {
       const dist = Math.hypot(x1 - x0, y1 - y0);
       const n = Math.max(2, Math.ceil(dist / stepPx));
       for (let i = 0; i <= n; i++) {
-        const t = i / n;
+        const u = i / n;
+        const zLift = penDown ? 0 : flatLift ? liftHeight : liftHeight * Math.sin(Math.PI * u);
         samples.push({
-          nibX: x0 + (x1 - x0) * t,
-          nibY: y0 + (y1 - y0) * t,
+          nibX: x0 + (x1 - x0) * u,
+          nibY: y0 + (y1 - y0) * u,
           penDown,
-          liftHeight: penDown ? 0 : liftHeight,
+          liftHeight: zLift,
+          wordIdx,
         });
       }
     };
 
     let prevX = paperLeft;
     let prevY = paperTopY + charH * 0.5;
+    let globalWordIdx = 0;
+    const wordCenters = [];
 
     lines.forEach((lineStr, lineIdx) => {
       // Slight realistic desk row shift (subtle depth shift per line)
       const rowY = paperTopY + (lineIdx % 3) * 3;
+      const words = lineStr.split(' ');
+      let wxCursor = paperLeft;
+      const lineWordIds = [];
+      for (const w of words) {
+        const wStart = wxCursor;
+        const wEnd = wxCursor + Math.max(1, w.length) * unitW;
+        wordCenters.push({ x: 0.5 * (wStart + wEnd), y: rowY + charH * 0.5 });
+        lineWordIds.push(globalWordIdx++);
+        wxCursor = wEnd + unitW * 0.92;
+      }
+
       let cursorX = paperLeft;
+      let localWord = 0;
 
       // Explicit physical carriage return from end of previous line back to left margin!
       if (lineIdx > 0) {
-        pushInterp(prevX, prevY, paperLeft, rowY + charH * 0.4, false, 4.2, 28);
-        for (let d = 0; d < 4; d++) {
-          samples.push({ nibX: paperLeft, nibY: rowY + charH * 0.4, penDown: false, liftHeight: 28 });
+        const nextWid = lineWordIds[0] ?? 0;
+        const retLift = charH * 0.45;
+        pushInterp(prevX, prevY, paperLeft, rowY + charH * 0.4, false, 4.4, retLift, nextWid, false);
+        for (let d = 0; d < 2; d++) {
+          samples.push({ nibX: paperLeft, nibY: rowY + charH * 0.4, penDown: false, liftHeight: 0, wordIdx: nextWid });
         }
         prevX = paperLeft;
         prevY = rowY + charH * 0.4;
@@ -206,8 +225,10 @@ export class SyntheticPenSimulator {
         if (ch === ' ') {
           // Generous word space gap so offline + visual word segmentation is crisp
           cursorX += unitW * 0.92;
+          localWord++;
           continue;
         }
+        const wid = lineWordIds[Math.min(localWord, lineWordIds.length - 1)] ?? 0;
         const glyph = GLYPHS[ch];
         if (!glyph) {
           cursorX += unitW * 0.6;
@@ -223,13 +244,12 @@ export class SyntheticPenSimulator {
           const sy = gy + stroke[0][1] * charH;
 
           if (samples.length > 0) {
-            // Keep lifts below letter height, as in the model's training data. Higher lifts
-            // drown out the letters and garble the local transcript.
-            pushInterp(prevX, prevY, sx, sy, false, 3.0, charH * 0.4);
+            // Realistic 2-3 mm minimum-jerk lift arc between strokes
+            pushInterp(prevX, prevY, sx, sy, false, 3.4, charH * 0.35, wid);
           }
           // Brief touch-down settle
-          for (let d = 0; d < 3; d++) {
-            samples.push({ nibX: sx, nibY: sy, penDown: true, liftHeight: 0 });
+          for (let d = 0; d < 2; d++) {
+            samples.push({ nibX: sx, nibY: sy, penDown: true, liftHeight: 0, wordIdx: wid });
           }
 
           for (let k = 1; k < stroke.length; k++) {
@@ -237,21 +257,37 @@ export class SyntheticPenSimulator {
             const ay = gy + stroke[k - 1][1] * charH;
             const bx = gx + stroke[k][0] * charW;
             const by = gy + stroke[k][1] * charH;
-            pushInterp(ax, ay, bx, by, true, 1.35, 0);
+            pushInterp(ax, ay, bx, by, true, 1.8, 0, wid);
             prevX = bx;
             prevY = by;
           }
-          for (let d = 0; d < 2; d++) {
-            samples.push({ nibX: prevX, nibY: prevY, penDown: true, liftHeight: 0 });
-          }
+          samples.push({ nibX: prevX, nibY: prevY, penDown: true, liftHeight: 0, wordIdx: wid });
         });
 
         cursorX += unitW;
       }
     });
 
-    // Lift cleanly at end of passage
-    pushInterp(prevX, prevY, prevX, prevY, false, 2, 26);
+    // Lift gently at end of passage
+    const lastWid = Math.max(0, wordCenters.length - 1);
+    pushInterp(prevX, prevY, prevX, prevY, false, 2, charH * 0.35, lastWid);
+
+    // Smooth planted-wrist anchor across inter-word hand shifts (realistic finger-pivot fulcrum)
+    const nS = samples.length;
+    for (let i = 0; i < nS; i++) {
+      let sx = 0, sy = 0, ws = 0;
+      for (let k = -8; k <= 8; k++) {
+        const j = Math.max(0, Math.min(nS - 1, i + k));
+        const wc = wordCenters[samples[j].wordIdx] || { x: samples[j].nibX, y: paperTopY + charH * 0.5 };
+        const w = Math.exp(-(k * k) / 18);
+        sx += wc.x * w;
+        sy += wc.y * w;
+        ws += w;
+      }
+      samples[i].anchorX = sx / ws;
+      samples[i].anchorY = sy / ws;
+    }
+
     return samples;
   }
 
@@ -273,22 +309,35 @@ export class SyntheticPenSimulator {
 
       const nibX = pt.nibX + (this.path[nextIdx].nibX - pt.nibX) * frac;
       const nibY = pt.nibY + (this.path[nextIdx].nibY - pt.nibY) * frac;
-      const liftOffset = pt.penDown ? 0 : pt.liftHeight || 26;
+      const liftZ = pt.liftHeight + (this.path[nextIdx].liftHeight - pt.liftHeight) * frac;
+      const ax = (pt.anchorX ?? nibX) + ((this.path[nextIdx].anchorX ?? nibX) - (pt.anchorX ?? nibX)) * frac;
+      const ay = (pt.anchorY ?? nibY) + ((this.path[nextIdx].anchorY ?? nibY) - (pt.anchorY ?? nibY)) * frac;
 
-      // Rigid-body hand/finger pivot kinematics
-      const handAnchorX = nibX * 0.65 + 160 * 0.35 + 12;
-      const gripY = nibY - this.penLengthPx * this.gripRatio - liftOffset;
-      const gripX = handAnchorX + (nibX - handAnchorX) * 0.44;
+      // True 3D rigid-rod finger-pivot kinematics projected through a 45° elevated camera
+      const L = this.penLength3D;
+      const rx = this.gripRatio;
+      const ry = this.gripRatio;
+      const lx = 0.14;
+      const ly = 0.30;
+      const lz = Math.sqrt(1 - lx * lx - ly * ly);
+      let vx = lx - (nibX - ax) / (rx * L);
+      let vy = ly - (nibY - ay) / (ry * L);
+      let vz = lz;
+      const vLen = Math.hypot(vx, vy, vz) || 1;
+      vx /= vLen;
+      vy /= vLen;
+      vz /= vLen;
 
-      const vx = gripX - nibX;
-      const vy = gripY - (nibY - liftOffset);
-      const vLen = Math.hypot(vx, vy) || 1;
-      const uxUp = vx / vLen;
-      const uyUp = vy / vLen;
-
-      const topX = nibX + uxUp * this.penLengthPx;
-      const topY = nibY - liftOffset + uyUp * this.penLengthPx;
-      this.lastPose = { nibX, nibY: nibY - liftOffset, topX, topY };
+      const paperRefY = 188;
+      const sin45 = Math.SQRT1_2;
+      const cos45 = Math.SQRT1_2;
+      const screenNibX = nibX;
+      const screenNibY = paperRefY + (nibY - paperRefY) * sin45 - liftZ * cos45;
+      const topX = nibX + L * vx;
+      const topY3 = nibY + L * vy;
+      const topZ3 = liftZ + L * vz;
+      const topY = paperRefY + (topY3 - paperRefY) * sin45 - topZ3 * cos45;
+      this.lastPose = { nibX: screenNibX, nibY: screenNibY, topX, topY };
 
       // Draw ONLY a plain dark pen shaft strictly above the opaque blindfold barrier
       ctx.save();
@@ -300,14 +349,14 @@ export class SyntheticPenSimulator {
       ctx.strokeStyle = '#232931';
       ctx.lineWidth = 6;
       ctx.beginPath();
-      ctx.moveTo(nibX, nibY - liftOffset);
+      ctx.moveTo(screenNibX, screenNibY);
       ctx.lineTo(topX, topY);
       ctx.stroke();
 
       ctx.strokeStyle = 'rgba(200, 212, 224, 0.42)';
       ctx.lineWidth = 1.3;
       ctx.beginPath();
-      ctx.moveTo(nibX - 1.4, nibY - liftOffset);
+      ctx.moveTo(screenNibX - 1.4, screenNibY);
       ctx.lineTo(topX - 1.4, topY);
       ctx.stroke();
       ctx.restore();

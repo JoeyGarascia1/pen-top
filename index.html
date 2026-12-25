@@ -11,7 +11,15 @@
   <header class="topbar">
     <div class="topbar-inner">
       <div class="topbar-left">
-        <h1 class="brand-title">PenTop</h1>
+        <div class="brand-lockup">
+          <svg class="brand-mark" width="20" height="20" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <path d="M2 6V2h4M14 2h4v4M18 14v4h-4M6 18H2v-4" stroke="currentColor" stroke-width="1.5" stroke-linecap="square"/>
+            <circle cx="10" cy="10" r="3" stroke="currentColor" stroke-width="1.4"/>
+            <path d="M10 4.5v2M10 13.5v2M4.5 10h2M13.5 10h2" stroke="currentColor" stroke-width="1.3"/>
+          </svg>
+          <h1 class="brand-title">PenTop</h1>
+        </div>
+        <span class="topbar-divider" aria-hidden="true"></span>
         <span class="status-inline" role="status" aria-live="polite">
           <span id="statusDot" class="status-dot" aria-hidden="true"></span>
           <span id="statusLabel">Ready</span>
@@ -54,7 +62,7 @@
       <!-- LEFT COLUMN: Blindfolded Camera Card -->
       <section class="card lens-column" aria-labelledby="headingCamera">
         <div class="card-head">
-          <h2 id="headingCamera">Camera View</h2>
+          <h2 id="headingCamera">Optical Feed</h2>
           <span id="lensHint" class="meta-caption">Click pen top to lock · Drag line to block paper</span>
         </div>
 
@@ -82,6 +90,30 @@
           </div>
         </div>
 
+        <!-- Real Live Optical Telemetry Bar -->
+        <div class="telemetry-strip" aria-label="Live Optical Telemetry">
+          <div class="tel-cell">
+            <span class="tel-label">Shaft θ</span>
+            <span id="telAngle" class="tel-val">—</span>
+          </div>
+          <div class="tel-cell">
+            <span class="tel-label">Lock</span>
+            <span id="telConf" class="tel-val">STANDBY</span>
+          </div>
+          <div class="tel-cell">
+            <span class="tel-label">Track</span>
+            <span id="telMs" class="tel-val">—</span>
+          </div>
+          <div class="tel-cell">
+            <span class="tel-label">Capture</span>
+            <span id="telFps" class="tel-val">—</span>
+          </div>
+          <div class="tel-cell">
+            <span class="tel-label">Paper Px</span>
+            <span id="telPaperPx" class="tel-val ok">0</span>
+          </div>
+        </div>
+
         <div class="lens-footer">
           <div class="btn-row">
             <button id="btnStartCamera" class="btn btn-secondary btn-sm" type="button">Start Webcam</button>
@@ -95,11 +127,13 @@
               Unlock
             </button>
           </div>
-          <div class="segmented" role="group" aria-label="Notebook Pose" title="Match how your notebook is angled toward the camera">
+          <div class="segmented segmented-sm" role="group" aria-label="Notebook Pose" title="Match how your notebook is angled toward the camera">
             <button id="btnPoseTilted" class="seg-btn active" type="button">Tilted 45°</button>
             <button id="btnPoseFlat" class="seg-btn" type="button">Flat Desk</button>
           </div>
-          <span id="quietTelemetry" class="status-mono">Paper blocked · Ready</span>
+          <div class="telemetry-line">
+            <span id="quietTelemetry" class="status-mono">Paper blocked · Ready</span>
+          </div>
         </div>
 
         <!-- Recorded Clip Replay Sub-Panel -->
@@ -152,10 +186,13 @@ NEVER THE PAPER</textarea>
         <section class="card transcript-card" aria-labelledby="headingTranscript" aria-live="polite">
           <div class="card-head">
             <div class="head-left">
-              <h2 id="headingTranscript">Decoded Passage</h2>
+              <h2 id="headingTranscript">Intercept Output</h2>
               <span id="transcriptSourceBadge" class="meta-badge hidden">Gemini 4 Neon</span>
             </div>
-            <span id="transcriptMeta" class="status-mono">Waiting for writing</span>
+            <div class="head-right">
+              <span id="transcriptMeta" class="status-mono">Waiting for writing</span>
+              <button id="btnCopyText" class="btn btn-ghost btn-sm hidden" type="button" title="Copy decoded transcript text">Copy Text</button>
+            </div>
           </div>
 
           <div id="transcriptSkeleton" class="skeleton-wrap hidden" aria-hidden="true">
@@ -201,21 +238,25 @@ NEVER THE PAPER</textarea>
               <button id="btnRecord" class="btn btn-record" type="button" disabled title="Record or pause writing (Shortcut: R)">
                 <span class="rec-dot" aria-hidden="true"></span>
                 <span id="recordBtnLabel">Record</span>
+                <kbd>R</kbd>
               </button>
               <button id="btnNewLine" class="btn btn-secondary" type="button" disabled title="Start a new line manually (Shortcut: Enter)">
                 New Line
+                <kbd>↵</kbd>
               </button>
               <button id="btnClear" class="btn btn-ghost" type="button" disabled title="Clear passage (Shortcut: C)">
                 Clear
+                <kbd>C</kbd>
               </button>
             </div>
 
             <div class="btn-row">
               <button id="btnReadPassage" class="btn btn-primary" type="button" disabled title="Transcribe the full passage (Shortcut: D)">
                 Read Passage
+                <kbd>D</kbd>
               </button>
               <button id="btnCopySheet" class="btn btn-secondary" type="button" disabled title="Copy high-res passage sheet PNG">
-                Copy Image
+                Copy PNG
               </button>
               <button id="btnDownloadSheet" class="btn btn-ghost" type="button" disabled title="Download passage sheet PNG">
                 Save PNG
@@ -394,7 +435,7 @@ NEVER THE PAPER</textarea>
         <div class="drawer-group">
           <h3>Local Neural CTC (ONNX)</h3>
           <p class="drawer-desc">
-            Runs our custom 3.6M-param continuous-ink neural network locally in your browser with a 46.7k-word + char 5-gram beam search — no internet or pen-up splitting needed.
+            Runs our custom 4.9M-param 12-Conv + 2-Attention continuous-ink neural network locally in your browser with a 46.7k-word + char 5-gram beam search — trained for both planted-wrist and sliding-wrist writing.
           </p>
           <label class="toggle-control">
             <input id="chkUseNeuralCtc" type="checkbox" checked />
@@ -404,9 +445,9 @@ NEVER THE PAPER</textarea>
           <label class="toggle-control">
             <input id="chkDeepRead" type="checkbox" />
             <span class="toggle-track" aria-hidden="true"></span>
-            <span>Deep Read (multi-lever voting, slower)</span>
+            <span>Deep Read (dual-pose N-best voting)</span>
           </label>
-          <span id="neuralStatusNote" class="meta-caption">Standby · Loads on demand (6.9 MB FP16)</span>
+          <span id="neuralStatusNote" class="meta-caption">Standby · Loads on demand (9.5 MB FP16)</span>
         </div>
 
         <div class="drawer-group">

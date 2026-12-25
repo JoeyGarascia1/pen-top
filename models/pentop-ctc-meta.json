@@ -1,6 +1,6 @@
 {
   "modelFile": "models/pentop-ctc.onnx",
-  "version": "v3-11ch",
+  "version": "v4",
   "quantized": "FP16-WASM-FP32",
   "vocab": [
     "<blank>",
@@ -43,18 +43,84 @@
     "9",
     "'"
   ],
-  "inFeatures": 11,
+  "inFeatures": 19,
   "stepRatio": 0.19,
-  "maxSteps": 288,
-  "padSteps": 288,
-  "hidden": 288,
-  "numBlocks": 12,
-  "sizeMB": 6.9,
-  "epoch": 10,
-  "valCleanCER": 16.07,
-  "valEverydayCER": 16.88,
-  "valNoisyCER": 26.3,
-  "penF1": 90.75,
-  "realArgmaxParityPct": 100.0,
-  "maxOnnxParityDiff": 0.106628
+  "maxSteps": 448,
+  "padSteps": 0,
+  "sizeMB": 9.47,
+  "maxOnnxParityDiff": 0.0416,
+  "epoch": 11,
+  "dev": {
+    "slide/new_phrases": [
+      26.93,
+      76.45
+    ],
+    "slide/seen_phrases": [
+      6.14,
+      27.76
+    ],
+    "slide/everyday_stitched": [
+      23.48,
+      69.57
+    ],
+    "slide/penpal": [
+      12.19,
+      40.91
+    ],
+    "planted/new_phrases": [
+      23.25,
+      71.74
+    ],
+    "planted/seen_phrases": [
+      5.57,
+      26.48
+    ],
+    "planted/everyday_stitched": [
+      20.3,
+      63.04
+    ],
+    "planted/penpal": [
+      10.73,
+      32.19
+    ],
+    "slide-wild/new_phrases": [
+      44.55,
+      87.32
+    ],
+    "slide-wild/seen_phrases": [
+      26.7,
+      63.75
+    ],
+    "slide-wild/everyday_stitched": [
+      43.33,
+      87.39
+    ],
+    "slide-wild/penpal": [
+      26.79,
+      63.64
+    ],
+    "planted-wild/new_phrases": [
+      41.23,
+      88.77
+    ],
+    "planted-wild/seen_phrases": [
+      22.27,
+      63.5
+    ],
+    "planted-wild/everyday_stitched": [
+      35.49,
+      85.65
+    ],
+    "planted-wild/penpal": [
+      19.85,
+      50.49
+    ],
+    "slide/mean": 20.87,
+    "planted/mean": 18.09,
+    "slide-wild/mean": 38.22,
+    "planted-wild/mean": 32.19,
+    "score": 19.48
+  },
+  "params": 4942623,
+  "architecture": "12-Conv + 2-Attention"
 }
