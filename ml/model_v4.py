@@ -28,14 +28,37 @@ class ConfigV4:
     num_classes: int = NUM_CLASSES
     hidden: int = 288
     blocks: int = 12
-    norm: str = "bn"          # bn (built-in, padding zeroed) | mbn (exact valid-frame statistics, slower) | in (per line)
+    norm: str = "bn"          # bn | mbn | in | ln (per-frame LayerNorm — padding-invariant & FT-safe!)
     masked: bool = True       # False reproduces v3: statistics include the zero padding
     tail: str = "none"        # none | lstm | attn
     tail_layers: int = 2
     tail_dim: int = 224       # LSTM units per direction; attention uses `hidden`
     heads: int = 4
-    inter_ctc: int = 6        # block index that feeds the training-only CTC head (0 = off)
+    inter_ctc: int | tuple | list = 6  # block index (int) or list of taps (e.g. [4, 8]) for inter/SC-CTC
+    sc_ctc: bool = False      # Self-Conditioned Intermediate CTC: projects softmax(inter) back into trunk
+    rope: bool = False        # 1D Rotary Positional Embeddings in AttentionLayer (static opset-17 ONNX)
+    swiglu: bool = False      # SwiGLU FFN in AttentionLayer
+    interleave_attn: tuple | list = () # optional mid-trunk block indices (e.g. [6]) to insert AttentionLayer
     dropout_scale: float = 1.0
+
+
+class ChannelLayerNorm(nn.Module):
+    """Per-frame LayerNorm across channels (B, C, T). 100% length/padding invariant & safe for unfrozen FT."""
+
+    def __init__(self, ch, eps=1e-5):
+        super().__init__()
+        self.ch = int(ch)
+        self.weight = nn.Parameter(torch.ones(self.ch))
+        self.bias = nn.Parameter(torch.zeros(self.ch))
+        self.eps = eps
+
+    def forward(self, x, mask=None):
+        h = F.layer_norm(x.transpose(1, 2), (self.ch,), self.weight, self.bias, self.eps).transpose(1, 2)
+        return h if mask is None else h * mask
+
+
+def make_norm(ch, kind="bn"):
+    return ChannelLayerNorm(ch) if kind == "ln" else Norm(ch, kind)
 
 
 class Norm(nn.BatchNorm1d):
@@ -105,10 +128,10 @@ class ConvBlock(nn.Module):
         super().__init__()
         self.dw1 = nn.Conv1d(ch, ch, k, padding=(k // 2) * dil, dilation=dil, groups=ch, bias=False)
         self.pw1 = nn.Conv1d(ch, ch * 2, 1, bias=False)
-        self.bn1 = Norm(ch * 2, norm)
+        self.bn1 = make_norm(ch * 2, norm)
         self.dw2 = nn.Conv1d(ch, ch, 5, padding=2, groups=ch, bias=False)
         self.pw2 = nn.Conv1d(ch, ch, 1, bias=False)
-        self.bn2 = Norm(ch, norm)
+        self.bn2 = make_norm(ch, norm)
         self.se = SqueezeExcite(ch)
         self.drop = nn.Dropout(drop)
 
@@ -148,26 +171,57 @@ class BiLSTMLayer(nn.Module):
 
 
 class AttentionLayer(nn.Module):
-    """Pre-norm self-attention. Position comes from the convolutions below it."""
+    """Pre-norm self-attention with optional 1D RoPE and SwiGLU FFN (ONNX opset-17 clean)."""
 
-    def __init__(self, dim, heads, drop):
+    def __init__(self, dim, heads, drop, rope=False, swiglu=False, max_len=1024):
         super().__init__()
-        self.heads = heads
+        self.dim = int(dim)
+        self.heads = int(heads)
+        self.head_dim = self.dim // self.heads
+        self.rope_half = self.head_dim // 2
+        self.rope = rope
+        self.swiglu = swiglu
         self.n1, self.n2 = nn.LayerNorm(dim), nn.LayerNorm(dim)
         self.qkv, self.out = nn.Linear(dim, dim * 3), nn.Linear(dim, dim)
-        self.ff1, self.ff2 = nn.Linear(dim, dim * 2), nn.Linear(dim * 2, dim)
+        ff_in = dim * 4 if swiglu else dim * 2
+        self.ff1, self.ff2 = nn.Linear(dim, ff_in), nn.Linear(dim * 2, dim)
         self.drop = nn.Dropout(drop)
         for m in (self.out, self.ff2):                                      # starts as "do nothing"
             nn.init.zeros_(m.weight); nn.init.zeros_(m.bias)
+        if rope:
+            inv = 1.0 / (10000.0 ** (torch.arange(0, self.rope_half, dtype=torch.float32) / max(1, self.rope_half)))
+            pos = torch.arange(max_len, dtype=torch.float32)
+            ang = torch.outer(pos, inv)
+            self.register_buffer("rope_cos", ang.cos()[None, None, :, :], persistent=False)
+            self.register_buffer("rope_sin", ang.sin()[None, None, :, :], persistent=False)
+
+    def _apply_rope(self, x):
+        T = x.shape[2]
+        half = self.rope_half
+        cos = self.rope_cos[:, :, :T, :].to(x.dtype)
+        sin = self.rope_sin[:, :, :T, :].to(x.dtype)
+        x1, x2 = x[..., :half], x[..., half:half * 2]
+        rot = torch.cat([x1 * cos - x2 * sin, x1 * sin + x2 * cos], dim=-1)
+        if half * 2 < self.head_dim:
+            return torch.cat([rot, x[..., half * 2:]], dim=-1)
+        return rot
 
     def forward(self, x, mask=None):
         B, T, C = x.shape
-        q, k, v = self.qkv(self.n1(x)).reshape(B, T, 3, self.heads, C // self.heads).permute(2, 0, 3, 1, 4).unbind(0)
-        w = (q @ k.transpose(-1, -2)) * (1.0 / math.sqrt(C // self.heads))
+        q, k, v = self.qkv(self.n1(x)).reshape(B, T, 3, self.heads, self.head_dim).permute(2, 0, 3, 1, 4).unbind(0)
+        if self.rope:
+            q, k = self._apply_rope(q), self._apply_rope(k)
+        w = (q @ k.transpose(-1, -2)) * (1.0 / math.sqrt(self.head_dim))
         if mask is not None:
             w = w + (1.0 - mask[:, None, None, :]) * -1e4
         x = x + self.drop(self.out((self.drop(w.softmax(-1)) @ v).transpose(1, 2).reshape(B, T, C)))
-        x = x + self.drop(self.ff2(F.gelu(self.ff1(self.n2(x)))))
+        fh = self.ff1(self.n2(x))
+        if self.swiglu:
+            g, u = fh.chunk(2, dim=-1)
+            fh = F.silu(g) * u
+        else:
+            fh = F.gelu(fh)
+        x = x + self.drop(self.ff2(fh))
         return x if mask is None else x * mask.unsqueeze(-1)
 
 
@@ -177,17 +231,43 @@ class PenTopV4(nn.Module):
         cfg = ConfigV4(**cfg) if isinstance(cfg, dict) else (cfg or ConfigV4())
         self.cfg, h = cfg, cfg.hidden
         self.stem = nn.ModuleList([
-            nn.Conv1d(cfg.in_features, 128, 5, padding=2, bias=False), Norm(128, cfg.norm), nn.GELU(),
-            nn.Conv1d(128, h, 5, stride=2, padding=2, bias=False), Norm(h, cfg.norm), nn.GELU()])
+            nn.Conv1d(cfg.in_features, 128, 5, padding=2, bias=False), make_norm(128, cfg.norm), nn.GELU(),
+            nn.Conv1d(128, h, 5, stride=2, padding=2, bias=False), make_norm(h, cfg.norm), nn.GELU()])
         ds = cfg.dropout_scale
         self.blocks = nn.ModuleList([ConvBlock(h, k, d, p * ds, cfg.norm) for k, d, p in SCHEDULE[:cfg.blocks]])
-        layer = {"none": None, "lstm": lambda: BiLSTMLayer(h, cfg.tail_dim, .15 * ds),
-                 "attn": lambda: AttentionLayer(h, cfg.heads, .12 * ds)}[cfg.tail]
+        mk_attn = lambda: AttentionLayer(h, cfg.heads, .12 * ds, rope=cfg.rope, swiglu=cfg.swiglu)
+        layer = {"none": None, "lstm": lambda: BiLSTMLayer(h, cfg.tail_dim, .15 * ds), "attn": mk_attn}[cfg.tail]
         self.tail = nn.ModuleList([layer() for _ in range(cfg.tail_layers)] if layer else [])
-        self.head_proj = nn.ModuleList([nn.Conv1d(h, h, 1, bias=False), Norm(h, cfg.norm), nn.GELU(), nn.Dropout(.18 * ds)])
+        il_taps = tuple(int(k) for k in (cfg.interleave_attn or ()))
+        self.interleave_taps = set(il_taps)
+        self.interleave_layers = nn.ModuleDict({str(k): mk_attn() for k in il_taps}) if il_taps else None
+        self.head_proj = nn.ModuleList([nn.Conv1d(h, h, 1, bias=False), make_norm(h, cfg.norm), nn.GELU(), nn.Dropout(.18 * ds)])
         self.ctc_head = nn.Conv1d(h, cfg.num_classes, 1)
         self.pen_head = nn.Conv1d(h, 1, 1)
-        self.inter_head = nn.Conv1d(h, cfg.num_classes, 1) if cfg.inter_ctc else None
+
+        # Intermediate CTC / Self-Conditioned CTC (SC-CTC): keep exact single `inter_head` attr for v4 compat!
+        if isinstance(cfg.inter_ctc, (list, tuple)):
+            self.inter_taps = tuple(int(k) for k in cfg.inter_ctc if int(k) > 0)
+        elif cfg.inter_ctc:
+            self.inter_taps = (int(cfg.inter_ctc),)
+        else:
+            self.inter_taps = ()
+        if not cfg.sc_ctc and len(self.inter_taps) == 1:
+            self.inter_head = nn.Conv1d(h, cfg.num_classes, 1)
+            self.inter_heads = None
+            self.sc_projs = None
+        else:
+            self.inter_head = None
+            self.inter_heads = nn.ModuleDict({str(k): nn.Conv1d(h, cfg.num_classes, 1) for k in self.inter_taps}) if self.inter_taps else None
+            if cfg.sc_ctc and self.inter_taps:
+                projs = {}
+                for k in self.inter_taps:
+                    p = nn.Conv1d(cfg.num_classes, h, 1)
+                    nn.init.zeros_(p.weight); nn.init.zeros_(p.bias)
+                    projs[str(k)] = p
+                self.sc_projs = nn.ModuleDict(projs)
+            else:
+                self.sc_projs = None
 
     def forward(self, x, lengths=None, return_inter=False):
         """x (B, T, F) -> log_probs (B, (T+1)//2, classes), pen logits (B, (T+1)//2)[, middle log_probs]."""
@@ -201,11 +281,22 @@ class PenTopV4(nn.Module):
         s = self.stem
         h = keep(s[2](s[1](s[0](keep(x.transpose(1, 2), m)), m)), m)
         h = keep(s[5](s[4](s[3](h), m2)), m2)
-        inter = None
+        inters = []
         for i, b in enumerate(self.blocks, 1):
             h = b(h, m2)
-            if return_inter and i == self.cfg.inter_ctc:
-                inter = F.log_softmax(self.inter_head(h).transpose(1, 2).float(), -1)
+            if i in self.inter_taps:
+                if self.inter_head is not None:
+                    if return_inter:
+                        inters.append(F.log_softmax(self.inter_head(h).transpose(1, 2).float(), -1))
+                elif self.inter_heads is not None:
+                    lg = self.inter_heads[str(i)](h)
+                    if return_inter:
+                        inters.append(F.log_softmax(lg.transpose(1, 2).float(), -1))
+                    if self.sc_projs is not None:
+                        h = h + keep(self.sc_projs[str(i)](F.softmax(lg, dim=1)), m2)
+            if self.interleave_layers is not None and i in self.interleave_taps:
+                tm = None if m2 is None else m2[:, 0]
+                h = self.interleave_layers[str(i)](h.transpose(1, 2), tm).transpose(1, 2)
         if len(self.tail):
             t, tm = h.transpose(1, 2), None if m2 is None else m2[:, 0]
             for layer in self.tail:
@@ -215,7 +306,10 @@ class PenTopV4(nn.Module):
         h = p[3](p[2](p[1](p[0](h), m2)))
         lp = F.log_softmax(self.ctc_head(h).transpose(1, 2).float(), -1)
         pen = self.pen_head(h).squeeze(1).float()
-        return (lp, pen, inter) if return_inter else (lp, pen)
+        if not return_inter:
+            return lp, pen
+        inter_out = None if not inters else (inters[0] if len(inters) == 1 else inters)
+        return lp, pen, inter_out
 
 
 class ExportV4(nn.Module):

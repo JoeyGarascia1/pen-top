@@ -1,12 +1,14 @@
 /**
- * PenTop v4-Stereo 12-channel metric nib + height feature extractor.
+ * PenTop v4-Stereo (12-ch) & v5-Stereo (18-ch) metric nib + 3D barrel feature extractor.
  * Exact mirror of ml/features_stereo.py (verified by ml/test_stereo_parity.py).
  * All intermediate math runs in Float64 for bit-consistent Python <-> JS parity.
  */
 
 export const F_STEREO = 12;
+export const F_STEREO_V5 = 18;
 export const STEP_RATIO_STEREO = 0.16;
 export const MAX_STEPS_STEREO = 448;
+export const MAX_STEPS_STEREO_V5 = 640;
 const JUMP_CAP_H = 3.0;
 
 function pct(values, q) {
@@ -19,12 +21,9 @@ function pct(values, q) {
 
 const clip = (v, a, b) => Math.max(a, Math.min(b, v));
 
-/**
- * Extract (T, 12) Float32Array features from metric stereo nib arrays (xMm, yMm, zMm, zValid, tSec).
- */
-export function extractStereo12ch(
-  { x, y, z, zValid = null, t },
-  { zThreshMm = 1.0, stepRatio = STEP_RATIO_STEREO, maxSteps = MAX_STEPS_STEREO } = {}
+function extractStereoCore(
+  { x, y, z, zValid = null, t, dxPage = null, dyPage = null, dzPage = null, missMm = null },
+  { zThreshMm = 1.0, stepRatio = STEP_RATIO_STEREO, maxSteps = MAX_STEPS_STEREO, inFeatures = F_STEREO } = {}
 ) {
   const N = x.length;
   if (N < 4) return null;
@@ -70,6 +69,13 @@ export function extractStereo12ch(
   const rv = new Float64Array(n);
   const rt = new Float64Array(n);
 
+  const FDim = inFeatures >= F_STEREO_V5 ? F_STEREO_V5 : F_STEREO;
+  const hasD = FDim >= F_STEREO_V5 && dxPage && dyPage && dzPage;
+  const rdx = hasD ? new Float64Array(n) : null;
+  const rdy = hasD ? new Float64Array(n) : null;
+  const rdz = hasD ? new Float64Array(n) : null;
+  const rmiss = FDim >= F_STEREO_V5 ? new Float64Array(n) : null;
+
   let j = 0;
   for (let k = 0; k < n; k++) {
     const g = (k / (n - 1)) * tot;
@@ -82,6 +88,18 @@ export function extractStereo12ch(
     rzv[k] = zv[j] + (zv[j + 1] - zv[j]) * w;
     rv[k] = v[j] + (v[j + 1] - v[j]) * w;
     rt[k] = t[j] + (t[j + 1] - t[j]) * w;
+    if (hasD) {
+      let ix = dxPage[j] + (dxPage[j + 1] - dxPage[j]) * w;
+      let iy = dyPage[j] + (dyPage[j + 1] - dyPage[j]) * w;
+      let iz = dzPage[j] + (dzPage[j + 1] - dzPage[j]) * w;
+      const dn = Math.max(1e-6, Math.hypot(ix, iy, iz));
+      rdx[k] = ix / dn;
+      rdy[k] = iy / dn;
+      rdz[k] = iz / dn;
+    }
+    if (rmiss) {
+      rmiss[k] = missMm ? missMm[j] + (missMm[j + 1] - missMm[j]) * w : 0.5;
+    }
   }
 
   const D = (a, k) => (k > 0 ? a[k] - a[k - 1] : a[1] - a[0]);
@@ -90,10 +108,26 @@ export function extractStereo12ch(
   const medV = pos.length > 0 ? pct(pos, 0.5) : 1.0;
   const meanDt = Math.max(1e-4, (rt[n - 1] - rt[0]) / (n - 1));
 
-  const data = new Float32Array(n * F_STEREO);
+  let mdx = 0, mdy = 0, mdz = 0;
+  if (hasD) {
+    const vx = [], vy = [], vz = [];
+    for (let k = 0; k < n; k++) {
+      if (rzv[k] > 0.5) {
+        vx.push(rdx[k]);
+        vy.push(rdy[k]);
+        vz.push(rdz[k]);
+      }
+    }
+    const useValid = vx.length >= 8;
+    mdx = pct(useValid ? vx : rdx, 0.5);
+    mdy = pct(useValid ? vy : rdy, 0.5);
+    mdz = pct(useValid ? vz : rdz, 0.5);
+  }
+
+  const data = new Float32Array(n * FDim);
   let pc = 1, ps = 0;
   for (let k = 0; k < n; k++) {
-    const b = k * F_STEREO;
+    const b = k * FDim;
     const dx = D(rx, k);
     const dy = D(ry, k);
     const dz = D(rz, k);
@@ -125,18 +159,59 @@ export function extractStereo12ch(
       data[b + 10] = 0;
       data[b + 11] = 0.5;
     }
+
+    if (FDim >= F_STEREO_V5) {
+      if (hasD) {
+        data[b + 12] = clip(4 * (rdx[k] - mdx), -2.5, 2.5);
+        data[b + 13] = clip(4 * (rdy[k] - mdy), -2.5, 2.5);
+        data[b + 14] = clip(4 * (rdz[k] - mdz), -2.5, 2.5);
+        data[b + 15] = clip(10 * D(rdx, k), -2.5, 2.5);
+        data[b + 16] = clip(10 * D(rdy, k), -2.5, 2.5);
+      }
+      data[b + 17] = rzv[k] > 0.5 ? Math.exp(-clip(rmiss[k], 0, 20) / 2.0) : 0;
+    }
   }
 
-  return { data, steps: n, inFeatures: F_STEREO };
+  return { data, steps: n, inFeatures: FDim };
 }
 
-/** Unpack stride-5 Float32Array [xMm, yMm, zMm, tRelMs, flags] into 12-ch stereo features. */
-export function extractStereoFromPacked(packed, { zThreshMm = 1.0, maxSteps = MAX_STEPS_STEREO } = {}) {
-  const rawN = Math.floor(packed.length / 5);
+/** Extract (T, 12) Float32Array features for PenTop v4-Stereo. */
+export function extractStereo12ch(
+  { x, y, z, zValid = null, t },
+  { zThreshMm = 1.0, stepRatio = STEP_RATIO_STEREO, maxSteps = MAX_STEPS_STEREO } = {}
+) {
+  return extractStereoCore({ x, y, z, zValid, t }, { zThreshMm, stepRatio, maxSteps, inFeatures: F_STEREO });
+}
+
+/** Extract (T, 18) Float32Array features for PenTop v5-Stereo. */
+export function extractStereo18ch(
+  { x, y, z, zValid = null, t, dxPage = null, dyPage = null, dzPage = null, missMm = null },
+  { zThreshMm = 1.0, stepRatio = STEP_RATIO_STEREO, maxSteps = MAX_STEPS_STEREO_V5 } = {}
+) {
+  return extractStereoCore(
+    { x, y, z, zValid, t, dxPage, dyPage, dzPage, missMm },
+    { zThreshMm, stepRatio, maxSteps, inFeatures: F_STEREO_V5 }
+  );
+}
+
+/**
+ * Unpack packed stereo Float32Array into 12-ch (stride 5) or 18-ch (stride 9) stereo features.
+ * Stride 5: [xMm, yMm, zMm, tRelMs, flags]
+ * Stride 9: [xMm, yMm, zMm, tRelMs, flags, dxPage, dyPage, dzPage, missMm]
+ */
+export function extractStereoFromPacked(
+  packed,
+  { zThreshMm = 1.0, maxSteps = null, inFeatures = F_STEREO, stride = null } = {}
+) {
+  const FDim = inFeatures >= F_STEREO_V5 ? F_STEREO_V5 : F_STEREO;
+  const effStride = stride || (FDim >= F_STEREO_V5 ? 9 : 5);
+  const effMaxSteps = maxSteps || (FDim >= F_STEREO_V5 ? MAX_STEPS_STEREO_V5 : MAX_STEPS_STEREO);
+  const rawN = Math.floor(packed.length / effStride);
   if (rawN < 4) return null;
+
   const validIdx = [];
   for (let i = 0; i < rawN; i++) {
-    const b = i * 5;
+    const b = i * effStride;
     const flags = packed[b + 4];
     if ((flags & 2) === 0 && Number.isFinite(packed[b]) && Number.isFinite(packed[b + 1])) {
       validIdx.push(i);
@@ -150,24 +225,54 @@ export function extractStereoFromPacked(packed, { zThreshMm = 1.0, maxSteps = MA
   const z = new Float64Array(N);
   const zValid = new Float64Array(N);
   const t = new Float64Array(N);
-  const t0 = packed[validIdx[0] * 5 + 3] || 0;
+  const hasExt = effStride >= 9;
+  const dxPage = hasExt ? new Float64Array(N) : null;
+  const dyPage = hasExt ? new Float64Array(N) : null;
+  const dzPage = hasExt ? new Float64Array(N) : null;
+  const missMm = hasExt ? new Float64Array(N) : null;
+  let anyD = false;
 
+  const t0 = packed[validIdx[0] * effStride + 3] || 0;
   for (let i = 0; i < N; i++) {
-    const b = validIdx[i] * 5;
+    const b = validIdx[i] * effStride;
     const flags = packed[b + 4];
     x[i] = packed[b];
     y[i] = packed[b + 1];
     z[i] = packed[b + 2];
     t[i] = ((packed[b + 3] || 0) - t0) / 1000;
     zValid[i] = (flags & 4) !== 0 ? 1 : 0;
+    if (hasExt) {
+      const dx = packed[b + 5], dy = packed[b + 6], dz = packed[b + 7], mm = packed[b + 8];
+      if ((flags & 8) !== 0 && Number.isFinite(dx) && Number.isFinite(dy) && Number.isFinite(dz)) {
+        dxPage[i] = dx;
+        dyPage[i] = dy;
+        dzPage[i] = dz;
+        anyD = true;
+      } else {
+        dxPage[i] = 0;
+        dyPage[i] = 0;
+        dzPage[i] = -1;
+      }
+      missMm[i] = Number.isFinite(mm) ? mm : 0.5;
+    }
   }
-  const out = extractStereo12ch({ x, y, z, zValid, t }, { zThreshMm, maxSteps });
+
+  const out = extractStereoCore(
+    {
+      x, y, z, zValid, t,
+      dxPage: anyD ? dxPage : null,
+      dyPage: anyD ? dyPage : null,
+      dzPage: anyD ? dzPage : null,
+      missMm: hasExt ? missMm : null,
+    },
+    { zThreshMm, maxSteps: effMaxSteps, inFeatures: FDim }
+  );
   if (!out) return null;
   return {
     data: out.data,
     validSteps: out.steps,
     tensorSteps: out.steps,
     validOutT: Math.floor((out.steps + 1) / 2),
-    inFeatures: F_STEREO,
+    inFeatures: out.inFeatures,
   };
 }

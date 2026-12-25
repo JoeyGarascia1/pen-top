@@ -12,6 +12,7 @@ PenTop v2 Dataset Builder:
 Output: `ml/data/v2_dataset.pt`
 """
 import json
+import os
 import pickle
 import re
 import tarfile
@@ -33,8 +34,8 @@ OUT_PATH = DATA_DIR / "v2_dataset.pt"
 ALLOWED_CHARS = set(" abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'’`")
 
 
-def _clean_brush_drawing(sentence: str, drawing: np.ndarray, oh: np.ndarray):
-    """Returns (clean_phrase_draw, norm_phrase, word_list, char_list) for one BRUSH file."""
+def _clean_brush_drawing(sentence: str, drawing: np.ndarray, oh: np.ndarray, separate_upper: bool = True):
+    """Returns (clean_phrase_draw, norm_phrase, word_list, char_list, upper_char_list) for one BRUSH file."""
     if not isinstance(sentence, str) or len(sentence) < 2:
         return None
     drawing = np.asarray(drawing, dtype=np.float32)
@@ -45,6 +46,7 @@ def _clean_brush_drawing(sentence: str, drawing: np.ndarray, oh: np.ndarray):
     has_oh = oh is not None and np.asarray(oh).shape == (len(drawing), M)
     words_out = []
     chars_out = []
+    upper_chars_out = []
 
     if has_oh:
         oh_arr = np.asarray(oh)
@@ -73,11 +75,15 @@ def _clean_brush_drawing(sentence: str, drawing: np.ndarray, oh: np.ndarray):
                     words_out.append((w_norm, sub.astype(np.float16)))
 
         # Slice individual characters (preserving vertical position relative to BRUSH baseline=100!)
+        # Bug #5 fix: keep lowercase a-z/0-9/' strictly separate from uppercase A-Z for train writers
+        # so mid-word stitched letters never spike into capital letters!
         for ci, ch in enumerate(sentence):
-            c = ch.lower()
+            is_upper = len(ch) == 1 and ch.isupper() and ch.isascii()
+            c = ch if (separate_upper and is_upper) else ch.lower()
             if c in ("’", "`"):
                 c = "'"
-            if c not in CHAR_TO_IDX or c in (" ", "<blank>"):
+            c_check = c.lower()
+            if c_check not in CHAR_TO_IDX or c_check in (" ", "<blank>"):
                 continue
             idxs = np.nonzero(pt_has & (pt_ci == ci))[0]
             if len(idxs) >= 4:
@@ -88,12 +94,15 @@ def _clean_brush_drawing(sentence: str, drawing: np.ndarray, oh: np.ndarray):
                 sub[-1, 2] = 1.0
                 if (sub[:, 0].max() - sub[:, 0].min()) >= 1.5 or (sub[:, 1].max() - sub[:, 1].min()) >= 4.0:
                     sub[:, 0] -= sub[:, 0].min()
-                    chars_out.append((c, sub.astype(np.float16)))
+                    if separate_upper and is_upper:
+                        upper_chars_out.append((c, sub.astype(np.float16)))
+                    else:
+                        chars_out.append((c, sub.astype(np.float16)))
 
         # 2. Build clean full phrase (drop disallowed punctuation points cleanly)
         allowed_idx = {i for i, ch in enumerate(sentence) if ch in ALLOWED_CHARS}
         if len(allowed_idx) / max(1, M) < 0.70:
-            return None, None, words_out, chars_out
+            return None, None, words_out, chars_out, upper_chars_out
         keep = np.ones(len(drawing), dtype=bool)
         for i in range(len(drawing)):
             if pt_has[i] and int(pt_ci[i]) not in allowed_idx:
@@ -101,7 +110,7 @@ def _clean_brush_drawing(sentence: str, drawing: np.ndarray, oh: np.ndarray):
         cleaned_str = "".join(ch if ch in ALLOWED_CHARS else " " for ch in sentence)
         kept_indices = np.nonzero(keep)[0]
         if len(kept_indices) < 12:
-            return None, None, words_out, chars_out
+            return None, None, words_out, chars_out, upper_chars_out
         phrase_draw = drawing[kept_indices].copy()
         for k in range(len(kept_indices) - 1):
             if kept_indices[k + 1] > kept_indices[k] + 1:
@@ -114,11 +123,11 @@ def _clean_brush_drawing(sentence: str, drawing: np.ndarray, oh: np.ndarray):
 
     norm_phrase = normalize_target_text(cleaned_str)
     if len(norm_phrase) < 2 or len(norm_phrase) > 38:
-        return None, None, words_out, chars_out
+        return None, None, words_out, chars_out, upper_chars_out
     if (phrase_draw[:, 0].max() - phrase_draw[:, 0].min()) < 10.0 or (phrase_draw[:, 1].max() - phrase_draw[:, 1].min()) < 6.0:
-        return None, None, words_out, chars_out
+        return None, None, words_out, chars_out, upper_chars_out
 
-    return phrase_draw.astype(np.float16), norm_phrase, words_out, chars_out
+    return phrase_draw.astype(np.float16), norm_phrase, words_out, chars_out, upper_chars_out
 
 
 def _parse_iam_line_xml(xml_path: Path):
@@ -228,11 +237,23 @@ def main():
     )
     print(f"Building PenTop v2 dataset from {len(writers)} BRUSH writers ...")
 
+    # Preserve sealed val splits (writers 150..169) verbatim if v2_dataset.pt already exists!
+    existing_val = None
+    if OUT_PATH.exists():
+        prev = torch.load(OUT_PATH, weights_only=False)
+        existing_val = {
+            "val_phrases": prev["val_phrases"],
+            "val_words_by_writer": prev["val_words_by_writer"],
+            "val_chars_by_writer": prev["val_chars_by_writer"],
+        }
+        del prev
+
     train_phrases = []
     val_phrases = []
     train_words_by_writer: dict[int, list] = {}
     val_words_by_writer: dict[int, list] = {}
     train_chars_by_writer: dict[int, dict[str, list]] = {}
+    train_upper_chars_by_writer: dict[int, dict[str, list]] = {}
     val_chars_by_writer: dict[int, dict[str, list]] = {}
 
     MAX_CHARS_PER_KEY = 20  # Cap per (writer, char) to keep RAM/disk compact while preserving rich variety
@@ -240,8 +261,11 @@ def main():
     for wdir in writers:
         wid = int(wdir.name)
         is_val = wid >= 150
+        if is_val and existing_val is not None:
+            continue
         w_words = val_words_by_writer.setdefault(wid, []) if is_val else train_words_by_writer.setdefault(wid, [])
         w_chars = val_chars_by_writer.setdefault(wid, {}) if is_val else train_chars_by_writer.setdefault(wid, {})
+        w_uppers = None if is_val else train_upper_chars_by_writer.setdefault(wid, {})
 
         for f in sorted(wdir.iterdir()):
             if not f.is_file() or not f.name.isdigit():  # "_inter" files are 5x-scale copies of the same drawings
@@ -252,10 +276,10 @@ def main():
                 sent = obj[0]
                 draw = obj[1]
                 oh = obj[2] if len(obj) > 2 else None
-                res = _clean_brush_drawing(sent, draw, oh)
+                res = _clean_brush_drawing(sent, draw, oh, separate_upper=(not is_val))
                 if res is None:
                     continue
-                p_draw, p_text, words, chars = res
+                p_draw, p_text, words, chars, uppers = res
                 if p_draw is not None and p_text is not None:
                     if is_val:
                         val_phrases.append((wid, p_text, p_draw))
@@ -267,8 +291,18 @@ def main():
                     bucket = w_chars.setdefault(ch, [])
                     if len(bucket) < MAX_CHARS_PER_KEY:
                         bucket.append(c_draw)
+                if w_uppers is not None:
+                    for ch, c_draw in uppers:
+                        bucket = w_uppers.setdefault(ch, [])
+                        if len(bucket) < MAX_CHARS_PER_KEY:
+                            bucket.append(c_draw)
             except Exception:
                 continue
+
+    if existing_val is not None:
+        val_phrases = existing_val["val_phrases"]
+        val_words_by_writer = existing_val["val_words_by_writer"]
+        val_chars_by_writer = existing_val["val_chars_by_writer"]
 
     iam_train, iam_val = try_load_iamondb()
 
@@ -278,12 +312,14 @@ def main():
 
     tot_tr_words = sum(len(v) for v in train_words_by_writer.values())
     tot_tr_chars = sum(len(b) for d in train_chars_by_writer.values() for b in d.values())
+    tot_tr_uppers = sum(len(b) for d in train_upper_chars_by_writer.values() for b in d.values())
     print(
         f"BRUSH ready: train_phrases={len(train_phrases)}, val_phrases={len(val_phrases)} | "
-        f"sliced_train_words={tot_tr_words:,} | sliced_train_chars={tot_tr_chars:,} | "
-        f"IAM train={len(iam_train)}, val={len(iam_val)}"
+        f"sliced_train_words={tot_tr_words:,} | sliced_train_lower_chars={tot_tr_chars:,} | "
+        f"sliced_train_upper_chars={tot_tr_uppers:,} | IAM train={len(iam_train)}, val={len(iam_val)}"
     )
 
+    tmp_out = str(OUT_PATH) + ".tmp"
     torch.save(
         {
             "train_phrases": train_phrases,
@@ -293,11 +329,13 @@ def main():
             "train_words_by_writer": train_words_by_writer,
             "val_words_by_writer": val_words_by_writer,
             "train_chars_by_writer": train_chars_by_writer,
+            "train_upper_chars_by_writer": train_upper_chars_by_writer,
             "val_chars_by_writer": val_chars_by_writer,
             "common_words": common_words,
         },
-        OUT_PATH,
+        tmp_out,
     )
+    os.replace(tmp_out, OUT_PATH)
     print(f"Saved v2 dataset cache -> {OUT_PATH} ({OUT_PATH.stat().st_size / (1024 * 1024):.1f} MB)")
 
 

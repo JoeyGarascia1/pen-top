@@ -22,62 +22,67 @@ import { StereoCalibrator, StereoReconstructor, makeIntrinsics } from './stereo-
 const THEME_STORAGE_KEY = 'penTop_theme_v1';
 const API_HEADERS = { 'X-PenTop-Client': '1' };
 
+// Curated 50-Prompt Personal Fine-Tuning Deck (40 Train + 10 Sealed Eval, 20-34 chars/line)
+// Covers 100% a-z, 100% digits 0-9, contractions, all 12 common double letters & handwriting confusion pairs.
+const PERSONAL_FT_TRAIN_COUNT = 40;
 const PERSONAL_FT_PROMPTS = [
-  'i want to run with you',
-  'you are not cool',
-  'run up the hill',
-  'the quick brown fox',
-  'jumps over the lazy dog',
-  'pack my box with five',
-  'dozen liquor jugs',
-  'track only the top',
-  'never the paper',
-  'bright vixens jump',
-  'dozy fowl quack',
-  'how vexingly quick',
-  'daft zebras jump',
-  'we can build this fast',
-  'let me write a note',
-  'where did my pen go',
-  'this science project works',
-  'keep the notebook tilted',
-  'morning coffee tastes great',
-  'seven wizards quickly mixed',
-  'blue sky over quiet hills',
-  'she sells sea shells',
-  'just keep writing naturally',
-  'don\'t stop moving the pen',
-  'every letter has a rhythm',
-  'small strokes matter most',
-  'finger movement pivots top',
-  'arm motion shifts across',
-  'my cat watches the screen',
-  'rain falls on the roof',
-  'turn left at the corner',
-  'zero one two three four',
-  'five six seven eight nine',
-  'check the battery level',
-  'open the window please',
-  'light breeze through trees',
-  'music plays in the room',
-  'almost done with testing',
-  'great job training locally',
-  'ready for real sentences',
-  'two cameras see in depth',
-  'stereo vision beats flat glass',
-  'hold the pen like normal',
-  'write across the lined page',
-  'lift between each crisp word',
-  'quiet labs make clean data',
-  'friday night code sprint',
-  'sharp angles give clear lines',
-  'fresh ink dries very fast',
-  'north wind blows cold air',
-  'five bright stars shine high',
-  'my desk lamp lights the cap',
-  'steady hands draw clean curves',
-  'pack fifty clips for tuning',
-  'final sentence on the sheet',
+  // 1-10: Everyday high-frequency English & core bigrams/trigrams
+  'the weather is really nice today',
+  'we should meet at the coffee shop',
+  'please send me the updated notes',
+  'their plan worked better than ours',
+  'everything looks clear on the page',
+  'this morning felt quiet and calm',
+  'could you check the main schedule',
+  'another bright idea came through',
+  'nothing beats a good warm dinner',
+  'she finished writing the summary',
+  // 11-15: Contractions & apostrophes
+  "don't forget to lock the front door",
+  "it's already past seven o'clock",
+  "we're going out if it doesn't rain",
+  "i'll call you back when i'm free",
+  "that's why they can't join us yet",
+  // 16-25: Confusion minimal pairs (rn/m, cl/d, u/v/n/w, a/o/e/c, i/l/t, g/y/q/p, h/b/k)
+  'warm morning light hit the barn',
+  'clean dark clouds drift past cold',
+  'never under a vivid evening view',
+  'ocean waves roll over cool sand',
+  'little silver bells still chime',
+  'gray fog clings to rocky peaks',
+  'quick purple flags snap boldly',
+  'both knobs turn back smoothly',
+  'fresh craft paper folds flatly',
+  'sixty hazy jokes vex lazy judges',
+  // 26-31: Double letters (ee, ll, tt, ss, oo, nn, rr, mm, pp, ff, dd, cc)
+  'coffee cups clutter wooden tables',
+  'running errands takes full effort',
+  'sweet apples dropped off the tree',
+  'hammer nails into sturdy boards',
+  'success needs steady focus daily',
+  'soccer balls bounced across grass',
+  // 32-36: Digits 0-9 in natural real-world context
+  'room 402 opens at 8 30 am sharp',
+  'flight 1975 leaves gate 6 soon',
+  'order 3849 cost 25 dollars total',
+  'call 867 5309 before 12 45 pm',
+  'version 2026 fixed 14 small bugs',
+  // 37-40: Short lines & rare-letter density (j, k, q, v, x, z)
+  'just pick five boxes',
+  'zero extra quiz questions',
+  'jazz rhythm moves quickly',
+  'fix the broken valve next',
+  // 41-50: Dedicated Sealed Personal Eval Set (held out automatically by ml/finetune_personal.py!)
+  'the train arrives in ten minutes',
+  'my notebook sits flat on the desk',
+  "we won't need extra time tonight",
+  'green leaves cover the narrow path',
+  'bring three pens and some paper',
+  'a gentle breeze blew across town',
+  'check page 48 for chapter 9 notes',
+  "it's hard to read messy scribbles",
+  'six quick foxes jumped the fence',
+  'pack 120 boxes before 7 35 pm',
 ];
 
 const $ = (id) => document.getElementById(id);
@@ -121,6 +126,9 @@ class PenTopStudioApp {
     this.stereoMeasuredFps = 0;
     this.stereoLastTelMs = 0;
     this.stereoLastTrack = null;
+    this.lastStereoCam1Sample = null;
+    this.lastStereoCam2Sample = null;
+    this.lastStereoMissMm = null;
     this.stereoRecCam1 = [];
     this.stereoRecCam2 = [];
     this.stereoHdCanvas = document.createElement('canvas');
@@ -396,13 +404,15 @@ class PenTopStudioApp {
         ? `${(this.neuralRecognizer.lexiconSize / 1000).toFixed(1)}k words + char 5-gram`
         : 'greedy';
       const featTag =
-        m.inFeatures === 12 && m.version === 'v4-stereo'
-          ? '12ch stereo v4'
-          : m.inFeatures >= 19
-            ? '19ch live v4'
-            : m.inFeatures >= 11
-              ? '11ch shaft'
-              : '8ch';
+        m.inFeatures === 18 && String(m.version || '').includes('stereo')
+          ? '18ch stereo v5'
+          : m.inFeatures === 12 && String(m.version || '').includes('stereo')
+            ? '12ch stereo v4'
+            : m.inFeatures >= 19
+              ? '19ch live v4'
+              : m.inFeatures >= 11
+                ? '11ch shaft'
+                : '8ch';
       const mtTag = this.neuralRecognizer.crossOriginIsolated
         ? `${this.neuralRecognizer.threads}T MT-WASM`
         : 'WASM';
@@ -922,7 +932,8 @@ class PenTopStudioApp {
     $('btnFtNextPrompt')?.addEventListener('click', () => {
       this.ftPromptIdx = (this.ftPromptIdx + 1) % PERSONAL_FT_PROMPTS.length;
       $('inpFtPrompt').value = PERSONAL_FT_PROMPTS[this.ftPromptIdx];
-      $('ftPromptIndex').textContent = `Prompt ${this.ftPromptIdx + 1} / ${PERSONAL_FT_PROMPTS.length}`;
+      const tag = this.ftPromptIdx >= PERSONAL_FT_TRAIN_COUNT ? ' · Sealed Eval' : ' · Train';
+      $('ftPromptIndex').textContent = `Prompt ${this.ftPromptIdx + 1} / ${PERSONAL_FT_PROMPTS.length}${tag}`;
     });
     $('btnFtSaveSample')?.addEventListener('click', () => this.savePersonalTrainingSample());
 
@@ -1697,8 +1708,15 @@ class PenTopStudioApp {
 
       if (hasNewVideoFrame) {
         const hdSampler = this.getActiveHdSampler();
+        let cam1Opts = undefined;
+        if (this.source === 'webcam' && this.stereoEnabled && this.stereoCalibModel && this.directHd.active) {
+          const epipolarPrior = this.lastStereoCam2Sample?.valid
+            ? this.stereoReconstructor.getEpipolarPrior(1, this.lastStereoCam2Sample, this.vision.config.blindfoldRatio)
+            : null;
+          cam1Opts = { epipolarPrior, stereoMissMm: this.lastStereoMissMm };
+        }
         const track = this.directHd.active
-          ? this.directHd.trackFrame(timestampMs, this.vision.config.blindfoldRatio, hdSampler, this.procW, this.procH)
+          ? this.directHd.trackFrame(timestampMs, this.vision.config.blindfoldRatio, hdSampler, this.procW, this.procH, cam1Opts)
           : this.vision.processFrame(imageData, timestampMs, hdSampler);
 
         if (track.calibrating) {
@@ -2293,6 +2311,14 @@ class PenTopStudioApp {
           pt.yMm = Number(p.yMm.toFixed(3));
           pt.zMm = Number((p.zMm ?? 0).toFixed(3));
           pt.zValid = Boolean(p.zValid);
+          if (Number.isFinite(p.dxPage) && Number.isFinite(p.dyPage) && Number.isFinite(p.dzPage)) {
+            pt.dxPage = Number(p.dxPage.toFixed(4));
+            pt.dyPage = Number(p.dyPage.toFixed(4));
+            pt.dzPage = Number(p.dzPage.toFixed(4));
+          }
+          if (Number.isFinite(p.missMm)) {
+            pt.missMm = Number(p.missMm.toFixed(3));
+          }
         }
         return pt;
       });
@@ -2361,7 +2387,8 @@ class PenTopStudioApp {
       // Advance prompt & clear sheet for super smooth rapid capture!
       this.ftPromptIdx = (this.ftPromptIdx + 1) % PERSONAL_FT_PROMPTS.length;
       $('inpFtPrompt').value = PERSONAL_FT_PROMPTS[this.ftPromptIdx];
-      $('ftPromptIndex').textContent = `Prompt ${this.ftPromptIdx + 1} / ${PERSONAL_FT_PROMPTS.length}`;
+      const tag = this.ftPromptIdx >= PERSONAL_FT_TRAIN_COUNT ? ' · Sealed Eval' : ' · Train';
+      $('ftPromptIndex').textContent = `Prompt ${this.ftPromptIdx + 1} / ${PERSONAL_FT_PROMPTS.length}${tag}`;
       this.clearPassage();
     } catch (err) {
       this.showToast(`Could not save sample: ${err.message}`);
@@ -2589,6 +2616,9 @@ class PenTopStudioApp {
     this.stereoFpsTimestamps = [];
     this.stereoMeasuredFps = 0;
     this.stereoLastTrack = null;
+    this.lastStereoCam1Sample = null;
+    this.lastStereoCam2Sample = null;
+    this.lastStereoMissMm = null;
     if (this.stereoStream) {
       this.stereoStream.getTracks().forEach((t) => t.stop());
       this.stereoStream = null;
@@ -2671,6 +2701,7 @@ class PenTopStudioApp {
         }
       : { t: sharedMs, x: 0, y: 0, ux: 0, uy: 1, valid: false, confidence: 0 };
 
+    this.lastStereoCam1Sample = s1;
     this.stereoReconstructor.pushCam1(s1);
     if (this.stereoCalib.capturing) {
       const keys = ['wave1', 'pivot1', 'horiz1', 'vert1'];
@@ -2690,8 +2721,15 @@ class PenTopStudioApp {
         const procW = 384;
         const procH = Math.max(120, Math.round((384 / (hdW / hdH)) / 2) * 2);
 
+        let cam2Opts = undefined;
+        if (this.stereoCalibModel && this.stereoTracker.active) {
+          const epipolarPrior = this.lastStereoCam1Sample?.valid
+            ? this.stereoReconstructor.getEpipolarPrior(2, this.lastStereoCam1Sample, this.stereoBlindfoldRatio)
+            : null;
+          cam2Opts = { epipolarPrior, stereoMissMm: this.lastStereoMissMm };
+        }
         const track2 = this.stereoTracker.active
-          ? this.stereoTracker.trackFrame(sharedMs, this.stereoBlindfoldRatio, (req) => this.sampleStereoHdPatch(req), procW, procH)
+          ? this.stereoTracker.trackFrame(sharedMs, this.stereoBlindfoldRatio, (req) => this.sampleStereoHdPatch(req), procW, procH, cam2Opts)
           : { detected: false, targetLocked: false, confidence: 0, paperPixelsInspected: 0 };
         this.stereoLastTrack = track2;
 
@@ -2708,6 +2746,7 @@ class PenTopStudioApp {
               }
             : { t: sharedMs, x: 0, y: 0, ux: 0, uy: 1, valid: false, confidence: 0 };
 
+          this.lastStereoCam2Sample = s2;
           this.stereoReconstructor.pushCam2(s2);
           if (this.stereoCalib.capturing) {
             const keys = ['wave2', 'pivot2', 'horiz2', 'vert2'];
@@ -2720,6 +2759,7 @@ class PenTopStudioApp {
           if (this.stereoCalibModel) {
             const s3d = this.stereoReconstructor.reconstructLatest();
             if (s3d) {
+              this.lastStereoMissMm = s3d.valid && Number.isFinite(s3d.missMm) ? s3d.missMm : null;
               this.kinematics.ingestStereoSample(s3d);
               if (this.kinematics.recording) {
                 this.updateActionButtons();

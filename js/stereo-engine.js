@@ -261,67 +261,223 @@ export function projectPoint(cam, pCam) {
   return [cam.cx + cam.f * (pCam[0] / pCam[2]), cam.cy + cam.f * (pCam[1] / pCam[2])];
 }
 
-// ─── Asynchronous Stream Resampling (4-Point Non-Uniform Catmull-Rom) ───────
+// ─── Rolling-Shutter Helpers & Asynchronous Stream Resampling ───────────────
+
+export const DEFAULT_TREAD1_MS = 18.0;
+export const DEFAULT_TREAD2_MS = 8.0;
+export const MAX_TREAD_MS = 30.0;
+
+export function clampTReadMs(v) {
+  return Math.max(-MAX_TREAD_MS, Math.min(MAX_TREAD_MS, Number.isFinite(v) ? v : 0));
+}
+
+/** Compensate per-row CMOS rolling-shutter cap exposure timestamp. */
+export function rowCapTimestamp(tFrame, y, imgH, tReadMs = 0) {
+  if (!tReadMs || !(imgH > 0)) return tFrame;
+  return tFrame + tReadMs * (y / imgH - 0.5);
+}
 
 /**
- * Resample a time-ordered stream `[{ t, x, y, ux, uy, valid, confidence }]` at `tTarget`
- * using 4-point non-uniform Hermite/Catmull-Rom cubic interpolation (handles jittery rVFC dt!).
+ * Compensate intra-frame CMOS rolling-shutter barrel tilt shear from cap pixel velocity (vx, vy) [px/s]:
+ *   alpha = (tReadMs / 1000) / H
+ *   uTrue = normalize(ux - alpha * uy * vx, uy - alpha * uy * vy)
  */
-export function resampleStreamAt(buf, tTarget, maxGapMs = 120) {
+export function deskewBarrelAxis(ux, uy, vx, vy, imgH, tReadMs = 0) {
+  if (!tReadMs || !(imgH > 0) || !Number.isFinite(vx) || !Number.isFinite(vy)) {
+    return [ux, uy];
+  }
+  const cvx = Math.max(-4000, Math.min(4000, vx));
+  const cvy = Math.max(-4000, Math.min(4000, vy));
+  const alpha = (tReadMs / 1000) / imgH;
+  const sx = Math.max(-0.35, Math.min(0.35, alpha * cvx));
+  const sy = Math.max(-0.35, Math.min(0.35, alpha * cvy));
+  const dx = ux - uy * sx;
+  const dy = uy - uy * sy;
+  const dm = Math.hypot(dx, dy);
+  return dm > 1e-6 ? [dx / dm, dy / dm] : [ux, uy];
+}
+
+/**
+ * Resample a time-ordered stream `[{ t, x, y, ux, uy, valid, confidence }]` at physical time `tTarget`
+ * using 4-point non-uniform Hermite/Catmull-Rom cubic interpolation (handles jittery rVFC dt!).
+ * When `rsOpts = { tReadMs, imgH }` has non-zero `tReadMs`, applies per-row cap timestamping and
+ * 3-line intra-frame barrel tilt de-skew from Hermite cap velocity.
+ */
+export function resampleStreamAt(buf, tTarget, maxGapMs = 120, rsOpts = null) {
   const n = buf.length;
   if (n < 2) return null;
-  if (tTarget < buf[0].t || tTarget > buf[n - 1].t) return null;
+  const tReadMs = rsOpts && Number.isFinite(rsOpts.tReadMs) ? rsOpts.tReadMs : 0;
+  const imgH = rsOpts && rsOpts.imgH > 0 ? rsOpts.imgH : 720;
+  const useRS = Math.abs(tReadMs) > 1e-6;
+  const tOf = (s) => (useRS && s.valid ? s.t + tReadMs * (s.y / imgH - 0.5) : s.t);
 
-  // Binary search for largest index i with buf[i].t <= tTarget
+  const tFirst = tOf(buf[0]);
+  const tLast = tOf(buf[n - 1]);
+  if (tTarget < tFirst - 1e-3 || tTarget > tLast + 1e-3) return null;
+
+  // Binary search for largest index i with tOf(buf[i]) <= tTarget
   let lo = 0, hi = n - 2;
   while (lo <= hi) {
     const mid = (lo + hi) >> 1;
-    if (buf[mid].t <= tTarget) {
-      if (buf[mid + 1].t >= tTarget) { lo = mid; break; }
+    if (tOf(buf[mid]) <= tTarget) {
+      if (tOf(buf[mid + 1]) >= tTarget) { lo = mid; break; }
       lo = mid + 1;
     } else {
       hi = mid - 1;
     }
   }
-  const i = Math.max(0, Math.min(n - 2, lo));
+  let i = Math.max(0, Math.min(n - 2, lo));
+  // Guard against tiny local non-monotonicity from invalid/row jumps
+  while (i > 0 && tOf(buf[i]) > tTarget) i--;
+  while (i < n - 2 && tOf(buf[i + 1]) < tTarget) i++;
+
   const p1 = buf[i], p2 = buf[i + 1];
+  const t1 = tOf(p1), t2 = tOf(p2);
+
+  // Exact-endpoint handling so an adjacent invalid frame doesn't drop a valid sample at tTarget == t1 or t2
+  if (p1.valid && Math.abs(tTarget - t1) <= 1e-3) {
+    let vx = 0, vy = 0;
+    if (useRS) {
+      const pPrev = i > 0 && buf[i - 1].valid ? buf[i - 1] : null;
+      const pNext = p2.valid ? p2 : null;
+      if (pPrev && pNext) {
+        const dtS = (tOf(pNext) - tOf(pPrev)) / 1000;
+        if (dtS > 1e-4 && dtS <= (2 * maxGapMs) / 1000) {
+          vx = (pNext.x - pPrev.x) / dtS;
+          vy = (pNext.y - pPrev.y) / dtS;
+        }
+      } else if (pPrev) {
+        const dtS = (t1 - tOf(pPrev)) / 1000;
+        if (dtS > 1e-4 && dtS <= maxGapMs / 1000) {
+          vx = (p1.x - pPrev.x) / dtS;
+          vy = (p1.y - pPrev.y) / dtS;
+        }
+      } else if (pNext) {
+        const dtS = (t2 - t1) / 1000;
+        if (dtS > 1e-4 && dtS <= maxGapMs / 1000) {
+          vx = (pNext.x - p1.x) / dtS;
+          vy = (pNext.y - p1.y) / dtS;
+        }
+      }
+    }
+    const [ux, uy] = useRS ? deskewBarrelAxis(p1.ux, p1.uy, vx, vy, imgH, tReadMs) : [p1.ux, p1.uy];
+    return { t: tTarget, x: p1.x, y: p1.y, ux, uy, vx, vy, valid: true, confidence: p1.confidence ?? 100 };
+  }
+  if (p2.valid && Math.abs(tTarget - t2) <= 1e-3) {
+    let vx = 0, vy = 0;
+    if (useRS) {
+      const pPrev = p1.valid ? p1 : null;
+      const pNext = i + 2 < n && buf[i + 2].valid ? buf[i + 2] : null;
+      if (pPrev && pNext) {
+        const dtS = (tOf(pNext) - tOf(pPrev)) / 1000;
+        if (dtS > 1e-4 && dtS <= (2 * maxGapMs) / 1000) {
+          vx = (pNext.x - pPrev.x) / dtS;
+          vy = (pNext.y - pPrev.y) / dtS;
+        }
+      } else if (pPrev) {
+        const dtS = (t2 - t1) / 1000;
+        if (dtS > 1e-4 && dtS <= maxGapMs / 1000) {
+          vx = (p2.x - pPrev.x) / dtS;
+          vy = (p2.y - pPrev.y) / dtS;
+        }
+      } else if (pNext) {
+        const dtS = (tOf(pNext) - t2) / 1000;
+        if (dtS > 1e-4 && dtS <= maxGapMs / 1000) {
+          vx = (pNext.x - p2.x) / dtS;
+          vy = (pNext.y - p2.y) / dtS;
+        }
+      }
+    }
+    const [ux, uy] = useRS ? deskewBarrelAxis(p2.ux, p2.uy, vx, vy, imgH, tReadMs) : [p2.ux, p2.uy];
+    return { t: tTarget, x: p2.x, y: p2.y, ux, uy, vx, vy, valid: true, confidence: p2.confidence ?? 100 };
+  }
+
   if (!p1.valid || !p2.valid) return null;
-  const dt12 = p2.t - p1.t;
+  const dt12 = t2 - t1;
   if (dt12 <= 1e-6 || dt12 > maxGapMs) return null;
 
-  const s = Math.max(0, Math.min(1, (tTarget - p1.t) / dt12));
+  const s = Math.max(0, Math.min(1, (tTarget - t1) / dt12));
 
   // Check if outer stencil points p0 and p3 are valid and contiguous for cubic interpolation
   const p0 = i > 0 ? buf[i - 1] : null;
   const p3 = i + 2 < n ? buf[i + 2] : null;
+  const t0 = p0 && p0.valid ? tOf(p0) : 0;
+  const t3 = p3 && p3.valid ? tOf(p3) : 0;
   const hasCubic =
-    p0 && p0.valid && p1.t - p0.t > 1e-6 && p1.t - p0.t <= maxGapMs &&
-    p3 && p3.valid && p3.t - p2.t > 1e-6 && p3.t - p2.t <= maxGapMs;
+    p0 && p0.valid && t1 - t0 > 1e-6 && t1 - t0 <= maxGapMs &&
+    p3 && p3.valid && t3 - t2 > 1e-6 && t3 - t2 <= maxGapMs;
+
+  const s2 = s * s, s3 = s2 * s;
+  const h00 = 2 * s3 - 3 * s2 + 1;
+  const h10 = s3 - 2 * s2 + s;
+  const h01 = -2 * s3 + 3 * s2;
+  const h11 = s3 - s2;
 
   const interpField = (key) => {
     const v1 = p1[key], v2 = p2[key];
     if (!hasCubic) return v1 + (v2 - v1) * s;
     const v0 = p0[key], v3 = p3[key];
-    const m1 = ((v2 - v0) / (p2.t - p0.t)) * dt12;
-    const m2 = ((v3 - v1) / (p3.t - p1.t)) * dt12;
-    const s2 = s * s, s3 = s2 * s;
-    const h00 = 2 * s3 - 3 * s2 + 1;
-    const h10 = s3 - 2 * s2 + s;
-    const h01 = -2 * s3 + 3 * s2;
-    const h11 = s3 - s2;
+    const m1 = ((v2 - v0) / (t2 - t0)) * dt12;
+    const m2 = ((v3 - v1) / (t3 - t1)) * dt12;
     return h00 * v1 + h10 * m1 + h01 * v2 + h11 * m2;
+  };
+
+  const interpDerivSec = (key) => {
+    const v1 = p1[key], v2 = p2[key];
+    const dt12Sec = dt12 / 1000;
+    if (!hasCubic) return (v2 - v1) / dt12Sec;
+    const v0 = p0[key], v3 = p3[key];
+    const m1 = ((v2 - v0) / (t2 - t0)) * dt12;
+    const m2 = ((v3 - v1) / (t3 - t1)) * dt12;
+    const dh00 = 6 * s2 - 6 * s;
+    const dh10 = 3 * s2 - 4 * s + 1;
+    const dh01 = -6 * s2 + 6 * s;
+    const dh11 = 3 * s2 - 2 * s;
+    return (dh00 * v1 + dh10 * m1 + dh01 * v2 + dh11 * m2) / dt12Sec;
   };
 
   const x = interpField('x');
   const y = interpField('y');
+  const vx = useRS ? interpDerivSec('x') : 0;
+  const vy = useRS ? interpDerivSec('y') : 0;
   let ux = interpField('ux');
   let uy = interpField('uy');
   const um = Math.hypot(ux, uy) || 1;
   ux /= um;
   uy /= um;
 
+  if (useRS) {
+    [ux, uy] = deskewBarrelAxis(ux, uy, vx, vy, imgH, tReadMs);
+  }
+
   const confidence = Math.min(p1.confidence ?? 100, p2.confidence ?? 100);
-  return { t: tTarget, x, y, ux, uy, valid: true, confidence };
+  return { t: tTarget, x, y, ux, uy, vx, vy, valid: true, confidence };
+}
+
+/**
+ * Compute exact 3x3 Fundamental matrix F mapping Cam 1 pixels -> Cam 2 epipolar lines:
+ *   p2^T * F * p1 = 0, where F = K2^{-T} * [t]_x * R * K1^{-1}.
+ */
+export function computeFundamentalMatrix(calib) {
+  if (!calib || !calib.cam1 || !calib.cam2 || !calib.R || !calib.t) return null;
+  const { cam1, cam2, R, t } = calib;
+  const tx = [
+    [0, -t[2], t[1]],
+    [t[2], 0, -t[0]],
+    [-t[1], t[0], 0],
+  ];
+  const E = mul3x3(tx, R);
+  const K1inv = [
+    [1 / cam1.f, 0, -cam1.cx / cam1.f],
+    [0, 1 / cam1.f, -cam1.cy / cam1.f],
+    [0, 0, 1],
+  ];
+  const K2invT = [
+    [1 / cam2.f, 0, 0],
+    [0, 1 / cam2.f, 0],
+    [-cam2.cx / cam2.f, -cam2.cy / cam2.f, 1],
+  ];
+  return mul3x3(K2invT, mul3x3(E, K1inv));
 }
 
 // ─── Core 3D Triangulation Primitives ───────────────────────────────────────
@@ -522,27 +678,49 @@ function tangentBasis(tHat) {
 // ─── StereoCalibrator (12-Second Zero-Checkerboard 3-Step Wizard) ───────────
 
 export class StereoCalibrator {
-  constructor({ cam1 = makeIntrinsics(1280, 720, 0.785), cam2 = makeIntrinsics(1280, 720, 0.701), penLengthMm = 140 } = {}) {
+  constructor({
+    cam1 = makeIntrinsics(1280, 720, 0.785),
+    cam2 = makeIntrinsics(1280, 720, 0.701),
+    penLengthMm = 140,
+    tRead1Ms = DEFAULT_TREAD1_MS,
+    tRead2Ms = DEFAULT_TREAD2_MS,
+  } = {}) {
     this.cam1 = { ...cam1 };
     this.cam2 = { ...cam2 };
     this.penLengthMm = penLengthMm;
-    this.extrinsics = null; // { R, t, dt0Ms, du2Px, azimuthDeg, reprojPx, inlierRatio, volumeRatio }
+    this.defaultTRead1Ms = clampTReadMs(tRead1Ms);
+    this.defaultTRead2Ms = clampTReadMs(tRead2Ms);
+    this.extrinsics = null; // { R, t, dt0Ms, du2Px, tRead1Ms, tRead2Ms, azimuthDeg, reprojPx, inlierRatio, volumeRatio }
     this.penScale = null;   // { Lu, scaleMm, pivotRmsMm, swingStdDeg }
     this.plane = null;      // { p0, ex, ey, np, sigmaZMm, zThreshMm }
   }
 
-  /** Build synchronized frame pairs from stream1 and stream2 given candidate dt0Ms (`t1 = t2 - dt0Ms`). */
-  static buildSyncPairs(stream1, stream2, dt0Ms, maxPairs = 260) {
-    const valid2 = stream2.filter((s) => s.valid);
-    if (valid2.length < 16 || stream1.length < 16) return [];
-    const stride = Math.max(1, Math.floor(valid2.length / maxPairs));
+  /**
+   * Build synchronized frame pairs from stream1 and stream2 given candidate dt0Ms (`t1 = t2 - dt0Ms`).
+   * Optional `rsOpts = { cam1, cam2, tRead1Ms, tRead2Ms }` enables per-row cap timestamping and
+   * intra-frame barrel tilt de-skew on both cameras.
+   */
+  static buildSyncPairs(stream1, stream2, dt0Ms, maxPairs = 260, rsOpts = null) {
+    const valid2Idx = [];
+    for (let i = 0; i < stream2.length; i++) if (stream2[i].valid) valid2Idx.push(i);
+    if (valid2Idx.length < 16 || stream1.length < 16) return [];
+    const stride = Math.max(1, Math.floor(valid2Idx.length / maxPairs));
+    const tr1 = rsOpts?.tRead1Ms || 0;
+    const tr2 = rsOpts?.tRead2Ms || 0;
+    const h1 = rsOpts?.cam1?.h || 720;
+    const h2 = rsOpts?.cam2?.h || 720;
+    const rs1 = Math.abs(tr1) > 1e-6 ? { tReadMs: tr1, imgH: h1 } : null;
+    const rs2 = Math.abs(tr2) > 1e-6 ? { tReadMs: tr2, imgH: h2 } : null;
+
     const pairs = [];
-    for (let i = 0; i < valid2.length; i += stride) {
-      const s2 = valid2[i];
-      const s1 = resampleStreamAt(stream1, s2.t - dt0Ms, 120);
+    for (let k = 0; k < valid2Idx.length; k += stride) {
+      const s2raw = stream2[valid2Idx[k]];
+      const tCap2 = rs2 ? rowCapTimestamp(s2raw.t, s2raw.y, h2, tr2) : s2raw.t;
+      const s2 = rs2 ? (resampleStreamAt(stream2, tCap2, 120, rs2) || s2raw) : s2raw;
+      const s1 = resampleStreamAt(stream1, tCap2 - dt0Ms, 120, rs1);
       if (!s1) continue;
       pairs.push({
-        t: s2.t,
+        t: tCap2,
         x1: s1.x, y1: s1.y, ux1: s1.ux, uy1: s1.uy,
         x2: s2.x, y2: s2.y, ux2: s2.ux, uy2: s2.uy,
       });
@@ -677,133 +855,217 @@ export class StereoCalibrator {
       throw new Error('Could not resolve positive-depth stereo pose — wave the pen in front of both lenses.');
     }
 
-    // 4. Joint 7-DOF Levenberg-Marquardt BA optimizing [wx, wy, wz, phi_t, psi_t, du2Px, dt0Ms]
+    // 4. Joint 7-DOF -> 9-DOF Levenberg-Marquardt BA optimizing
+    //    [wx, wy, wz, phi_t, psi_t, du2Px, dt0Ms, tRead1Ms, tRead2Ms]
     //    over symmetric 2D reprojection residuals of triangulated 3D cap points!
-    const valid2 = stream2.filter((s) => s.valid);
-    const t1Min = stream1[2].t + 15;
-    const t1Max = stream1[stream1.length - 3].t - 15;
-    const interior2 = valid2.filter((s) => s.t - dt0Ms >= t1Min && s.t - dt0Ms <= t1Max);
-    const baStride = Math.max(1, Math.floor(interior2.length / 220));
+    const valid2WithIdx = [];
+    for (let i = 0; i < stream2.length; i++) if (stream2[i].valid) valid2WithIdx.push(i);
+    const t1Min = stream1[2].t + 42;
+    const t1Max = stream1[stream1.length - 3].t - 42;
+    const interior2Idx = valid2WithIdx.filter((idx) => {
+      const t2 = stream2[idx].t;
+      return t2 - dt0Ms >= t1Min && t2 - dt0Ms <= t1Max;
+    });
+    const useInterior = interior2Idx.length >= 20 ? interior2Idx : valid2WithIdx.filter((idx) => {
+      const t2 = stream2[idx].t;
+      return t2 - dt0Ms >= stream1[2].t + 15 && t2 - dt0Ms <= stream1[stream1.length - 3].t - 15;
+    });
+    const baStride = Math.max(1, Math.floor(useInterior.length / 220));
     const baSamples2 = [];
-    for (let i = 0; i < interior2.length; i += baStride) baSamples2.push(interior2[i]);
-
-    let R = pose.R;
-    let t = normalize3(pose.t);
-    let du2Px = 0;
-    let curDt = dt0Ms;
-
-    const evalResiduals = (Rmat, tVec, du2, dt) => {
-      const res = new Float64Array(baSamples2.length * 4 + 1);
-      const huberDelta = 3.5;
-      let validCount = 0;
-      for (let i = 0; i < baSamples2.length; i++) {
-        const s2 = baSamples2[i];
-        const s1 = resampleStreamAt(stream1, s2.t - dt, 120);
-        if (!s1) return null;
-        const tri = triangulateCapRays(this.cam1, this.cam2, Rmat, tVec, s1.x, s1.y, s2.x, s2.y, du2, s2.ux, s2.uy);
-        if (!tri.valid || tri.T[2] <= 0.05) {
-          const b = i * 4;
-          res[b] = res[b + 1] = res[b + 2] = res[b + 3] = 50.0;
-          continue;
-        }
-        const p1Hat = projectPoint(this.cam1, tri.T);
-        const p2Cam = add3(mul3x3Vec(Rmat, tri.T), tVec);
-        const p2Hat = p2Cam[2] > 0.05 ? projectPoint(this.cam2, p2Cam) : null;
-        if (!p1Hat || !p2Hat) {
-          const b = i * 4;
-          res[b] = res[b + 1] = res[b + 2] = res[b + 3] = 50.0;
-          continue;
-        }
-        const x2c = s2.x + du2 * s2.ux;
-        const y2c = s2.y + du2 * s2.uy;
-        const r0 = p1Hat[0] - s1.x;
-        const r1 = p1Hat[1] - s1.y;
-        const r2 = p2Hat[0] - x2c;
-        const r3 = p2Hat[1] - y2c;
-        const mag = Math.hypot(r0, r1, r2, r3);
-        const w = mag > huberDelta ? Math.sqrt(huberDelta / mag) : 1.0;
-        const b = i * 4;
-        res[b] = r0 * w;
-        res[b + 1] = r1 * w;
-        res[b + 2] = r2 * w;
-        res[b + 3] = r3 * w;
-        validCount++;
+    for (let k = 0; k < useInterior.length; k += baStride) {
+      const idx = useInterior[k];
+      const s2 = stream2[idx];
+      // Precompute Cam 2 cap pixel velocity (px/s) for intra-frame barrel de-skew during BA
+      let vx2 = 0, vy2 = 0;
+      const pPrev = idx > 0 && stream2[idx - 1].valid ? stream2[idx - 1] : null;
+      const pNext = idx + 1 < stream2.length && stream2[idx + 1].valid ? stream2[idx + 1] : null;
+      if (pPrev && pNext && pNext.t - pPrev.t > 1e-3) {
+        const dtS = (pNext.t - pPrev.t) / 1000;
+        vx2 = (pNext.x - pPrev.x) / dtS;
+        vy2 = (pNext.y - pPrev.y) / dtS;
       }
-      // Tiny weak zero-mean prior on du2Px prevents gauge drift when barrel tilt is nearly constant
-      res[baSamples2.length * 4] = 0.015 * du2;
-      return validCount >= Math.max(12, Math.floor(baSamples2.length * 0.85)) ? res : null;
-    };
-
-    const sumSq = (arr) => { let s = 0; for (let i = 0; i < arr.length; i++) s += arr[i] * arr[i]; return s; };
-    const eps = [1e-4, 1e-4, 1e-4, 1e-4, 1e-4, 0.05, 0.05];
-    let lambda = 1e-2;
-
-    for (let it = 0; it < 20; it++) {
-      const r0 = evalResiduals(R, t, du2Px, curDt);
-      if (!r0) break;
-      const cost0 = sumSq(r0);
-      const [et1, et2] = tangentBasis(t);
-
-      const applyDelta = (d) => {
-        const Rn = mul3x3(rodrigues([d[0], d[1], d[2]]), R);
-        const tn = normalize3(add3(t, add3(scale3(et1, d[3]), scale3(et2, d[4]))));
-        const du = Math.max(-35, Math.min(35, du2Px + d[5]));
-        const dt = Math.max(-dtRangeMs, Math.min(dtRangeMs, curDt + d[6]));
-        return { Rn, tn, du, dt };
-      };
-
-      const M = r0.length;
-      const J = Array.from({ length: 7 }, () => new Float64Array(M));
-      for (let p = 0; p < 7; p++) {
-        const dp = [0, 0, 0, 0, 0, 0, 0];
-        dp[p] = eps[p];
-        const { Rn, tn, du, dt } = applyDelta(dp);
-        const rp = evalResiduals(Rn, tn, du, dt);
-        if (!rp) continue;
-        const invE = 1 / eps[p];
-        for (let k = 0; k < M; k++) J[p][k] = (rp[k] - r0[k]) * invE;
-      }
-
-      const JtJ = Array.from({ length: 7 }, () => new Float64Array(7));
-      const Jtr = new Float64Array(7);
-      for (let a = 0; a < 7; a++) {
-        for (let k = 0; k < M; k++) Jtr[a] += J[a][k] * r0[k];
-        for (let b = a; b < 7; b++) {
-          let s = 0;
-          for (let k = 0; k < M; k++) s += J[a][k] * J[b][k];
-          JtJ[a][b] = JtJ[b][a] = s;
-        }
-      }
-
-      let accepted = false;
-      for (let tries = 0; tries < 5; tries++) {
-        const A = JtJ.map((row, i) => {
-          const out = Float64Array.from(row);
-          out[i] += lambda * Math.max(1e-4, row[i]);
-          return out;
-        });
-        const negG = Float64Array.from(Jtr, (v) => -v);
-        const delta = solveLinear(A, negG);
-        if (!delta) { lambda *= 10; continue; }
-
-        const { Rn, tn, du, dt } = applyDelta(delta);
-        const r1 = evalResiduals(Rn, tn, du, dt);
-        const cost1 = r1 ? sumSq(r1) : Infinity;
-        if (cost1 < cost0) {
-          R = Rn; t = tn; du2Px = du; curDt = dt;
-          lambda = Math.max(1e-5, lambda * 0.35);
-          accepted = true;
-          const stepNorm = Math.hypot(...delta);
-          if (stepNorm < 1e-4) it = 999;
-          break;
-        }
-        lambda = Math.min(1e6, lambda * 5);
-      }
-      if (!accepted) break;
+      baSamples2.push({ ...s2, vx2, vy2 });
     }
 
+    const sumSq = (arr, limit = arr.length) => {
+      let s = 0;
+      for (let i = 0; i < limit; i++) s += arr[i] * arr[i];
+      return s;
+    };
+
+    const runBA = (init, { solveRS = false, prior1 = 0, prior2 = 0, priorW = 0.04, maxIters = 20 } = {}) => {
+      let Rcur = init.R;
+      let tcur = normalize3(init.t);
+      let duCur = init.du2Px;
+      let dtCur = init.dt0Ms;
+      let tr1Cur = solveRS ? clampTReadMs(init.tRead1Ms) : 0;
+      let tr2Cur = solveRS ? clampTReadMs(init.tRead2Ms) : 0;
+      const nParams = solveRS ? 9 : 7;
+      const nData = baSamples2.length * 4;
+      const nRes = nData + (solveRS ? 3 : 1);
+      const eps = solveRS
+        ? [1e-4, 1e-4, 1e-4, 1e-4, 1e-4, 0.05, 0.05, 0.25, 0.25]
+        : [1e-4, 1e-4, 1e-4, 1e-4, 1e-4, 0.05, 0.05];
+
+      const evalRes = (Rmat, tVec, du2, dt, tr1, tr2) => {
+        const res = new Float64Array(nRes);
+        const huberDelta = 3.5;
+        const rs1 = Math.abs(tr1) > 1e-6 ? { tReadMs: tr1, imgH: this.cam1.h } : null;
+        let validCount = 0;
+        for (let i = 0; i < baSamples2.length; i++) {
+          const s2 = baSamples2[i];
+          const tCap2 = Math.abs(tr2) > 1e-6 ? rowCapTimestamp(s2.t, s2.y, this.cam2.h, tr2) : s2.t;
+          const s1 = resampleStreamAt(stream1, tCap2 - dt, 120, rs1);
+          if (!s1) return null;
+          const [ux2d, uy2d] = Math.abs(tr2) > 1e-6
+            ? deskewBarrelAxis(s2.ux, s2.uy, s2.vx2, s2.vy2, this.cam2.h, tr2)
+            : [s2.ux, s2.uy];
+          const tri = triangulateCapRays(this.cam1, this.cam2, Rmat, tVec, s1.x, s1.y, s2.x, s2.y, du2, ux2d, uy2d);
+          if (!tri.valid || tri.T[2] <= 0.05) {
+            const b = i * 4;
+            res[b] = res[b + 1] = res[b + 2] = res[b + 3] = 50.0;
+            continue;
+          }
+          const p1Hat = projectPoint(this.cam1, tri.T);
+          const p2Cam = add3(mul3x3Vec(Rmat, tri.T), tVec);
+          const p2Hat = p2Cam[2] > 0.05 ? projectPoint(this.cam2, p2Cam) : null;
+          if (!p1Hat || !p2Hat) {
+            const b = i * 4;
+            res[b] = res[b + 1] = res[b + 2] = res[b + 3] = 50.0;
+            continue;
+          }
+          const x2c = s2.x + du2 * ux2d;
+          const y2c = s2.y + du2 * uy2d;
+          const r0 = p1Hat[0] - s1.x;
+          const r1 = p1Hat[1] - s1.y;
+          const r2 = p2Hat[0] - x2c;
+          const r3 = p2Hat[1] - y2c;
+          const mag = Math.hypot(r0, r1, r2, r3);
+          const w = mag > huberDelta ? Math.sqrt(huberDelta / mag) : 1.0;
+          const b = i * 4;
+          res[b] = r0 * w;
+          res[b + 1] = r1 * w;
+          res[b + 2] = r2 * w;
+          res[b + 3] = r3 * w;
+          validCount++;
+        }
+        // Tiny weak zero-mean prior on du2Px prevents gauge drift when barrel tilt is nearly constant
+        res[nData] = 0.015 * du2;
+        if (solveRS) {
+          res[nData + 1] = priorW * (tr1 - prior1);
+          res[nData + 2] = priorW * (tr2 - prior2);
+        }
+        return validCount >= Math.max(12, Math.floor(baSamples2.length * 0.85)) ? { res, validCount } : null;
+      };
+
+      let lambda = 1e-2;
+      let lastEval = evalRes(Rcur, tcur, duCur, dtCur, tr1Cur, tr2Cur);
+      for (let it = 0; it < maxIters && lastEval; it++) {
+        const r0 = lastEval.res;
+        const cost0 = sumSq(r0);
+        const [et1, et2] = tangentBasis(tcur);
+
+        const applyDelta = (d) => {
+          const Rn = mul3x3(rodrigues([d[0], d[1], d[2]]), Rcur);
+          const tn = normalize3(add3(tcur, add3(scale3(et1, d[3]), scale3(et2, d[4]))));
+          const du = Math.max(-35, Math.min(35, duCur + d[5]));
+          const dt = Math.max(-dtRangeMs, Math.min(dtRangeMs, dtCur + d[6]));
+          const tr1 = solveRS ? clampTReadMs(tr1Cur + d[7]) : 0;
+          const tr2 = solveRS ? clampTReadMs(tr2Cur + d[8]) : 0;
+          return { Rn, tn, du, dt, tr1, tr2 };
+        };
+
+        const J = Array.from({ length: nParams }, () => new Float64Array(nRes));
+        for (let p = 0; p < nParams; p++) {
+          const dp = new Float64Array(nParams);
+          dp[p] = eps[p];
+          const cand = applyDelta(dp);
+          const evp = evalRes(cand.Rn, cand.tn, cand.du, cand.dt, cand.tr1, cand.tr2);
+          if (!evp) continue;
+          const invE = 1 / eps[p];
+          for (let k = 0; k < nRes; k++) J[p][k] = (evp.res[k] - r0[k]) * invE;
+        }
+
+        const JtJ = Array.from({ length: nParams }, () => new Float64Array(nParams));
+        const Jtr = new Float64Array(nParams);
+        for (let a = 0; a < nParams; a++) {
+          for (let k = 0; k < nRes; k++) Jtr[a] += J[a][k] * r0[k];
+          for (let b = a; b < nParams; b++) {
+            let s = 0;
+            for (let k = 0; k < nRes; k++) s += J[a][k] * J[b][k];
+            JtJ[a][b] = JtJ[b][a] = s;
+          }
+        }
+
+        let accepted = false;
+        for (let tries = 0; tries < 5; tries++) {
+          const A = JtJ.map((row, i) => {
+            const out = Float64Array.from(row);
+            out[i] += lambda * Math.max(1e-4, row[i]);
+            return out;
+          });
+          const negG = Float64Array.from(Jtr, (v) => -v);
+          const delta = solveLinear(A, negG);
+          if (!delta) { lambda *= 10; continue; }
+
+          const cand = applyDelta(delta);
+          const ev1 = evalRes(cand.Rn, cand.tn, cand.du, cand.dt, cand.tr1, cand.tr2);
+          const cost1 = ev1 ? sumSq(ev1.res) : Infinity;
+          if (cost1 < cost0) {
+            Rcur = cand.Rn; tcur = cand.tn; duCur = cand.du; dtCur = cand.dt;
+            tr1Cur = cand.tr1; tr2Cur = cand.tr2;
+            lastEval = ev1;
+            lambda = Math.max(1e-5, lambda * 0.35);
+            accepted = true;
+            let stepSq = 0;
+            for (let p = 0; p < nParams; p++) stepSq += delta[p] * delta[p];
+            if (Math.sqrt(stepSq) < 1e-4) it = 999;
+            break;
+          }
+          lambda = Math.min(1e6, lambda * 5);
+        }
+        if (!accepted) break;
+      }
+
+      const dataCost = lastEval ? sumSq(lastEval.res, nData) : Infinity;
+      const totalCost = lastEval ? sumSq(lastEval.res) : Infinity;
+      const validCount = lastEval ? lastEval.validCount : 0;
+      return { R: Rcur, t: tcur, du2Px: duCur, dt0Ms: dtCur, tRead1Ms: tr1Cur, tRead2Ms: tr2Cur, dataCost, totalCost, validCount };
+    };
+
+    // Pass A: 7-DOF baseline (zero RS)
+    const fit7 = runBA({ R: pose.R, t: normalize3(pose.t), du2Px: 0, dt0Ms, tRead1Ms: 0, tRead2Ms: 0 }, { solveRS: false, maxIters: 20 });
+
+    // Pass B: 9-DOF RS probe (weak zero-centered ridge) to test whether wave contains real RS signal!
+    const fit9Free = runBA(fit7, { solveRS: true, prior1: 0, prior2: 0, priorW: 0.04, maxIters: 16 });
+    const sigma2 = Math.max(0.08, fit9Free.dataCost / Math.max(1, fit9Free.validCount - 9));
+    const rsFStat = ((fit7.dataCost - fit9Free.dataCost) * 0.5) / sigma2;
+
+    let bestFit = fit7;
+    if (rsFStat >= 4.5 && Number.isFinite(fit9Free.dataCost)) {
+      // Clear RS signal detected! Solve 9-DOF with gentle regularization toward hardware priors (18, 8) ms
+      const fit9PriorFromDef = runBA(
+        { ...fit7, tRead1Ms: this.defaultTRead1Ms, tRead2Ms: this.defaultTRead2Ms },
+        { solveRS: true, prior1: this.defaultTRead1Ms, prior2: this.defaultTRead2Ms, priorW: 0.12, maxIters: 18 }
+      );
+      const fit9PriorFromFree = runBA(
+        fit9Free,
+        { solveRS: true, prior1: this.defaultTRead1Ms, prior2: this.defaultTRead2Ms, priorW: 0.12, maxIters: 12 }
+      );
+      bestFit = fit9PriorFromDef.totalCost <= fit9PriorFromFree.totalCost ? fit9PriorFromDef : fit9PriorFromFree;
+    }
+
+    const R = bestFit.R;
+    const t = bestFit.t;
+    const du2Px = bestFit.du2Px;
+    const curDt = bestFit.dt0Ms;
+    const tRead1Ms = clampTReadMs(bestFit.tRead1Ms);
+    const tRead2Ms = clampTReadMs(bestFit.tRead2Ms);
+
     // 5. Final diagnostics: triangulated volume ratio, azimuth angle, RMS reprojection px
-    const finalPairs = StereoCalibrator.buildSyncPairs(stream1, stream2, curDt, 300);
+    const finalPairs = StereoCalibrator.buildSyncPairs(stream1, stream2, curDt, 300, {
+      cam1: this.cam1, cam2: this.cam2, tRead1Ms, tRead2Ms,
+    });
     const pts3d = [];
     const reprojErrs = [];
     for (const p of finalPairs) {
@@ -851,6 +1113,8 @@ export class StereoCalibrator {
       t,
       dt0Ms: curDt,
       du2Px,
+      tRead1Ms,
+      tRead2Ms,
       azimuthDeg,
       reprojPx,
       inlierRatio: bestInliers.length / pairs.length,
@@ -865,8 +1129,10 @@ export class StereoCalibrator {
    */
   solvePenLengthFromPivot(stream1, stream2, penLengthMm = this.penLengthMm) {
     if (!this.extrinsics) throw new Error('Complete Step 1 (3D Pen Wave) before pivot calibration.');
-    const { R, t, dt0Ms, du2Px } = this.extrinsics;
-    const pairs = StereoCalibrator.buildSyncPairs(stream1, stream2, dt0Ms, 400);
+    const { R, t, dt0Ms, du2Px, tRead1Ms = 0, tRead2Ms = 0 } = this.extrinsics;
+    const pairs = StereoCalibrator.buildSyncPairs(stream1, stream2, dt0Ms, 400, {
+      cam1: this.cam1, cam2: this.cam2, tRead1Ms, tRead2Ms,
+    });
 
     const Ts = [], Ds = [];
     for (const p of pairs) {
@@ -932,9 +1198,11 @@ export class StereoCalibrator {
 
   /** Helper: reconstruct 3D nib points for a calibration stroke on the hidden paper. */
   _reconstructNibPoints(stream1, stream2) {
-    const { R, t, dt0Ms, du2Px } = this.extrinsics;
+    const { R, t, dt0Ms, du2Px, tRead1Ms = 0, tRead2Ms = 0 } = this.extrinsics;
     const { Lu } = this.penScale;
-    const pairs = StereoCalibrator.buildSyncPairs(stream1, stream2, dt0Ms, 400);
+    const pairs = StereoCalibrator.buildSyncPairs(stream1, stream2, dt0Ms, 400, {
+      cam1: this.cam1, cam2: this.cam2, tRead1Ms, tRead2Ms,
+    });
     const nibs = [];
     for (const p of pairs) {
       const tri = triangulateCapRays(this.cam1, this.cam2, R, t, p.x1, p.y1, p.x2, p.y2, du2Px, p.ux2, p.uy2);
@@ -998,7 +1266,7 @@ export class StereoCalibrator {
       zSq += zMm * zMm;
     }
     const sigmaZMm = Math.sqrt(zSq / all.length);
-    const zThreshMm = Math.max(0.85, Math.min(2.2, 2.4 * sigmaZMm));
+    const zThreshMm = Math.max(0.95, Math.min(2.2, 2.4 * sigmaZMm));
 
     this.plane = { p0, ex, ey, np, sigmaZMm, zThreshMm };
     return this.plane;
@@ -1010,6 +1278,8 @@ export class StereoCalibrator {
       cam1: { ...this.cam1 },
       cam2: { ...this.cam2 },
       penLengthMm: this.penLengthMm,
+      tRead1Ms: clampTReadMs(this.extrinsics.tRead1Ms ?? this.defaultTRead1Ms),
+      tRead2Ms: clampTReadMs(this.extrinsics.tRead2Ms ?? this.defaultTRead2Ms),
       ...this.extrinsics,
       ...this.penScale,
       ...this.plane,
@@ -1018,34 +1288,236 @@ export class StereoCalibrator {
   }
 }
 
-// ─── StereoReconstructor (Live & Offline 3D Metric Nib Reconstruction) ──────
+// ─── 11-State Rigid-Rod IEKF & RTS Matrix Helpers (Float64) ─────────────────
+
+const STATE_DIM = 11;
+
+/** Stereographic barrel map around straight-down [0, 0, -1] in paper frame (zero gimbal lock). */
+function dFromStereo(tx, ty) {
+  const r2 = tx * tx + ty * ty;
+  const invD = 1 / (1 + r2);
+  return [2 * tx * invD, 2 * ty * invD, (r2 - 1) * invD];
+}
+
+/** Inverse stereographic map: unit downward barrel vector in paper frame -> (tx, ty). */
+function stereoFromD(dp) {
+  const den = Math.max(0.15, 1 - dp[2]);
+  return [dp[0] / den, dp[1] / den];
+}
+
+/** Analytic 3x2 Jacobian ∂d_p / ∂(tx, ty) for stereographic barrel map. */
+function dJacStereo(tx, ty) {
+  const d = 1 + tx * tx + ty * ty;
+  const invD2 = 1 / (d * d);
+  const dtx = [2 * (1 - tx * tx + ty * ty) * invD2, -4 * tx * ty * invD2, 4 * tx * invD2];
+  const dty = [-4 * tx * ty * invD2, 2 * (1 + tx * tx - ty * ty) * invD2, 4 * ty * invD2];
+  return [dtx, dty];
+}
+
+function matMulFlat(A, B, m, k, n) {
+  const C = new Float64Array(m * n);
+  for (let i = 0; i < m; i++) {
+    const io = i * k, co = i * n;
+    for (let p = 0; p < k; p++) {
+      const a = A[io + p];
+      if (a === 0) continue;
+      const bo = p * n;
+      for (let j = 0; j < n; j++) C[co + j] += a * B[bo + j];
+    }
+  }
+  return C;
+}
+
+function matMulBTFlat(A, B, m, k, n) {
+  const C = new Float64Array(m * n);
+  for (let i = 0; i < m; i++) {
+    const io = i * k, co = i * n;
+    for (let j = 0; j < n; j++) {
+      const jo = j * k;
+      let s = 0;
+      for (let p = 0; p < k; p++) s += A[io + p] * B[jo + p];
+      C[co + j] = s;
+    }
+  }
+  return C;
+}
+
+function symmetrizeFlat(P, n) {
+  for (let i = 0; i < n; i++) {
+    for (let j = i + 1; j < n; j++) {
+      const v = 0.5 * (P[i * n + j] + P[j * n + i]);
+      P[i * n + j] = P[j * n + i] = v;
+    }
+  }
+}
+
+/** Solve n x n linear system A * X = B (where B is n x k flat row-major) via partial-pivoting elimination. */
+function solveMultiRHS(A, B, n, k) {
+  const M = new Float64Array(n * n);
+  M.set(A);
+  const X = new Float64Array(n * k);
+  X.set(B);
+
+  for (let col = 0; col < n; col++) {
+    let piv = col;
+    let best = Math.abs(M[col * n + col]);
+    for (let r = col + 1; r < n; r++) {
+      const v = Math.abs(M[r * n + col]);
+      if (v > best) { best = v; piv = r; }
+    }
+    if (best < 1e-12) {
+      // Tiny diagonal ridge fallback for near-singular covariance blocks
+      M[col * n + col] += 1e-10;
+      best = Math.abs(M[col * n + col]);
+      if (best < 1e-14) return null;
+    }
+    if (piv !== col) {
+      for (let j = col; j < n; j++) {
+        const tmp = M[col * n + j]; M[col * n + j] = M[piv * n + j]; M[piv * n + j] = tmp;
+      }
+      for (let j = 0; j < k; j++) {
+        const tmp = X[col * k + j]; X[col * k + j] = X[piv * k + j]; X[piv * k + j] = tmp;
+      }
+    }
+    const inv = 1 / M[col * n + col];
+    for (let j = col; j < n; j++) M[col * n + j] *= inv;
+    for (let j = 0; j < k; j++) X[col * k + j] *= inv;
+
+    for (let r = 0; r < n; r++) {
+      if (r === col) continue;
+      const f = M[r * n + col];
+      if (f === 0) continue;
+      for (let j = col; j < n; j++) M[r * n + j] -= f * M[col * n + j];
+      for (let j = 0; j < k; j++) X[r * k + j] -= f * X[col * k + j];
+    }
+  }
+  return X;
+}
+
+function buildTransitionFQ(dt) {
+  const F = new Float64Array(STATE_DIM * STATE_DIM);
+  for (let i = 0; i < STATE_DIM; i++) F[i * STATE_DIM + i] = 1;
+  F[0 * STATE_DIM + 3] = dt;
+  F[1 * STATE_DIM + 4] = dt;
+  F[2 * STATE_DIM + 5] = dt;
+  F[6 * STATE_DIM + 8] = dt;
+  F[7 * STATE_DIM + 9] = dt;
+
+  const Q = new Float64Array(STATE_DIM * STATE_DIM);
+  const dt2 = dt * dt;
+  const dt3 = dt2 * dt;
+  const addCWNA = (pIdx, vIdx, q) => {
+    Q[pIdx * STATE_DIM + pIdx] = (q * dt3) / 3;
+    Q[pIdx * STATE_DIM + vIdx] = (q * dt2) / 2;
+    Q[vIdx * STATE_DIM + pIdx] = (q * dt2) / 2;
+    Q[vIdx * STATE_DIM + vIdx] = q * dt;
+  };
+  // Physically grounded handwriting & rigid-rod grip-fulcrum CWNA spectral densities:
+  // XY (~12 Hz), Z (~13 Hz for crisp 25ms pen lifts), barrel tilt matched to ~60mm human finger fulcrum,
+  // with moderate fulcrum correlation (rho = 0.82) that still leaves pure arm translation unimpeded.
+  const qXY = 1.2e5;
+  const qZ = 1.2e5;
+  const qT = 7.8;
+  addCWNA(0, 3, qXY);
+  addCWNA(1, 4, qXY);
+  addCWNA(2, 5, qZ);
+  addCWNA(6, 8, qT);
+  addCWNA(7, 9, qT);
+  const qNT = 0.82 * Math.sqrt(qXY * qT);
+  const addCross = (p1, v1, p2, v2, q) => {
+    const pp = (q * dt3) / 3, pv = (q * dt2) / 2, vv = q * dt;
+    Q[p1 * STATE_DIM + p2] = Q[p2 * STATE_DIM + p1] = pp;
+    Q[p1 * STATE_DIM + v2] = Q[v2 * STATE_DIM + p1] = pv;
+    Q[v1 * STATE_DIM + p2] = Q[p2 * STATE_DIM + v1] = pv;
+    Q[v1 * STATE_DIM + v2] = Q[v2 * STATE_DIM + v1] = vv;
+  };
+  addCross(0, 3, 6, 8, qNT);
+  addCross(1, 4, 7, 9, qNT);
+  Q[10 * STATE_DIM + 10] = 0.0005 * dt; // slow online paper Z-drift random walk
+  return { F, Q };
+}
+
+function makeInitialP() {
+  const P = new Float64Array(STATE_DIM * STATE_DIM);
+  const diag = [4.0, 4.0, 4.0, 25000.0, 25000.0, 4000.0, 0.02, 0.02, 25.0, 25.0, 0.005];
+  for (let i = 0; i < STATE_DIM; i++) P[i * STATE_DIM + i] = diag[i];
+  return P;
+}
+
+// ─── StereoReconstructor (11-State Rigid-Rod IEKF + RTS + Epipolar Priors) ──
 
 export class StereoReconstructor {
   constructor(calib = null) {
     this.calib = calib;
+    this.geo = null;
     this.buf1 = [];
     this.buf2 = [];
     this.maxBuf = 80;
+    this._rebuildGeoCache();
     this.resetState();
   }
 
   setCalibration(calib) {
     this.calib = calib;
+    this._rebuildGeoCache();
     this.resetState();
+  }
+
+  _rebuildGeoCache() {
+    if (!this.calib || !this.calib.p0 || !this.calib.ex || !this.calib.ey || !this.calib.np) {
+      this.geo = null;
+      return;
+    }
+    const { cam1, cam2, R, t, Lu, scaleMm, p0, ex, ey, np } = this.calib;
+    const Lmm = Lu * scaleMm;
+    const p0Mm = scale3(p0, scaleMm);
+    const tMm = scale3(t, scaleMm);
+    const O2Mm = scale3(mul3x3TVec(R, tMm), -1);
+    const A1 = [
+      [ex[0], ey[0], np[0]],
+      [ex[1], ey[1], np[1]],
+      [ex[2], ey[2], np[2]],
+    ];
+    const A2 = mul3x3(R, A1);
+    const b1 = p0Mm;
+    const b2 = add3(mul3x3Vec(R, p0Mm), tMm);
+    const F = computeFundamentalMatrix(this.calib);
+    const tRead1Ms = clampTReadMs(this.calib.tRead1Ms ?? 0);
+    const tRead2Ms = clampTReadMs(this.calib.tRead2Ms ?? 0);
+    this.geo = {
+      cam1, cam2, R, t, Lu, scaleMm, Lmm, p0Mm, tMm, O2Mm, A1, A2, b1, b2, F,
+      tRead1Ms, tRead2Ms,
+      rs1: Math.abs(tRead1Ms) > 1e-6 ? { tReadMs: tRead1Ms, imgH: cam1.h } : null,
+      rs2: Math.abs(tRead2Ms) > 1e-6 ? { tReadMs: tRead2Ms, imgH: cam2.h } : null,
+    };
+  }
+
+  _createFilterState() {
+    return {
+      initialized: false,
+      x: new Float64Array(STATE_DIM),
+      P: makeInitialP(),
+      lastT: null,
+      lastPenDown: true,
+      lastGoodD: null,
+      lastGoodLam1: null,
+      lastGoodLam2: null,
+      lastSample: null,
+    };
   }
 
   resetState() {
     this.buf1 = [];
     this.buf2 = [];
+    this._live = this._createFilterState();
     this.lastGoodD = null;
     this.lastGoodLam1 = null;
     this.lastGoodLam2 = null;
     this.lastGoodT = null;
-    this.vLam1 = 0;
-    this.vLam2 = 0;
     this.lastPenDown = true;
     this.badMissStreak = 0;
     this.bumpWarning = false;
+    this.bumpAlert = false;
     this.lastMissMm = 0;
   }
 
@@ -1059,9 +1531,7 @@ export class StereoReconstructor {
     if (this.buf2.length > this.maxBuf) this.buf2.shift();
   }
 
-  /**
-   * Project 3D nib N (in stereo baseline units) into metric page coordinates (xMm, yMm, zMm).
-   */
+  /** Project 3D nib N (in stereo baseline units) into metric page coordinates (xMm, yMm, zMm). */
   _projectNibToPage(N) {
     const { p0, ex, ey, np, scaleMm } = this.calib;
     const rel = sub3(N, p0);
@@ -1072,273 +1542,750 @@ export class StereoReconstructor {
     };
   }
 
-  /**
-   * Plane-constrained 1-camera fallback when one camera drops out or d_miss spikes:
-   * holds the smooth cap distance along the surviving camera's ray (`T_fb = O + lastLam * v`),
-   * then solves the exact closed-form circle-plane intersection inside the surviving camera's
-   * 3D barrel plane so the rigid pen of length Lu touches the calibrated paper plane (zMm = 0).
-   */
-  _reconstructSingleCamFallback(camIdx, s, tTarget, lamOverride = null) {
-    if (!this.lastGoodD || !s || !s.valid) return null;
-    const baseLam = camIdx === 1 ? this.lastGoodLam1 : this.lastGoodLam2;
-    const vLam = camIdx === 1 ? this.vLam1 : this.vLam2;
-    const dtSec = this.lastGoodT !== null ? Math.max(0, Math.min(0.25, (tTarget - this.lastGoodT) / 1000)) : 0;
-    const lastLam = lamOverride !== null ? lamOverride : baseLam + vLam * dtSec * Math.exp(-dtSec / 0.12);
-    if (!(lastLam > 1e-4)) return null;
+  /** Extract public output sample object from an 11-state vector `x`. */
+  _formatStateOutput(x, state, { tTarget, zValid, fallback, missMm, bumpAlert, updateHyst = true }) {
+    const { A1, A2, b1, b2, Lmm, scaleMm } = this.geo;
+    const zThreshMm = Math.max(0.95, this.calib.zThreshMm ?? 1.0);
+    const dPage = dFromStereo(x[6], x[7]);
+    const d = mul3x3Vec(A1, dPage);
+    const Tp = [x[0] - Lmm * dPage[0], x[1] - Lmm * dPage[1], x[2] - Lmm * dPage[2]];
+    const T1 = add3(mul3x3Vec(A1, Tp), b1);
+    const T2 = add3(mul3x3Vec(A2, Tp), b2);
+    const lam1 = norm3(T1) / scaleMm;
+    const lam2 = norm3(T2) / scaleMm;
+    const zMm = x[2] - x[10];
 
-    const { cam1, cam2, R, t, du2Px, Lu, p0, np } = this.calib;
-    const stepPx = 40;
-    let O, v, q;
-    if (camIdx === 1) {
-      O = [0, 0, 0];
-      v = pixelToRay(cam1, s.x, s.y);
-      q = pixelToRay(cam1, s.x + stepPx * s.ux, s.y + stepPx * s.uy);
-    } else {
-      O = scale3(mul3x3TVec(R, t), -1);
-      const x2c = s.x + du2Px * s.ux;
-      const y2c = s.y + du2Px * s.uy;
-      v = mul3x3TVec(R, pixelToRay(cam2, x2c, y2c));
-      q = mul3x3TVec(R, pixelToRay(cam2, x2c + stepPx * s.ux, y2c + stepPx * s.uy));
+    let penDown = state.lastPenDown;
+    if (updateHyst && zValid) {
+      const hyst = 0.25;
+      penDown = state.lastPenDown
+        ? zMm < zThreshMm + hyst * 0.5
+        : zMm < zThreshMm - hyst * 0.5;
+      state.lastPenDown = penDown;
     }
 
-    const nPlaneRaw = cross3(v, q);
-    if (norm3(nPlaneRaw) < 1e-8) return null;
-    const nPlane = normalize3(nPlaneRaw);
+    state.lastGoodD = d;
+    state.lastGoodLam1 = lam1;
+    state.lastGoodLam2 = lam2;
 
-    // 3D cap on surviving camera's ray at smoothly-held cap range
-    const Tfb = add3(O, scale3(v, lastLam));
-    const hCap = dot3(sub3(Tfb, p0), np); // height of cap above paper plane (stereo units)
-
-    // Orthonormal basis (ea, eb) of the surviving camera's 3D barrel plane
-    const eaRaw = sub3(np, scale3(nPlane, dot3(np, nPlane)));
-    const eaLen = norm3(eaRaw);
-    if (eaLen < 1e-4) return null;
-    const ea = scale3(eaRaw, 1 / eaLen);
-    const eb = normalize3(cross3(nPlane, ea));
-
-    // Exact rigid-rod paper contact: (Tfb + Lu*(alpha*ea + beta*eb) - p0) . np = 0
-    const alpha = Math.max(-0.995, Math.min(0.995, -hCap / (Lu * eaLen)));
-    const betaMag = Math.sqrt(Math.max(0, 1 - alpha * alpha));
-    const dPlus = add3(scale3(ea, alpha), scale3(eb, betaMag));
-    const dMinus = add3(scale3(ea, alpha), scale3(eb, -betaMag));
-    const dFall = dot3(dPlus, this.lastGoodD) >= dot3(dMinus, this.lastGoodD) ? dPlus : dMinus;
-
-    const N = add3(Tfb, scale3(dFall, Lu));
-    const page = this._projectNibToPage(N);
     return {
       valid: true,
-      xMm: page.xMm,
-      yMm: page.yMm,
-      zMm: 0,
-      penDown: this.lastPenDown,
-      zValid: false,
-      fallback: true,
-      missMm: this.lastMissMm,
-      bumpWarning: this.bumpWarning,
+      xMm: x[0],
+      yMm: x[1],
+      zMm,
+      penDown,
+      zValid,
+      missMm,
+      fallback,
+      bumpAlert,
+      bumpWarning: bumpAlert,
       t: tTarget,
+      d,
+      dPage,
+      lam1,
+      lam2,
+      bz: x[10],
     };
   }
 
   /**
-   * Reconstruct metric 3D nib pose at timestamp `tTarget` (in Cam 2's clock) using arbitrary
+   * Single tightly-coupled 11-state 3D rigid-rod IEKF step at physical time `tTarget` (Cam 2 clock).
+   * Returns `{ sample, xPred, PPred, F, xFilt, PFilt, hasBreak }` (for optional RTS smoothing).
+   */
+  _stepIEKF(state, tTarget, s1, s2, watchdog) {
+    const geo = this.geo;
+    const { cam1, cam2, R, t, du2Px = 0, Lu, scaleMm, Lmm, A1, A2, b1, b2 } = {
+      ...this.calib,
+      ...geo,
+    };
+
+    const has1 = Boolean(s1 && s1.valid);
+    const has2 = Boolean(s2 && s2.valid);
+    if (!has1 && !has2) return null;
+
+    // Independent raw epipolar check & camera-bump watchdog (never masked by IEKF smoothing!)
+    let rawTri = null;
+    let rawBar = null;
+    let missMm = watchdog.lastMissMm;
+    if (has1 && has2) {
+      rawTri = triangulateCapRays(cam1, cam2, R, t, s1.x, s1.y, s2.x, s2.y, du2Px, s2.ux, s2.uy);
+      const curMiss = rawTri.valid ? rawTri.dMiss * scaleMm : Infinity;
+      if (Number.isFinite(curMiss)) {
+        missMm = curMiss;
+        watchdog.lastMissMm = curMiss;
+      }
+      const bothHighConf = (s1.confidence ?? 100) >= 80 && (s2.confidence ?? 100) >= 80;
+      if (bothHighConf && curMiss > 4.0) {
+        watchdog.badMissStreak++;
+        if (watchdog.badMissStreak >= 15) watchdog.bumpWarning = true;
+      } else if (curMiss <= 3.5) {
+        watchdog.badMissStreak = 0;
+        watchdog.bumpWarning = false;
+      }
+      if (rawTri.valid) {
+        rawBar = intersectBarrelPlanes(cam1, cam2, R, s1.x, s1.y, s1.ux, s1.uy, s2.x, s2.y, s2.ux, s2.uy, du2Px);
+      }
+    }
+
+    // Duplicate/non-advancing timestamp guard (e.g., live tick before slower camera advances)
+    if (state.initialized && state.lastT !== null && tTarget - state.lastT <= 1e-4) {
+      return state.lastSample
+        ? { sample: { ...state.lastSample, missMm, bumpAlert: watchdog.bumpWarning, bumpWarning: watchdog.bumpWarning }, reused: true }
+        : null;
+    }
+
+    // Initialization or re-initialization after a long tracking gap (> 350 ms)
+    const dtSec = state.initialized && state.lastT !== null ? (tTarget - state.lastT) / 1000 : Infinity;
+    let xPred, PPred, Fmat, hasBreak = false;
+
+    if (!state.initialized || dtSec > 0.35) {
+      if (!(has1 && has2 && rawTri && rawTri.valid && rawBar)) return null;
+      const N0w = add3(rawTri.T, scale3(rawBar.d, Lu));
+      const p0Page = this._projectNibToPage(N0w);
+      const { ex, ey, np } = this.calib;
+      const dPage0 = normalize3([dot3(rawBar.d, ex), dot3(rawBar.d, ey), dot3(rawBar.d, np)]);
+      const [tx0, ty0] = stereoFromD(dPage0);
+      const prevBz = state.initialized ? state.x[10] : 0;
+
+      xPred = new Float64Array(STATE_DIM);
+      xPred[0] = p0Page.xMm;
+      xPred[1] = p0Page.yMm;
+      xPred[2] = p0Page.zMm;
+      xPred[6] = tx0;
+      xPred[7] = ty0;
+      xPred[10] = prevBz;
+      PPred = makeInitialP();
+      Fmat = new Float64Array(STATE_DIM * STATE_DIM);
+      for (let i = 0; i < STATE_DIM; i++) Fmat[i * STATE_DIM + i] = 1;
+      hasBreak = true;
+    } else {
+      const dt = Math.max(0.001, Math.min(0.35, dtSec));
+      const { F, Q } = buildTransitionFQ(dt);
+      Fmat = F;
+      xPred = new Float64Array(STATE_DIM);
+      for (let i = 0; i < STATE_DIM; i++) {
+        let s = 0;
+        const ro = i * STATE_DIM;
+        for (let j = 0; j < STATE_DIM; j++) s += F[ro + j] * state.x[j];
+        xPred[i] = s;
+      }
+      const FP = matMulFlat(F, state.P, STATE_DIM, STATE_DIM, STATE_DIM);
+      PPred = matMulBTFlat(FP, F, STATE_DIM, STATE_DIM, STATE_DIM);
+      for (let i = 0; i < PPred.length; i++) PPred[i] += Q[i];
+      symmetrizeFlat(PPred, STATE_DIM);
+    }
+
+    // Coplanarity Fisher scaling when barrel planes approach parallel
+    const coplanScale = has1 && has2
+      ? 1 / Math.max(0.20, Math.min(1.0, (rawBar ? rawBar.sinAngle : 0.05) / 0.25))
+      : 1.0;
+
+    // 1-cam occlusion soft paper-plane constraint when previously pen-down
+    const isOneCam = has1 !== has2;
+    const usePlaneConstraint = isOneCam && state.lastPenDown;
+    // On stereo re-acquisition right after a 1-cam fallback gap, trust both returning cameras (no outlier gate)
+    const isStereoReacquire = has1 && has2 && Boolean(state.lastSample?.fallback) && missMm < 6.0;
+
+    // Iterated EKF (5 Gauss-Newton iterations on re-acquisition, 3 normally) with Student-t robust weighting
+    let xCur = Float64Array.from(xPred);
+    if (isStereoReacquire && rawTri && rawTri.valid && rawBar) {
+      // Seed Newton linearization at direct stereo triangulation on occlusion exit to avoid wrong local basin
+      const N0w = add3(rawTri.T, scale3(rawBar.d, Lu));
+      const p0Page = this._projectNibToPage(N0w);
+      const { ex, ey, np } = this.calib;
+      const dPage0 = normalize3([dot3(rawBar.d, ex), dot3(rawBar.d, ey), dot3(rawBar.d, np)]);
+      const [tx0, ty0] = stereoFromD(dPage0);
+      xCur[0] = p0Page.xMm;
+      xCur[1] = p0Page.yMm;
+      xCur[2] = p0Page.zMm;
+      xCur[6] = tx0;
+      xCur[7] = ty0;
+    }
+    let finalH = null;
+    let finalK = null;
+    let finalR = null;
+    let finalM = 0;
+    let activeCamsUsed = 0;
+
+    const nu = 4.0;
+    const maxIters = isStereoReacquire ? 5 : 3;
+    const maxRows = (has1 ? 3 : 0) + (has2 ? 3 : 0) + 1;
+
+    for (let it = 0; it < maxIters; it++) {
+      const H = new Float64Array(maxRows * STATE_DIM);
+      const rVec = new Float64Array(maxRows);
+      const Rdiag = new Float64Array(maxRows);
+      let row = 0;
+      let camsNow = 0;
+
+      const dPage = dFromStereo(xCur[6], xCur[7]);
+      const [ddDtx, ddDty] = dJacStereo(xCur[6], xCur[7]);
+      const Tp = [xCur[0] - Lmm * dPage[0], xCur[1] - Lmm * dPage[1], xCur[2] - Lmm * dPage[2]];
+
+      const quadForm5 = (h0, h1, h2, h6, h7) => {
+        // Compute h^T * PPred * h for sparse row with nonzeros only at [0, 1, 2, 6, 7]
+        const idx = [0, 1, 2, 6, 7];
+        const hv = [h0, h1, h2, h6, h7];
+        let s = 0;
+        for (let a = 0; a < 5; a++) {
+          const ia = idx[a] * STATE_DIM;
+          let rowDot = 0;
+          for (let b = 0; b < 5; b++) rowDot += PPred[ia + idx[b]] * hv[b];
+          s += hv[a] * rowDot;
+        }
+        return Math.max(0, s);
+      };
+
+      const addCameraMeas = (cam, Ac, bc, sample, isCam2) => {
+        const Tc = add3(mul3x3Vec(Ac, Tp), bc);
+        const Z = Tc[2];
+        if (!(Z > 20)) return;
+        const dc = mul3x3Vec(Ac, dPage);
+        const ddcDtx = mul3x3Vec(Ac, ddDtx);
+        const ddcDty = mul3x3Vec(Ac, ddDty);
+
+        const invZ = 1 / Z;
+        const invZ2 = invZ * invZ;
+        const uHat = cam.cx + cam.f * Tc[0] * invZ;
+        const vHat = cam.cy + cam.f * Tc[1] * invZ;
+        const xObs = isCam2 ? sample.x + du2Px * sample.ux : sample.x;
+        const yObs = isCam2 ? sample.y + du2Px * sample.uy : sample.y;
+        const ru = xObs - uHat;
+        const rv = yObs - vHat;
+
+        const conf = sample.confidence ?? 100;
+        const confScale = conf >= 80 ? 1.0 : Math.min(4.0, 80 / Math.max(20, conf));
+        const sigPx = 0.65 * confScale;
+        const rPxBase = sigPx * sigPx;
+
+        // ∂u/∂Tc and ∂v/∂Tc
+        const du0 = cam.f * invZ, du2 = -cam.f * Tc[0] * invZ2;
+        const dv1 = cam.f * invZ, dv2 = -cam.f * Tc[1] * invZ2;
+
+        const hu0 = du0 * Ac[0][0] + du2 * Ac[2][0];
+        const hu1 = du0 * Ac[0][1] + du2 * Ac[2][1];
+        const hu2 = du0 * Ac[0][2] + du2 * Ac[2][2];
+        const hu6 = -Lmm * (du0 * ddcDtx[0] + du2 * ddcDtx[2]);
+        const hu7 = -Lmm * (du0 * ddcDty[0] + du2 * ddcDty[2]);
+
+        const hv0 = dv1 * Ac[1][0] + dv2 * Ac[2][0];
+        const hv1 = dv1 * Ac[1][1] + dv2 * Ac[2][1];
+        const hv2 = dv1 * Ac[1][2] + dv2 * Ac[2][2];
+        const hv6 = -Lmm * (dv1 * ddcDtx[1] + dv2 * ddcDtx[2]);
+        const hv7 = -Lmm * (dv1 * ddcDty[1] + dv2 * ddcDty[2]);
+
+        // True Mahalanobis innovation variance S = H P_pred H^T + R (never rejects a returning camera after occlusion!)
+        const sU = quadForm5(hu0, hu1, hu2, hu6, hu7) + rPxBase;
+        const sV = quadForm5(hv0, hv1, hv2, hv6, hv7) + rPxBase;
+        const eCap2 = (ru * ru) / sU + (rv * rv) / sV;
+        const wCap = (!isStereoReacquire && eCap2 > 6.0) ? Math.max(1e-4, (nu + 2) / (nu + eCap2)) : 1.0;
+        const rCap = rPxBase / wCap;
+
+        // Row u
+        const ruOff = row * STATE_DIM;
+        H[ruOff + 0] = hu0; H[ruOff + 1] = hu1; H[ruOff + 2] = hu2; H[ruOff + 6] = hu6; H[ruOff + 7] = hu7;
+        rVec[row] = ru;
+        Rdiag[row] = rCap;
+        row++;
+
+        // Row v
+        const rvOff = row * STATE_DIM;
+        H[rvOff + 0] = hv0; H[rvOff + 1] = hv1; H[rvOff + 2] = hv2; H[rvOff + 6] = hv6; H[rvOff + 7] = hv7;
+        rVec[row] = rv;
+        Rdiag[row] = rCap;
+        row++;
+
+        // Exact projective barrel angle theta_hat = atan2(a, b)
+        const a = dc[0] * Z - Tc[0] * dc[2];
+        const b = dc[1] * Z - Tc[1] * dc[2];
+        const r2 = a * a + b * b;
+        const rNorm = Math.sqrt(r2);
+        if (rNorm > 1e-4) {
+          const sHat = a / rNorm;
+          const cHat = b / rNorm;
+          const rTh = Math.atan2(sample.ux * cHat - sample.uy * sHat, sample.ux * sHat + sample.uy * cHat);
+
+          // Fisher foreshortening + barrel-plane coplanarity weighting
+          const foreshort = Math.max(0.25, Math.min(1.0, rNorm / (0.65 * Z)));
+          const sigAng = ((0.25 * DEG) * confScale * coplanScale) / foreshort;
+          const rAngBase = sigAng * sigAng;
+
+          const invR2 = 1 / r2;
+          const dThDT = [(-b * dc[2]) * invR2, (a * dc[2]) * invR2, (b * dc[0] - a * dc[1]) * invR2];
+          const dThDD = [(b * Z) * invR2, (-a * Z) * invR2, (-b * Tc[0] + a * Tc[1]) * invR2];
+
+          const ht0 = dThDT[0] * Ac[0][0] + dThDT[1] * Ac[1][0] + dThDT[2] * Ac[2][0];
+          const ht1 = dThDT[0] * Ac[0][1] + dThDT[1] * Ac[1][1] + dThDT[2] * Ac[2][1];
+          const ht2 = dThDT[0] * Ac[0][2] + dThDT[1] * Ac[1][2] + dThDT[2] * Ac[2][2];
+          const ht6 =
+            (dThDD[0] - Lmm * dThDT[0]) * ddcDtx[0] +
+            (dThDD[1] - Lmm * dThDT[1]) * ddcDtx[1] +
+            (dThDD[2] - Lmm * dThDT[2]) * ddcDtx[2];
+          const ht7 =
+            (dThDD[0] - Lmm * dThDT[0]) * ddcDty[0] +
+            (dThDD[1] - Lmm * dThDT[1]) * ddcDty[1] +
+            (dThDD[2] - Lmm * dThDT[2]) * ddcDty[2];
+
+          const sTh = quadForm5(ht0, ht1, ht2, ht6, ht7) + rAngBase;
+          const eAng2 = (rTh * rTh) / sTh;
+          const wAng = (!isStereoReacquire && eAng2 > 5.0) ? Math.max(1e-4, (nu + 1) / (nu + eAng2)) : 1.0;
+          const rAng = rAngBase / wAng;
+
+          const rtOff = row * STATE_DIM;
+          H[rtOff + 0] = ht0; H[rtOff + 1] = ht1; H[rtOff + 2] = ht2; H[rtOff + 6] = ht6; H[rtOff + 7] = ht7;
+          rVec[row] = rTh;
+          Rdiag[row] = rAng;
+          row++;
+        }
+        camsNow++;
+      };
+
+      if (has1) addCameraMeas(cam1, A1, b1, s1, false);
+      if (has2) addCameraMeas(cam2, A2, b2, s2, true);
+
+      if (usePlaneConstraint) {
+        // Soft paper-plane pseudo-measurement (Nz - bz ≈ 0, sigma = 0.8 mm) during 1-cam occlusion
+        H[row * STATE_DIM + 2] = 1.0;
+        rVec[row] = xCur[10] - xCur[2];
+        Rdiag[row] = 0.8 * 0.8;
+        row++;
+      } else if (!isOneCam && xCur[2] < xCur[10]) {
+        // Physical solid-desk non-penetration: soft one-sided surface contact only when nib goes below paper (never affects pen lifts!)
+        H[row * STATE_DIM + 2] = 1.0;
+        rVec[row] = xCur[10] - xCur[2];
+        Rdiag[row] = 0.25 * 0.25;
+        row++;
+      }
+
+      if (row === 0) break;
+      const m = row;
+      const Htrim = m === maxRows ? H : H.subarray(0, m * STATE_DIM);
+      const HP = matMulFlat(Htrim, PPred, m, STATE_DIM, STATE_DIM);
+      const S = matMulBTFlat(HP, Htrim, m, STATE_DIM, m);
+      for (let i = 0; i < m; i++) S[i * m + i] += Rdiag[i];
+
+      const Kt = solveMultiRHS(S, HP, m, STATE_DIM);
+      if (!Kt) break;
+
+      // K = Kt^T (STATE_DIM x m)
+      const K = new Float64Array(STATE_DIM * m);
+      for (let i = 0; i < STATE_DIM; i++) {
+        for (let j = 0; j < m; j++) K[i * m + j] = Kt[j * STATE_DIM + i];
+      }
+
+      // Shifted IEKF innovation yLin = r + H * (xCur - xPred)
+      const yLin = new Float64Array(m);
+      for (let i = 0; i < m; i++) {
+        let corr = 0;
+        const ho = i * STATE_DIM;
+        for (let j = 0; j < STATE_DIM; j++) corr += Htrim[ho + j] * (xCur[j] - xPred[j]);
+        yLin[i] = rVec[i] + corr;
+      }
+
+      const xNext = new Float64Array(STATE_DIM);
+      let diffSq = 0;
+      for (let i = 0; i < STATE_DIM; i++) {
+        let dx = 0;
+        const ko = i * m;
+        for (let j = 0; j < m; j++) dx += K[ko + j] * yLin[j];
+        xNext[i] = xPred[i] + dx;
+        const d = xNext[i] - xCur[i];
+        diffSq += d * d;
+      }
+      // Keep stereographic lean within physically valid bounds (< ~150° from down)
+      const leanR = Math.hypot(xNext[6], xNext[7]);
+      if (leanR > 4.0) {
+        xNext[6] *= 4.0 / leanR;
+        xNext[7] *= 4.0 / leanR;
+      }
+      xNext[10] = Math.max(-6.0, Math.min(6.0, xNext[10]));
+
+      xCur = xNext;
+      finalH = Htrim;
+      finalK = K;
+      finalR = Rdiag;
+      finalM = m;
+      activeCamsUsed = camsNow;
+      if (Math.sqrt(diffSq) < 1e-4) break;
+    }
+
+    // Joseph-form covariance update for guaranteed symmetry & positive-definiteness
+    let PUpd = PPred;
+    if (finalH && finalK && finalM > 0) {
+      const IKH = new Float64Array(STATE_DIM * STATE_DIM);
+      for (let i = 0; i < STATE_DIM; i++) IKH[i * STATE_DIM + i] = 1;
+      for (let i = 0; i < STATE_DIM; i++) {
+        for (let j = 0; j < STATE_DIM; j++) {
+          let s = 0;
+          const ko = i * finalM;
+          for (let p = 0; p < finalM; p++) s += finalK[ko + p] * finalH[p * STATE_DIM + j];
+          IKH[i * STATE_DIM + j] -= s;
+        }
+      }
+      const tmp = matMulFlat(IKH, PPred, STATE_DIM, STATE_DIM, STATE_DIM);
+      PUpd = matMulBTFlat(tmp, IKH, STATE_DIM, STATE_DIM, STATE_DIM);
+      // Add K * diag(R) * K^T
+      for (let i = 0; i < STATE_DIM; i++) {
+        const ki = i * finalM;
+        for (let j = i; j < STATE_DIM; j++) {
+          const kj = j * finalM;
+          let s = 0;
+          for (let p = 0; p < finalM; p++) s += finalK[ki + p] * finalR[p] * finalK[kj + p];
+          PUpd[i * STATE_DIM + j] += s;
+          if (i !== j) PUpd[j * STATE_DIM + i] += s;
+        }
+      }
+      symmetrizeFlat(PUpd, STATE_DIM);
+    }
+
+    const fallback = activeCamsUsed < 2;
+    const zValid = !fallback;
+
+    // Asymmetric online paper Z-drift `bz` update:
+    // Pulls gently toward Nz when nib is near/on paper (`Nz - bz < 0.7 mm` & `|vNz| < 15 mm/s`),
+    // tighter when `Nz < bz - 0.12` (genuine paper penetration / downward drift), unbiased under zero-mean noise!
+    if (zValid && missMm <= 3.5 && !watchdog.bumpWarning) {
+      const dz = xCur[2] - xCur[10];
+      if (dz < 0.7 && Math.abs(xCur[5]) < 15.0) {
+        const sigBz = dz < -0.12 ? 1.4 : 3.2;
+        const rBz = sigBz * sigBz;
+        const pBz = PUpd[10 * STATE_DIM + 10];
+        const kBz = pBz / (pBz + rBz);
+        xCur[10] = Math.max(-6.0, Math.min(6.0, xCur[10] + kBz * dz));
+        PUpd[10 * STATE_DIM + 10] = Math.max(1e-6, (1 - kBz) * pBz);
+      }
+    }
+
+    state.initialized = true;
+    state.x = xCur;
+    state.P = PUpd;
+    state.lastT = tTarget;
+
+    const sample = this._formatStateOutput(xCur, state, {
+      tTarget,
+      zValid,
+      fallback,
+      missMm,
+      bumpAlert: watchdog.bumpWarning,
+      updateHyst: true,
+    });
+    state.lastSample = sample;
+
+    return {
+      sample,
+      xPred,
+      PPred,
+      F: Fmat,
+      xFilt: Float64Array.from(xCur),
+      PFilt: Float64Array.from(PUpd),
+      hasBreak,
+    };
+  }
+
+  /**
+   * Reconstruct metric 3D nib pose at physical timestamp `tTarget` (in Cam 2's clock) using arbitrary
    * stream buffers (defaults to live ring buffers; pass full recorded streams for offline replay!).
    */
   reconstructAt(tTarget, stream1 = this.buf1, stream2 = this.buf2) {
-    if (!this.calib) return null;
-    const { cam1, cam2, R, t, dt0Ms, du2Px, Lu, scaleMm, zThreshMm } = this.calib;
+    if (!this.calib || !this.geo) return null;
+    const { dt0Ms } = this.calib;
+    const { rs1, rs2 } = this.geo;
+    const s1 = resampleStreamAt(stream1, tTarget - dt0Ms, 120, rs1);
+    const s2 = resampleStreamAt(stream2, tTarget, 120, rs2);
 
-    const s1 = resampleStreamAt(stream1, tTarget - dt0Ms, 120);
-    const s2 = resampleStreamAt(stream2, tTarget, 120);
-
-    if (s1 && s2) {
-      const tri = triangulateCapRays(cam1, cam2, R, t, s1.x, s1.y, s2.x, s2.y, du2Px, s2.ux, s2.uy);
-      const missMm = tri.valid ? tri.dMiss * scaleMm : Infinity;
-      this.lastMissMm = Number.isFinite(missMm) ? missMm : this.lastMissMm;
-
-      // Bump / Center Stage watchdog: both trackers confident yet epipolar miss > 4.0 mm for 15+ frames
-      const bothHighConf = (s1.confidence ?? 100) >= 80 && (s2.confidence ?? 100) >= 80;
-      if (bothHighConf && missMm > 4.0) {
-        this.badMissStreak++;
-        if (this.badMissStreak >= 15) this.bumpWarning = true;
-      } else if (missMm <= 3.5) {
-        this.badMissStreak = 0;
-        this.bumpWarning = false;
-      }
-
-      if (tri.valid && missMm <= 3.5) {
-        const bar = intersectBarrelPlanes(cam1, cam2, R, s1.x, s1.y, s1.ux, s1.uy, s2.x, s2.y, s2.ux, s2.uy, du2Px);
-        if (bar) {
-          if (this.lastGoodT !== null && this.lastGoodLam1 !== null) {
-            const dt = (tTarget - this.lastGoodT) / 1000;
-            if (dt > 0.004 && dt < 0.15) {
-              const a = 0.35;
-              this.vLam1 = this.vLam1 * (1 - a) + ((tri.lam1 - this.lastGoodLam1) / dt) * a;
-              this.vLam2 = this.vLam2 * (1 - a) + ((tri.lam2 - this.lastGoodLam2) / dt) * a;
-            }
-          }
-          this.lastGoodD = bar.d;
-          this.lastGoodLam1 = tri.lam1;
-          this.lastGoodLam2 = tri.lam2;
-          this.lastGoodT = tTarget;
-          const N = add3(tri.T, scale3(bar.d, Lu));
-          const page = this._projectNibToPage(N);
-          // Metric pen-up/down with 0.25 mm hysteresis
-          const hyst = 0.25;
-          const penDown = this.lastPenDown
-            ? page.zMm < zThreshMm + hyst * 0.5
-            : page.zMm < zThreshMm - hyst * 0.5;
-          this.lastPenDown = penDown;
-          return {
-            valid: true,
-            xMm: page.xMm,
-            yMm: page.yMm,
-            zMm: page.zMm,
-            penDown,
-            zValid: true,
-            fallback: false,
-            missMm,
-            bumpWarning: this.bumpWarning,
-            lam1: tri.lam1,
-            lam2: tri.lam2,
-            d: bar.d,
-            t: tTarget,
-          };
-        }
-      }
-
-      // If stereo residual spiked (e.g. one tracker briefly glitched), fall back to higher-confidence camera
-      const pick = (s2.confidence ?? 0) >= (s1.confidence ?? 0) ? 2 : 1;
-      const fb = this._reconstructSingleCamFallback(pick, pick === 2 ? s2 : s1, tTarget);
-      if (fb) return { ...fb, missMm: Number.isFinite(missMm) ? missMm : fb.missMm };
-      return null;
-    }
-
-    if (s1) return this._reconstructSingleCamFallback(1, s1, tTarget);
-    if (s2) return this._reconstructSingleCamFallback(2, s2, tTarget);
-    return null;
+    const step = this._stepIEKF(this._live, tTarget, s1, s2, this);
+    this.bumpAlert = this.bumpWarning;
+    if (!step) return null;
+    this.lastGoodD = this._live.lastGoodD;
+    this.lastGoodLam1 = this._live.lastGoodLam1;
+    this.lastGoodLam2 = this._live.lastGoodLam2;
+    this.lastGoodT = tTarget;
+    this.lastPenDown = this._live.lastPenDown;
+    return step.sample;
   }
 
-  /** Live tick helper: reconstructs at 1-frame (~34 ms) lookahead behind newest Cam 2 timestamp. */
+  /**
+   * Live tick helper: computes the latest physical query timestamp valid in BOTH camera streams
+   * (handling positive, zero, AND negative `dt0Ms` as well as rolling-shutter cap timestamps,
+   * and seamlessly degrading to 1-camera fallback if either camera drops out!).
+   */
   reconstructLatest() {
-    if (!this.calib || this.buf2.length < 2) return null;
-    const latestT2 = this.buf2[this.buf2.length - 1].t;
-    const lookaheadMs = Math.max(0, 34 - Math.max(0, this.calib.dt0Ms));
-    const tQuery = latestT2 - Math.min(40, lookaheadMs);
+    if (!this.calib || !this.geo) return null;
+    const { dt0Ms, cam1, cam2 } = this.calib;
+    const { tRead1Ms, tRead2Ms } = this.geo;
+
+    const latestValidT = (buf, tReadMs, imgH) => {
+      for (let i = buf.length - 1; i >= 0; i--) {
+        if (buf[i].valid) return rowCapTimestamp(buf[i].t, buf[i].y, imgH, tReadMs);
+      }
+      return null;
+    };
+
+    const tMax1 = latestValidT(this.buf1, tRead1Ms, cam1.h);
+    const tMax2 = latestValidT(this.buf2, tRead2Ms, cam2.h);
+    if (tMax1 === null && tMax2 === null) return null;
+
+    let tQuery;
+    if (tMax1 !== null && tMax2 !== null) {
+      const t1InCam2Clock = tMax1 + dt0Ms;
+      // Overlap upper bound in Cam 2's clock — fixes negative dt0Ms lookahead bug!
+      if (Math.abs(tMax2 - t1InCam2Clock) <= 120) {
+        tQuery = Math.min(tMax2, t1InCam2Clock);
+      } else {
+        // One camera stalled > 120 ms -> advance on the fresher camera for 1-cam fallback
+        tQuery = Math.max(tMax2, t1InCam2Clock);
+      }
+    } else if (tMax2 !== null) {
+      tQuery = tMax2;
+    } else {
+      tQuery = tMax1 + dt0Ms;
+    }
+
     return this.reconstructAt(tQuery, this.buf1, this.buf2);
   }
 
   /**
-   * Post-recording zero-phase offline stereo reconstruction over complete raw dual streams.
-   * Uses exact centered 4-point Catmull-Rom interpolation + light zero-phase Gaussian smoothing
-   * (`smoothSigma = 0.65` frames @ 60fps ≈ 11 ms) to suppress white tracker angle jitter without
-   * rounding 5 Hz letter strokes, then re-applies metric pen-up/down hysteresis.
+   * Post-recording exact offline reconstruction over complete raw dual streams:
+   *   1. Forward tightly-coupled 11-state 3D rigid-rod IEKF (with RS row-timing + barrel de-skew)
+   *   2. Exact backward Rauch-Tung-Striebel (RTS) smoother:
+   *        G_k = P_{k|k} F_k^T P_{k+1|k}^{-1}
+   *        x_{k|N} = x_{k|k} + G_k (x_{k+1|N} - x_{k+1|k})
+   *      bridging 1-camera occlusion gaps smoothly from both sides with zero phase lag!
+   *   3. Metric pen-up/down hysteresis using drift-compensated `zMm = Nz - bz`.
    */
-  reconstructSeries(stream1, stream2, { smoothSigma = 0.65 } = {}) {
-    if (!this.calib || stream2.length < 4) return [];
-    const saved = {
-      d: this.lastGoodD,
-      l1: this.lastGoodLam1,
-      l2: this.lastGoodLam2,
-      pd: this.lastPenDown,
-      streak: this.badMissStreak,
-      warn: this.bumpWarning,
-      miss: this.lastMissMm,
-    };
-    this.lastGoodD = null;
-    this.lastGoodLam1 = null;
-    this.lastGoodLam2 = null;
-    this.lastPenDown = true;
-    this.badMissStreak = 0;
-    this.bumpWarning = false;
+  reconstructSeries(stream1, stream2) {
+    if (!this.calib || !this.geo || stream2.length < 4) return [];
+    const { dt0Ms, cam2 } = this.calib;
+    const { rs1, rs2, tRead2Ms } = this.geo;
 
-    const raw = [];
+    const localState = this._createFilterState();
+    const localWatchdog = { badMissStreak: 0, bumpWarning: false, lastMissMm: 0 };
+    const steps = [];
+
     for (let i = 0; i < stream2.length; i++) {
-      const out = this.reconstructAt(stream2[i].t, stream1, stream2);
-      if (out && out.valid) raw.push({ ...out, _srcIdx: i });
-    }
-
-    // Two-sided range bridging across brief 1-camera occlusions (<= 25 frames):
-    // linearly interpolate surviving camera's cap depth between exact stereo endpoints before & after gap!
-    let k = 0;
-    while (k < raw.length) {
-      if (!raw[k].fallback) { k++; continue; }
-      const gStart = k;
-      while (k < raw.length && raw[k].fallback) k++;
-      const gEnd = k; // exclusive
-      const prev = gStart > 0 && !raw[gStart - 1].fallback ? raw[gStart - 1] : null;
-      const next = gEnd < raw.length && !raw[gEnd].fallback ? raw[gEnd] : null;
-      if (prev && next && gEnd - gStart <= 25) {
-        const dtSpan = Math.max(1e-3, next.t - prev.t);
-        const prev2 = gStart > 1 && !raw[gStart - 2].fallback ? raw[gStart - 2] : null;
-        const next2 = gEnd + 1 < raw.length && !raw[gEnd + 1].fallback ? raw[gEnd + 1] : null;
-        const hermite = (v0, v1, vp, vn, u) => {
-          const m0 = vp !== null && prev2 ? ((v0 - vp) / Math.max(1e-3, prev.t - prev2.t)) * dtSpan : v1 - v0;
-          const m1 = vn !== null && next2 ? ((vn - v1) / Math.max(1e-3, next2.t - next.t)) * dtSpan : v1 - v0;
-          const u2 = u * u, u3 = u2 * u;
-          return (2 * u3 - 3 * u2 + 1) * v0 + (u3 - 2 * u2 + u) * m0 + (-2 * u3 + 3 * u2) * v1 + (u3 - u2) * m1;
-        };
-        for (let m = gStart; m < gEnd; m++) {
-          const u = (raw[m].t - prev.t) / dtSpan;
-          const s1 = resampleStreamAt(stream1, raw[m].t - this.calib.dt0Ms, 120);
-          const s2 = resampleStreamAt(stream2, raw[m].t, 120);
-          const camIdx = s1 ? 1 : s2 ? 2 : 0;
-          if (!camIdx) continue;
-          const lamInterp = camIdx === 1
-            ? hermite(prev.lam1, next.lam1, prev2 ? prev2.lam1 : null, next2 ? next2.lam1 : null, u)
-            : hermite(prev.lam2, next.lam2, prev2 ? prev2.lam2 : null, next2 ? next2.lam2 : null, u);
-          this.lastGoodD = normalize3(add3(scale3(prev.d, 1 - u), scale3(next.d, u)));
-          const bridged = this._reconstructSingleCamFallback(camIdx, camIdx === 1 ? s1 : s2, raw[m].t, lamInterp);
-          if (bridged) raw[m] = { ...bridged, _srcIdx: raw[m]._srcIdx };
-        }
+      const s2Raw = stream2[i];
+      const tTarget = s2Raw.valid ? rowCapTimestamp(s2Raw.t, s2Raw.y, cam2.h, tRead2Ms) : s2Raw.t;
+      const s1 = resampleStreamAt(stream1, tTarget - dt0Ms, 120, rs1);
+      const s2 = s2Raw.valid ? resampleStreamAt(stream2, tTarget, 120, rs2) : null;
+      const step = this._stepIEKF(localState, tTarget, s1, s2, localWatchdog);
+      if (step && !step.reused && step.sample && step.sample.valid) {
+        steps.push({ ...step, _srcIdx: i });
       }
     }
 
-    this.lastGoodD = saved.d;
-    this.lastGoodLam1 = saved.l1;
-    this.lastGoodLam2 = saved.l2;
-    this.lastPenDown = saved.pd;
-    this.badMissStreak = saved.streak;
-    this.bumpWarning = saved.warn;
-    this.lastMissMm = saved.miss;
+    const N = steps.length;
+    if (N === 0) return [];
 
-    if (raw.length < 5 || smoothSigma < 0.25) return raw;
+    // Exact backward Rauch-Tung-Striebel (RTS) pass
+    const xSmooth = new Array(N);
+    const PSmooth = new Array(N);
+    xSmooth[N - 1] = steps[N - 1].xFilt;
+    PSmooth[N - 1] = steps[N - 1].PFilt;
 
-    const n = raw.length;
-    const rad = Math.max(1, Math.min(4, Math.ceil(smoothSigma * 2.5)));
-    const kern = [];
-    for (let k = -rad; k <= rad; k++) kern.push(Math.exp(-(k * k) / (2 * smoothSigma * smoothSigma)));
+    for (let k = N - 2; k >= 0; k--) {
+      const cur = steps[k];
+      const nxt = steps[k + 1];
+      if (nxt.hasBreak) {
+        xSmooth[k] = cur.xFilt;
+        PSmooth[k] = cur.PFilt;
+        continue;
+      }
 
-    const smoothKey = (key, onlyZValid = false) => {
-      const arr = new Float64Array(n);
-      for (let i = 0; i < n; i++) {
-        let sum = 0, wsum = 0;
-        const ti = raw[i].t;
-        for (let k = -rad; k <= rad; k++) {
-          const j = i + k;
-          if (j < 0 || j >= n) continue;
-          if (Math.abs(raw[j].t - ti) > 85) continue;
-          if (onlyZValid && !raw[j].zValid) continue;
-          const w = kern[k + rad];
-          sum += raw[j][key] * w;
-          wsum += w;
+      // Solve P_{k+1|k} * G_k^T = F_k * P_{k|k} -> G_k = (G_k^T)^T
+      const FP = matMulFlat(nxt.F, cur.PFilt, STATE_DIM, STATE_DIM, STATE_DIM);
+      const Gt = solveMultiRHS(nxt.PPred, FP, STATE_DIM, STATE_DIM);
+      if (!Gt) {
+        xSmooth[k] = cur.xFilt;
+        PSmooth[k] = cur.PFilt;
+        continue;
+      }
+      const G = new Float64Array(STATE_DIM * STATE_DIM);
+      for (let i = 0; i < STATE_DIM; i++) {
+        for (let j = 0; j < STATE_DIM; j++) G[i * STATE_DIM + j] = Gt[j * STATE_DIM + i];
+      }
+
+      // x_{k|N} = x_{k|k} + G_k * (x_{k+1|N} - x_{k+1|k})
+      const dx = new Float64Array(STATE_DIM);
+      for (let i = 0; i < STATE_DIM; i++) dx[i] = xSmooth[k + 1][i] - nxt.xPred[i];
+      const xs = new Float64Array(STATE_DIM);
+      for (let i = 0; i < STATE_DIM; i++) {
+        let sum = cur.xFilt[i];
+        const go = i * STATE_DIM;
+        for (let j = 0; j < STATE_DIM; j++) sum += G[go + j] * dx[j];
+        xs[i] = sum;
+      }
+      const leanR = Math.hypot(xs[6], xs[7]);
+      if (leanR > 4.0) {
+        xs[6] *= 4.0 / leanR;
+        xs[7] *= 4.0 / leanR;
+      }
+      xs[10] = Math.max(-6.0, Math.min(6.0, xs[10]));
+      xSmooth[k] = xs;
+
+      // P_{k|N} = P_{k|k} + G_k * (P_{k+1|N} - P_{k+1|k}) * G_k^T
+      const dP = new Float64Array(STATE_DIM * STATE_DIM);
+      for (let i = 0; i < dP.length; i++) dP[i] = PSmooth[k + 1][i] - nxt.PPred[i];
+      const GdP = matMulFlat(G, dP, STATE_DIM, STATE_DIM, STATE_DIM);
+      const GdPGt = matMulBTFlat(GdP, G, STATE_DIM, STATE_DIM, STATE_DIM);
+      const Ps = new Float64Array(STATE_DIM * STATE_DIM);
+      for (let i = 0; i < Ps.length; i++) Ps[i] = cur.PFilt[i] + GdPGt[i];
+      symmetrizeFlat(Ps, STATE_DIM);
+      PSmooth[k] = Ps;
+    }
+
+    // Format smoothed trajectory with clean forward pen-up/down hysteresis
+    const outState = this._createFilterState();
+    const out = new Array(N);
+    for (let k = 0; k < N; k++) {
+      const s = steps[k].sample;
+      const formatted = this._formatStateOutput(xSmooth[k], outState, {
+        tTarget: s.t,
+        zValid: s.zValid,
+        fallback: s.fallback,
+        missMm: s.missMm,
+        bumpAlert: s.bumpAlert,
+        updateHyst: true,
+      });
+      out[k] = { ...formatted, _srcIdx: steps[k]._srcIdx };
+    }
+    return out;
+  }
+
+  /**
+   * Compute 1D epipolar geometry & 25-step depth-ray probes in `targetCam` (1 or 2) from
+   * the peer camera's current valid sample. Strictly clipped above `targetBlindfoldRatio * H`
+   * and shifted by `du2Px` so probes land directly on the target tracker's click point!
+   *
+   * Returns `{ line: [a, b, c], probes: [{ x, y, thetaRad }], thetaHatRad, du2Px }` or `null`.
+   */
+  getEpipolarPrior(targetCam, peerSample, targetBlindfoldRatio = 0.90) {
+    if (!this.calib || !this.geo || !peerSample || !peerSample.valid) return null;
+    if (targetCam !== 1 && targetCam !== 2) return null;
+
+    const { cam1, cam2, R, du2Px = 0, np } = this.calib;
+    const { scaleMm, Lmm, p0Mm, tMm, O2Mm, F } = this.geo;
+    if (!F) return null;
+
+    const targetCamObj = targetCam === 1 ? cam1 : cam2;
+    const yMax = Math.max(4, Math.min(targetCamObj.h - 2, targetBlindfoldRatio * targetCamObj.h));
+    const stepPx = 40;
+
+    // Expected 3D barrel direction projected onto the peer camera's current barrel plane
+    const dPrior = this.lastGoodD || scale3(np, -1);
+    let dProj = dPrior;
+
+    const probes = [];
+    let thetaCenter = 0;
+    let line = null;
+
+    if (targetCam === 2) {
+      // Peer is Cam 1 -> project depth ray into Cam 2
+      const v1 = pixelToRay(cam1, peerSample.x, peerSample.y);
+      const q1 = pixelToRay(cam1, peerSample.x + stepPx * peerSample.ux, peerSample.y + stepPx * peerSample.uy);
+      const n1Raw = cross3(v1, q1);
+      if (norm3(n1Raw) > 1e-8) {
+        const n1 = normalize3(n1Raw);
+        const proj = sub3(dPrior, scale3(n1, dot3(dPrior, n1)));
+        if (norm3(proj) > 1e-5) {
+          dProj = normalize3(proj);
+          if (dot3(dProj, sub3(q1, v1)) < 0) dProj = scale3(dProj, -1);
         }
-        arr[i] = wsum > 0 ? sum / wsum : raw[i][key];
       }
-      return arr;
-    };
+      const d2 = mul3x3Vec(R, dProj);
 
-    const sx = smoothKey('xMm');
-    const sy = smoothKey('yMm');
-    const sz = smoothKey('zMm', true);
-    const { zThreshMm } = this.calib;
-    let penDown = true;
-    return raw.map((p, i) => {
-      const zMm = p.zValid ? sz[i] : 0;
-      if (p.zValid) {
-        penDown = penDown ? zMm < zThreshMm + 0.12 : zMm < zThreshMm - 0.12;
+      const fallbackDepth = Math.max(150, norm3(sub3(p0Mm, scale3(dProj, Lmm * 0.8))));
+      const lastDepthMm = this.lastGoodLam1 && this.lastGoodLam1 > 1e-4 ? this.lastGoodLam1 * scaleMm : fallbackDepth;
+      const steps = 25;
+
+      // Center probe angle at lastDepthMm
+      const P2mid = add3(mul3x3Vec(R, scale3(v1, lastDepthMm)), tMm);
+      if (P2mid[2] > 20) {
+        const am = d2[0] * P2mid[2] - P2mid[0] * d2[2];
+        const bm = d2[1] * P2mid[2] - P2mid[1] * d2[2];
+        thetaCenter = Math.atan2(am, bm);
       }
-      return { ...p, xMm: sx[i], yMm: sy[i], zMm, penDown };
-    });
+
+      for (let k = 0; k < steps; k++) {
+        const u = (2 * k) / (steps - 1) - 1;
+        const offsetMm = 65 * (0.42 * u + 0.58 * u * u * u);
+        const lamMm = Math.max(80, lastDepthMm + offsetMm);
+        const Pw = scale3(v1, lamMm);
+        const P2 = add3(mul3x3Vec(R, Pw), tMm);
+        if (P2[2] <= 20) continue;
+        const pCap2 = projectPoint(cam2, P2);
+        if (!pCap2) continue;
+        const a = d2[0] * P2[2] - P2[0] * d2[2];
+        const b = d2[1] * P2[2] - P2[1] * d2[2];
+        const thetaRad = Math.atan2(a, b);
+        // Cam 2 tracker tracks p_obs2 = p_cap2 - du2Px * u2
+        const x = pCap2[0] - du2Px * Math.sin(thetaRad);
+        const y = pCap2[1] - du2Px * Math.cos(thetaRad);
+        if (x >= 2 && x < cam2.w - 2 && y >= 2 && y < yMax) {
+          probes.push({ x, y, thetaRad });
+        }
+      }
+
+      const l2 = mul3x3Vec(F, [peerSample.x, peerSample.y, 1]);
+      const ln = Math.hypot(l2[0], l2[1]);
+      if (ln > 1e-12) {
+        const a = l2[0] / ln, b = l2[1] / ln;
+        // Shift line constant so |a*x_obs2 + b*y_obs2 + c| = 0 at Cam 2's tracked click point!
+        const c = l2[2] / ln + du2Px * (a * Math.sin(thetaCenter) + b * Math.cos(thetaCenter));
+        line = [a, b, c];
+      }
+    } else {
+      // Peer is Cam 2 -> apply +du2Px to get true cap pixel, then project depth ray into Cam 1
+      const x2c = peerSample.x + du2Px * peerSample.ux;
+      const y2c = peerSample.y + du2Px * peerSample.uy;
+      const v2 = mul3x3TVec(R, pixelToRay(cam2, x2c, y2c));
+      const q2 = mul3x3TVec(R, pixelToRay(cam2, x2c + stepPx * peerSample.ux, y2c + stepPx * peerSample.uy));
+      const n2Raw = cross3(v2, q2);
+      if (norm3(n2Raw) > 1e-8) {
+        const n2 = normalize3(n2Raw);
+        const proj = sub3(dPrior, scale3(n2, dot3(dPrior, n2)));
+        if (norm3(proj) > 1e-5) {
+          dProj = normalize3(proj);
+          if (dot3(dProj, sub3(q2, v2)) < 0) dProj = scale3(dProj, -1);
+        }
+      }
+
+      const fallbackDepth = Math.max(150, norm3(sub3(sub3(p0Mm, scale3(dProj, Lmm * 0.8)), O2Mm)));
+      const lastDepthMm = this.lastGoodLam2 && this.lastGoodLam2 > 1e-4 ? this.lastGoodLam2 * scaleMm : fallbackDepth;
+      const steps = 25;
+
+      const P1mid = add3(O2Mm, scale3(v2, lastDepthMm));
+      if (P1mid[2] > 20) {
+        const am = dProj[0] * P1mid[2] - P1mid[0] * dProj[2];
+        const bm = dProj[1] * P1mid[2] - P1mid[1] * dProj[2];
+        thetaCenter = Math.atan2(am, bm);
+      }
+
+      for (let k = 0; k < steps; k++) {
+        const u = (2 * k) / (steps - 1) - 1;
+        const offsetMm = 65 * (0.42 * u + 0.58 * u * u * u);
+        const lamMm = Math.max(80, lastDepthMm + offsetMm);
+        const P1 = add3(O2Mm, scale3(v2, lamMm));
+        if (P1[2] <= 20) continue;
+        const pCap1 = projectPoint(cam1, P1);
+        if (!pCap1) continue;
+        const a = dProj[0] * P1[2] - P1[0] * dProj[2];
+        const b = dProj[1] * P1[2] - P1[1] * dProj[2];
+        const thetaRad = Math.atan2(a, b);
+        if (pCap1[0] >= 2 && pCap1[0] < cam1.w - 2 && pCap1[1] >= 2 && pCap1[1] < yMax) {
+          probes.push({ x: pCap1[0], y: pCap1[1], thetaRad });
+        }
+      }
+
+      const l1 = mul3x3TVec(F, [x2c, y2c, 1]);
+      const ln = Math.hypot(l1[0], l1[1]);
+      if (ln > 1e-12) {
+        line = [l1[0] / ln, l1[1] / ln, l1[2] / ln];
+      }
+    }
+
+    if (!line) return null;
+    const thetaHatRad = probes.length > 0 ? probes[probes.length >> 1].thetaRad : thetaCenter;
+    return { line, probes, thetaHatRad, du2Px };
   }
 
   /**
@@ -1348,7 +2295,11 @@ export class StereoReconstructor {
   verifyLiveCalibration(stream1 = this.buf1, stream2 = this.buf2) {
     if (!this.calib) return { ok: false, medianMissMm: Infinity, pairs: 0 };
     const { cam1, cam2, R, t, dt0Ms, du2Px, scaleMm } = this.calib;
-    const pairs = StereoCalibrator.buildSyncPairs(stream1, stream2, dt0Ms, 30);
+    const tRead1Ms = this.geo?.tRead1Ms ?? 0;
+    const tRead2Ms = this.geo?.tRead2Ms ?? 0;
+    const pairs = StereoCalibrator.buildSyncPairs(stream1, stream2, dt0Ms, 30, {
+      cam1, cam2, tRead1Ms, tRead2Ms,
+    });
     if (pairs.length < 8) return { ok: false, medianMissMm: Infinity, pairs: pairs.length };
     const misses = [];
     for (const p of pairs) {

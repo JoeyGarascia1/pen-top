@@ -23,7 +23,7 @@ N_SYM = len(VOCAB)  # 39: blank + 38 characters
 SPACE = 1
 SAFE = "".join(chr(c) for c in range(33, 127) if chr(c) not in '"\\')
 DEFAULTS = dict(width=48, alpha=0.6, beta=0.0, gamma=1.5, temperature=1.15, topK=8, minLogProb=-6.0, blankSkip=-0.02, wordShare=0.8, floor=0.08,
-                nbest=8, leverSharpness=4.0)
+                nbest=8, leverSharpness=4.0, entropyGateMin=1.0, entropyRef=0.75)
 
 
 def levenshtein(a, b) -> int:
@@ -168,10 +168,10 @@ class WordLexicon:
 
 
 class _Node:
-    __slots__ = ("par", "c", "st", "lm", "nw", "nc", "pb", "pn", "qb", "qn", "t", "kids", "tot")
+    __slots__ = ("par", "c", "st", "lm", "nw", "nc", "gsum", "pb", "pn", "qb", "qn", "t", "kids", "tot")
 
-    def __init__(self, par, c, st, lm, nw, nc):
-        self.par, self.c, self.st, self.lm, self.nw, self.nc = par, c, st, lm, nw, nc
+    def __init__(self, par, c, st, lm, nw, nc, gsum=0.0):
+        self.par, self.c, self.st, self.lm, self.nw, self.nc, self.gsum = par, c, st, lm, nw, nc, gsum
         self.pb = self.pn = self.qb = self.qn = NEG
         self.t = -1
         self.kids = {}
@@ -184,6 +184,7 @@ def beam_nbest(log_probs: np.ndarray, lexicon: WordLexicon | None = None, **over
     if lexicon is not None:
         lexicon.set_mix(o["wordShare"], o["floor"])
     alpha, beta, gamma = o["alpha"], o["beta"], o["gamma"]
+    ent_min, ent_ref = o["entropyGateMin"], o["entropyRef"]
     x = np.asarray(log_probs, dtype=np.float64) / o["temperature"]
     m = x.max(axis=1, keepdims=True)
     x = x - (m + np.log(np.exp(x - m).sum(axis=1, keepdims=True)))
@@ -195,11 +196,25 @@ def beam_nbest(log_probs: np.ndarray, lexicon: WordLexicon | None = None, **over
         frames.append(t)
         prev = t
 
-    root = _Node(None, 0, lexicon.start() if lexicon else None, 0.0, 0, 0)
+    root = _Node(None, 0, lexicon.start() if lexicon else None, 0.0, 0, 0, 0.0)
     root.pb = 0.0
     beams = [root]
     for t in frames:
         row = x[t].tolist()
+        if ent_min < 1.0:
+            ent = 0.0
+            for v in row:
+                p = math.exp(v)
+                if p > 0.0:
+                    ent -= p * v
+            u = ent / ent_ref if ent_ref > 0.0 else 1.0
+            if u < 0.0:
+                u = 0.0
+            elif u > 1.0:
+                u = 1.0
+            g_t = ent_min + (1.0 - ent_min) * u
+        else:
+            g_t = 1.0
         ids = [c for c in range(1, N_SYM) if row[c] >= o["minLogProb"]]
         if len(ids) > o["topK"]:
             ids = sorted(ids, key=lambda c: -row[c])[: o["topK"]]
@@ -219,7 +234,7 @@ def beam_nbest(log_probs: np.ndarray, lexicon: WordLexicon | None = None, **over
                 k = n.kids.get(c)
                 if k is None:
                     st, d = lexicon.step(n.st, c) if lexicon else (None, 0.0)
-                    k = n.kids[c] = _Node(n, c, st, n.lm + d, n.nw + (c == SPACE), n.nc + 1)
+                    k = n.kids[c] = _Node(n, c, st, n.lm + d * g_t, n.nw + (c == SPACE), n.nc + 1, n.gsum + g_t)
                 if k.t != t:
                     k.t, k.qb, k.qn = t, NEG, NEG
                     nxt.append(k)
@@ -238,7 +253,8 @@ def beam_nbest(log_probs: np.ndarray, lexicon: WordLexicon | None = None, **over
         if n.c > SPACE:  # close the last word
             nw += 1
             if lexicon:
-                lm += lexicon.step(n.st, SPACE)[1]
+                cg = (n.gsum / n.nc) if (ent_min < 1.0 and n.nc > 0) else 1.0
+                lm += lexicon.step(n.st, SPACE)[1] * cg
         chars, y = [], n
         while y.par is not None:
             chars.append(VOCAB[y.c])

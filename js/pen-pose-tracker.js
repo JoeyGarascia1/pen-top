@@ -28,6 +28,7 @@ export class PenPoseTracker {
     this._absBuf = [];
     this._patchCoarse = new Float32Array(0);
     this._patchFull = new Float32Array(0);
+    this._bestPatch = new Float32Array(0);
     this.unlock();
   }
 
@@ -157,6 +158,7 @@ export class PenPoseTracker {
     this._refJ = new Float32Array(U.length * 3);
     this._patchFull = new Float32Array(U.length);
     this._patchCoarse = new Float32Array(this.coarse.length);
+    this._bestPatch = new Float32Array(U.length);
   }
 
   samplePatch(im, x, y, th, idx = null, outBuf = null) {
@@ -283,50 +285,186 @@ export class PenPoseTracker {
     return { normX: this.x / this.hdW, normY: this.y / this.hdH, polarity: 0, contrast: Math.round(f.s * 100), lum: 0, angleDeg: this.th / DEG, widthPx: f.w };
   }
 
-  trackFrame(timestampMs, bf, sample, procW = 384, procH = 216) {
+  trackFrame(timestampMs, bf, sample, procW = 384, procH = 216, opts = {}) {
     if (!this.active) return null;
+    if (procW && typeof procW === 'object') {
+      opts = procW;
+      procW = 384;
+      procH = 216;
+    }
     const t0 = performance.now(), o = this.o, sRes = this.resScale();
     const searchR = o.searchR * sRes, lostR = o.lostR * sRes;
     const R = this.lostFrames > 1 ? Math.min(lostR, searchR + 14 * sRes * this.lostFrames) : searchR;
     const px = this.x + this.vx * 0.8, py = this.y + this.vy * 0.8, pth = this.th + this.vth * 0.5;
-    const L = o.len * sRes + 8 * sRes, ex = Math.sin(pth) * L, ey = Math.cos(pth) * L, m = R + this.halfW + 14 * sRes;
-    const im = this.grab(Math.min(px, px + ex) - m, py - m, Math.max(px, px + ex) + m, py + ey + m, bf, sample);
-    if (!im) return this.lostResult(px, py, R, bf, procW, procH, t0);
-
+    const L = o.len * sRes + 8 * sRes;
     const minStd = Math.max(4.0, this.anchorStd * 0.25);
+    const need = this.lostFrames > 1 ? o.minScore + 0.08 : o.minScore;
+    const bfYMax = bf * this.hdH;
+
+    // Parse optional epipolar prior from StereoReconstructor.getEpipolarPrior(...)
+    const epiPrior = opts?.epipolarPrior || null;
+    let epiA = 0, epiB = 0, epiC = 0, hasEpiLine = false;
+    if (epiPrior?.line && epiPrior.line.length === 3) {
+      const [la, lb, lc] = epiPrior.line;
+      const ln = Math.hypot(la, lb);
+      if (ln > 1e-9) { epiA = la / ln; epiB = lb / ln; epiC = lc / ln; hasEpiLine = true; }
+    }
+
     let best = null;
-    const tryPose = (c, tpl, bias = 0) => {
-      const p = this.refine(im, tpl, c.x, c.y, c.th);
-      if (!p || Math.hypot(p.x - px, p.y - py) > R + 12 || Math.abs(p.th) > 78 * DEG) return;
-      const patch = this.samplePatch(im, p.x, p.y, p.th, null, this._patchFull);
+    let activeIm = null;
+
+    const tryPoseOn = (img, c, tpl, bias = 0, maxJumpFrom = null, maxJumpR = R + 12) => {
+      const p = this.refine(img, tpl, c.x, c.y, c.th);
+      if (!p || Math.abs(p.th) > 78 * DEG || p.y >= bfYMax || p.y < 0 || p.x < 0 || p.x >= this.hdW) return;
+      const rx = maxJumpFrom ? maxJumpFrom.x : px;
+      const ry = maxJumpFrom ? maxJumpFrom.y : py;
+      if (Math.hypot(p.x - rx, p.y - ry) > maxJumpR) return;
+      const patch = this.samplePatch(img, p.x, p.y, p.th, null, this._patchFull);
       if (this.patchStd(patch) < minStd) return; // reject flat/empty background
       const s = this.ncc(patch, tpl) - bias;
-      if (!best || s > best.s + 0.003) best = { ...p, s, patch: patch.slice(), tpl };
+      if (!best || s > best.s + 0.003) {
+        this._bestPatch.set(patch);
+        best = { x: p.x, y: p.y, th: p.th, s, patch: this._bestPatch, tpl };
+        activeIm = img;
+      }
     };
-    // 1. Predicted pose. Normally enough.
-    if (this.lostFrames === 0) { tryPose({ x: px, y: py, th: pth }, this.tpl); tryPose({ x: this.x, y: this.y, th: this.th }, this.tpl); }
-    // 2. Coarse search over position and angle when that does not match well
-    if (!best || best.s < 0.85) {
-      const angs = this.lostFrames > 1 ? [-24, -16, -8, 0, 8, 16, 24] : [-6, 0, 6];
-      const tpls = this.lostFrames > 1 ? [this.tpl, ...this.bank.slice(-3)] : [this.tpl], st = this.lostFrames > 1 ? 6 : 5;
-      for (const tpl of tpls) {
-        const cands = [];
-        for (const da of angs) for (let dy = -R; dy <= R; dy += st) for (let dx = -R; dx <= R; dx += st) {
-          if (dx * dx + dy * dy > R * R) continue;
-          const th = pth + da * DEG, X = px + dx, Y = py + dy;
-          const s = this.ncc(this.samplePatch(im, X, Y, th, this.coarse, this._patchCoarse), tpl, this.coarse) - 0.0012 * Math.hypot(dx, dy);
-          if (cands.length < 4 || s > cands[cands.length - 1].s) {
-            const near = cands.find((c) => Math.hypot(c.x - X, c.y - Y) < 9);
-            if (near) { if (s > near.s) Object.assign(near, { s, x: X, y: Y, th }); }
-            else cands.push({ s, x: X, y: Y, th });
-            cands.sort((a, b) => b.s - a.s);
-            if (cands.length > 4) cands.pop();
+
+    // 0. Fast 1-frame 1D epipolar re-lock (full-frame reach, < 1 ms) when lost and peer camera is valid!
+    const epiProbes = this.lostFrames > 0 && epiPrior?.probes?.length ? epiPrior.probes : null;
+    if (epiProbes) {
+      let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+      const pad = this.halfW + 22 * sRes;
+      for (let i = 0; i < epiProbes.length; i++) {
+        const pr = epiProbes[i];
+        const sx = Math.sin(pr.thetaRad) * L, sy = Math.cos(pr.thetaRad) * L;
+        const xLo = Math.min(pr.x, pr.x + sx) - pad;
+        const xHi = Math.max(pr.x, pr.x + sx) + pad;
+        const yLo = pr.y - pad;
+        const yHi = pr.y + sy + pad;
+        if (xLo < minX) minX = xLo;
+        if (xHi > maxX) maxX = xHi;
+        if (yLo < minY) minY = yLo;
+        if (yHi > maxY) maxY = yHi;
+      }
+      const epiIm = this.grab(minX, minY, maxX, maxY, bf, sample);
+      if (epiIm) {
+        // Transverse unit normal to epipolar line for [-4, 0, +4] px offsets
+        let nx = hasEpiLine ? epiA : 0;
+        let ny = hasEpiLine ? epiB : 1;
+        if (!hasEpiLine && epiProbes.length >= 2) {
+          const p0 = epiProbes[0], p1 = epiProbes[epiProbes.length - 1];
+          const dm = Math.hypot(p1.x - p0.x, p1.y - p0.y);
+          if (dm > 1e-4) { nx = -(p1.y - p0.y) / dm; ny = (p1.x - p0.x) / dm; }
+        }
+        const transOffs = [-4 * sRes, 0, 4 * sRes];
+        const angOffs = [-8 * DEG, 0, 8 * DEG];
+        const epiTpls = this.lostFrames > 1 && this.anchor !== this.tpl ? [this.tpl, this.anchor] : [this.tpl];
+        const sepPx = 9 * sRes;
+
+        for (const tpl of epiTpls) {
+          const cands = [];
+          for (let pi = 0; pi < epiProbes.length; pi++) {
+            const pr = epiProbes[pi];
+            for (let oi = 0; oi < 3; oi++) {
+              const X = pr.x + nx * transOffs[oi];
+              const Y = pr.y + ny * transOffs[oi];
+              if (Y >= bfYMax || Y < 0 || X < 0 || X >= this.hdW) continue;
+              for (let ai = 0; ai < 3; ai++) {
+                const th = pr.thetaRad + angOffs[ai];
+                if (Math.abs(th) > 78 * DEG) continue;
+                const s = this.ncc(this.samplePatch(epiIm, X, Y, th, this.coarse, this._patchCoarse), tpl, this.coarse);
+                if (cands.length < 4 || s > cands[cands.length - 1].s) {
+                  let near = null;
+                  for (let ci = 0; ci < cands.length; ci++) {
+                    if (Math.hypot(cands[ci].x - X, cands[ci].y - Y) < sepPx) { near = cands[ci]; break; }
+                  }
+                  if (near) { if (s > near.s) { near.s = s; near.x = X; near.y = Y; near.th = th; } }
+                  else cands.push({ s, x: X, y: Y, th });
+                  cands.sort((a, b) => b.s - a.s);
+                  if (cands.length > 4) cands.pop();
+                }
+              }
+            }
+          }
+          for (const c of cands) {
+            tryPoseOn(epiIm, c, tpl, 0.015, c, 24 * sRes);
+          }
+          if (best && best.s >= need + 0.08) break;
+        }
+
+        // If epipolar crop was downscaled (wide full-frame strip), polish at crisp 1:1 HD resolution
+        if (best && best.s >= need && (epiIm.sx > 1.15 || epiIm.sy > 1.15)) {
+          const bx = best.x, by = best.y, bth = best.th;
+          const bEx = Math.sin(bth) * L, bEy = Math.cos(bth) * L;
+          const lm = 36 * sRes + this.halfW;
+          const hdIm = this.grab(Math.min(bx, bx + bEx) - lm, by - lm, Math.max(bx, bx + bEx) + lm, by + bEy + lm, bf, sample);
+          if (hdIm) {
+            const pHd = this.refine(hdIm, best.tpl, bx, by, bth, 10);
+            if (pHd && Math.hypot(pHd.x - bx, pHd.y - by) < 16 * sRes && Math.abs(pHd.th) <= 78 * DEG && pHd.y < bfYMax) {
+              const patch = this.samplePatch(hdIm, pHd.x, pHd.y, pHd.th, null, this._patchFull);
+              if (this.patchStd(patch) >= minStd) {
+                const sHd = this.ncc(patch, best.tpl);
+                if (sHd >= need) {
+                  this._bestPatch.set(patch);
+                  best = { x: pHd.x, y: pHd.y, th: pHd.th, s: sHd, patch: this._bestPatch, tpl: best.tpl };
+                  activeIm = hdIm;
+                }
+              }
+            }
           }
         }
-        for (const c of cands) tryPose(c, tpl, 0.02);
+        // Discard weak epipolar match so normal 2D search gets a clean fallback attempt
+        if (best && best.s < need) { best = null; activeIm = null; }
       }
     }
-    const need = this.lostFrames > 1 ? o.minScore + 0.08 : o.minScore;
+
+    // Normal tracking & fallback 2D search around predicted pose
+    if (!best) {
+      const ex = Math.sin(pth) * L, ey = Math.cos(pth) * L, m = R + this.halfW + 14 * sRes;
+      const im = this.grab(Math.min(px, px + ex) - m, py - m, Math.max(px, px + ex) + m, py + ey + m, bf, sample);
+      if (!im) return this.lostResult(px, py, R, bf, procW, procH, t0);
+      activeIm = im;
+
+      // 1. Predicted pose. Normally enough.
+      if (this.lostFrames === 0) {
+        tryPoseOn(im, { x: px, y: py, th: pth }, this.tpl);
+        tryPoseOn(im, { x: this.x, y: this.y, th: this.th }, this.tpl);
+      }
+      // 2. Coarse search over position and angle when that does not match well
+      if (!best || best.s < 0.85) {
+        const angs = this.lostFrames > 1 ? [-24, -16, -8, 0, 8, 16, 24] : [-6, 0, 6];
+        const tpls = this.lostFrames > 1 ? [this.tpl, ...this.bank.slice(-3)] : [this.tpl], st = this.lostFrames > 1 ? 6 : 5;
+        for (const tpl of tpls) {
+          const cands = [];
+          for (const da of angs) for (let dy = -R; dy <= R; dy += st) for (let dx = -R; dx <= R; dx += st) {
+            if (dx * dx + dy * dy > R * R) continue;
+            const th = pth + da * DEG, X = px + dx, Y = py + dy;
+            const rawNcc = this.ncc(this.samplePatch(im, X, Y, th, this.coarse, this._patchCoarse), tpl, this.coarse);
+            let s = rawNcc - 0.0012 * Math.hypot(dx, dy);
+            // Soft epipolar penalty ONLY when candidate NCC < 0.85 (never masks a real camera bump!)
+            if (hasEpiLine && rawNcc < 0.85) {
+              const dEpi = Math.abs(epiA * X + epiB * Y + epiC);
+              if (dEpi > 4.0) {
+                const exEpi = dEpi - 4.0;
+                s -= 0.002 * exEpi * exEpi;
+              }
+            }
+            if (cands.length < 4 || s > cands[cands.length - 1].s) {
+              let near = null;
+              for (let ci = 0; ci < cands.length; ci++) {
+                if (Math.hypot(cands[ci].x - X, cands[ci].y - Y) < 9) { near = cands[ci]; break; }
+              }
+              if (near) { if (s > near.s) { near.s = s; near.x = X; near.y = Y; near.th = th; } }
+              else cands.push({ s, x: X, y: Y, th });
+              cands.sort((a, b) => b.s - a.s);
+              if (cands.length > 4) cands.pop();
+            }
+          }
+          for (const c of cands) tryPoseOn(im, c, tpl, 0.02);
+        }
+      }
+    }
+
     if (!best || best.s < need) return this.lostResult(px, py, R, bf, procW, procH, t0);
     // Guard against sticking to background edges after the pen leaves the frame
     const anchorSim = this.ncc(best.patch, this.anchor);
@@ -335,17 +473,22 @@ export class PenPoseTracker {
       for (const bt of this.bank) bankBest = Math.max(bankBest, this.ncc(best.patch, bt));
       if (bankBest < 0.50) return this.lostResult(px, py, R, bf, procW, procH, t0);
     }
-    if (best.tpl !== this.tpl && this.lostFrames > 1) this.tpl = best.tpl.slice();
+    if (best.tpl !== this.tpl && this.lostFrames > 1) this.tpl.set(best.tpl);
 
     // 3. Remove drift against the locked template while the pen still looks the same
-    const a = this.refine(im, this.anchor, best.x, best.y, best.th, 8);
+    const a = activeIm ? this.refine(activeIm, this.anchor, best.x, best.y, best.th, 8) : null;
     if (a && Math.hypot(a.x - best.x, a.y - best.y) < 6 && Math.abs(a.th - best.th) < 4 * DEG) {
-      const patch = this.samplePatch(im, a.x, a.y, a.th, null, this._patchFull), sa = this.ncc(patch, this.anchor);
-      if (sa > o.anchorMin) best = { ...a, s: Math.max(best.s, sa), patch: patch.slice() };
+      const patch = this.samplePatch(activeIm, a.x, a.y, a.th, null, this._patchFull), sa = this.ncc(patch, this.anchor);
+      if (sa > o.anchorMin) {
+        this._bestPatch.set(patch);
+        best = { x: a.x, y: a.y, th: a.th, s: Math.max(best.s, sa), patch: this._bestPatch, tpl: best.tpl };
+      }
     }
     const jump = Math.hypot(best.x - px, best.y - py);
-    // Only adapt template while still correlated with original pen anchor (blocks morphing into background!)
-    if (this.lostFrames === 0 && jump < 14 && anchorSim >= 0.45) {
+    // Stereo-gated template adaptation: only adapt while still correlated with original pen anchor
+    // AND stereo epipolar miss is small (< 2.5 mm, or single-cam mode where stereoMissMm is null/undefined)
+    const stereoOk = opts?.stereoMissMm == null || opts.stereoMissMm < 2.5;
+    if (this.lostFrames === 0 && jump < 14 * sRes && anchorSim >= 0.45 && stereoOk) {
       const al = o.alpha + Math.max(0, 0.9 - best.s) * 0.8;
       for (let i = 0; i < this.tpl.length; i++) if (best.patch[i] === best.patch[i]) this.tpl[i] += al * (best.patch[i] - this.tpl[i]);
       const b0 = this.bank[this.bank.length - 1];

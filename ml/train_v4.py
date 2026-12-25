@@ -85,6 +85,29 @@ def time_mask(x, lengths, share, span):
     return x * (~hide).to(x.dtype)[..., None].to(x.device)
 
 
+def stereo_cam_occlude(x, lengths, p=0.5):
+    """Simulate a random 1-camera occlusion span on stereo channels (9:z/H, 10:dz/H, 11:soft_pen_down=0.5,
+    and 17:stereo_quality=0.0 for 18-ch v5 stereo). Only modifies valid frames (< lengths) so zero-padding stays untouched."""
+    if x.shape[-1] < 12:
+        return x
+    B, T, F_dim = x.shape
+    out = x.clone()
+    lens = lengths.cpu().tolist()
+    for b in range(B):
+        L = int(lens[b])
+        if L < 24 or torch.rand(1).item() >= p:
+            continue
+        span = int(torch.randint(6, min(28, max(7, L // 4)), (1,)).item())
+        s0 = int(torch.randint(0, max(1, L - span), (1,)).item())
+        s1 = min(L, s0 + span)
+        out[b, s0:s1, 9] = 0.0
+        out[b, s0:s1, 10] = 0.0
+        out[b, s0:s1, 11] = 0.5
+        if F_dim >= 18:
+            out[b, s0:s1, 17] = 0.0
+    return out
+
+
 def main():
     a = argparse.ArgumentParser()
     a.add_argument("--out", required=True); a.add_argument("--minutes", type=float, default=0); a.add_argument("--samples", type=int, default=0)
@@ -153,22 +176,44 @@ def main():
             ol, B = (n + 1) // 2, len(n)
             xd, nd = x.to(device), n.to(device)
             if a.cr:
-                xd = torch.cat([time_mask(xd, n, .15, 6), time_mask(xd, n, .15, 6)]); nd = nd.repeat(2)
+                v1 = time_mask(xd, n, 0.16, 8)
+                v2 = time_mask(xd, n, 0.16, 8)
+                if xd.shape[-1] >= 12:
+                    if torch.rand(1).item() < 0.5:
+                        v1 = stereo_cam_occlude(v1, n, p=0.5)
+                    else:
+                        v2 = stereo_cam_occlude(v2, n, p=0.5)
+                xd = torch.cat([v1, v2]); nd = nd.repeat(2)
                 pen, ol, tl, tg = pen.repeat(2, 1), ol.repeat(2), tl.repeat(2), tg.repeat(2)
-            lp, pp, inter = net(xd, nd, True)
+            out_net = net(xd, nd, True)
+            aux_dict = None
+            if len(out_net) == 4:
+                lp, pp, inter, aux_dict = out_net
+            else:
+                lp, pp, inter = out_net
             mask = (torch.arange(lp.shape[1])[None] < ol[:, None]).float().to(device)
             ctc = lambda p: F.ctc_loss(p.transpose(0, 1).to("cpu"), tg, ol, tl, zero_infinity=True).to(device)
             loss = main_ctc = ctc(lp)
             if a.inter and inter is not None:
-                loss = (1 - a.inter) * loss + a.inter * ctc(inter)
+                if isinstance(inter, (list, tuple)):
+                    taps = [p_i for p_i in inter if p_i is not None]
+                    if taps:
+                        inter_loss = sum(ctc(p_i) for p_i in taps) / len(taps)
+                        loss = (1 - a.inter) * loss + a.inter * inter_loss
+                else:
+                    loss = (1 - a.inter) * loss + a.inter * ctc(inter)
             pd = pen.to(device); pm = mask * (pd >= 0)
             loss = loss + a.pen * (F.binary_cross_entropy_with_logits(pp, pd.clamp(min=0), reduction="none") * pm).sum() / pm.sum().clamp(min=1)
+            if isinstance(aux_dict, dict):
+                for aux_val in aux_dict.values():
+                    if torch.is_tensor(aux_val) and aux_val.ndim == 0:
+                        loss = loss + aux_val.to(device)
             if a.smooth:
                 loss = loss - a.smooth * (lp.mean(-1) * mask).sum() / mask.sum()
             if a.cr:
                 p, q = lp[:B], lp[B:]
                 kl = (q.detach().exp() * (q.detach() - p) + p.detach().exp() * (p.detach() - q)).sum(-1)
-                loss = loss + a.cr * 0.5 * (kl * mask[:B]).sum() / B
+                loss = loss + a.cr * 0.5 * (kl * mask[:B]).sum() / tl[:B].sum().clamp(min=1).to(device)
             opt.zero_grad(set_to_none=True); loss.backward()
             gn = torch.nn.utils.clip_grad_norm_(net.parameters(), a.clip)
             v = float(main_ctc.detach())

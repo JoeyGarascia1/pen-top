@@ -16,6 +16,7 @@ or is itself listed. Always pass evaluation text here.
 import argparse, collections, html, json, math, re
 from pathlib import Path
 
+from build_lexicon import load_clean_lexicon
 from model import normalize_target_text
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -42,25 +43,7 @@ JUNK = {"ll", "re", "ve", "quot", "amp", "lt", "gt", "nbsp", "http", "www", "com
 
 
 def load_lexicon():
-    raw = {}
-    for ln in (DATA / "en_50k.txt").read_text(encoding="utf-8", errors="ignore").splitlines():
-        p = ln.split()
-        if len(p) == 2 and p[1].isdigit():
-            raw.setdefault(p[0].lower(), int(p[1]))
-    F = {w: c for w, c in raw.items() if re.fullmatch("[a-z]+", w) and (len(w) > 1 or w in "ai") and w not in JUNK}
-    used = 0
-    for a, b in NT.items():
-        F[b] = raw.get(a, 0)
-        used += F[b]
-        F.pop(a, None)
-    F["won't"] = int(raw["won"] * .88)
-    F["won"] = raw["won"] - F["won't"]
-    F["can't"] = max(1, raw["'t"] - used - F["won't"])
-    F["can"] = max(1, raw["can"] - F["can't"])
-    for end, d in ENDINGS.items():
-        for w, share in d.items():
-            F[w] = int(raw.get(end, 0) * share)
-    return {w: c for w, c in F.items() if c > 0}
+    return load_clean_lexicon(DATA / "en_50k.txt")
 
 
 def norm(s):

@@ -1,20 +1,23 @@
 #!/usr/bin/env node
 /**
- * Synthetic 3D Ground-Truth Verification Harness for `js/stereo-engine.js`
+ * Synthetic 3D Ground-Truth Verification Harness for `js/stereo-engine.js` & `js/pen-pose-tracker.js`
  *
  * Simulates a MacBook FaceTime HD (30 fps) + USB-C iPhone Continuity Camera (60 fps)
  * at 65° azimuth observing a plain 140 mm pen writing on a FLAT desk with:
- *   - 37 ms asynchronous transport lag (Cam 2 lags Cam 1)
+ *   - 37 ms asynchronous transport lag (Cam 2 lags Cam 1) + negative -45 ms live check
  *   - 6 px click-height mismatch along Cam 2's barrel
  *   - 0.65 px cap noise & 0.25° barrel angle noise on both cameras
  *   - 2.0 mm vertical pen lifts (planted-wrist finger pivoting!)
- *   - 10-frame Cam 2 occlusion fallback test
- *   - 2° camera bump watchdog test
+ *   - 10-frame Cam 2 occlusion fallback test (RTS two-sided bridging)
+ *   - 2° camera bump watchdog test (raw epipolar d_miss independent of IEKF)
+ *   - Gate 8: CMOS rolling-shutter 18 ms / 8 ms 9-DOF BA + row-timing + barrel de-skew
+ *   - Gate 9: Epipolar 1D re-lock probe accuracy (< 3 px) + PenPoseTracker 1-frame full-frame re-lock
  */
 
 import {
   StereoCalibrator,
   StereoReconstructor,
+  computeFundamentalMatrix,
   makeIntrinsics,
   add3,
   sub3,
@@ -28,6 +31,7 @@ import {
   rodrigues,
   projectPoint,
 } from './stereo-engine.js';
+import { PenPoseTracker } from './pen-pose-tracker.js';
 
 const DEG = Math.PI / 180;
 
@@ -272,15 +276,239 @@ const Rw2Bumped = mul3x3(rodrigues([2.0 * DEG, 0, 0]), Rw2);
 const bumpStreams = captureDualStreams(1.5, writeTruth, { Rw2Override: Rw2Bumped });
 const reconBump = new StereoReconstructor(model);
 let bumpFiredAt = -1;
+let bumpAlertSeen = false;
 for (let i = 4; i < bumpStreams.s2.length - 4; i++) {
   const out = reconBump.reconstructAt(bumpStreams.s2[i].t, bumpStreams.s1, bumpStreams.s2);
   if (reconBump.bumpWarning) {
     bumpFiredAt = i - 3;
+    bumpAlertSeen = Boolean(out?.bumpAlert && reconBump.bumpAlert);
     break;
   }
 }
 
-// ─── Check All 6 Gates ──────────────────────────────────────────────────────
+// Verify backward-compatible output contract including new `dPage` & `bumpAlert` fields + negative dt0Ms live lookahead
+let dPageMaxNormErr = 0;
+let contractOk = series.length > 50 && plane.zThreshMm >= 0.95;
+for (let i = 4; i < series.length - 4; i++) {
+  const o = series[i];
+  if (
+    !Number.isFinite(o.xMm) || !Number.isFinite(o.yMm) || !Number.isFinite(o.zMm) ||
+    typeof o.penDown !== 'boolean' || typeof o.zValid !== 'boolean' ||
+    typeof o.fallback !== 'boolean' || typeof o.bumpAlert !== 'boolean' ||
+    !Array.isArray(o.d) || o.d.length !== 3 ||
+    !Array.isArray(o.dPage) || o.dPage.length !== 3
+  ) {
+    contractOk = false;
+    break;
+  }
+  const nErr = Math.abs(Math.hypot(o.dPage[0], o.dPage[1], o.dPage[2]) - 1);
+  if (nErr > dPageMaxNormErr) dPageMaxNormErr = nErr;
+}
+
+// Negative dt0Ms (-45 ms) live reconstructLatest() regression check
+const negDt0 = -45.0;
+const negS1 = [], negS2 = [];
+for (let tMs = 0; tMs <= 1200; tMs += 1000 / 30) {
+  const { T, dDown } = writeTruth(tMs / 1000);
+  negS1.push(observePen(cam1, eye1, Rw1, T, dDown, tMs, { clickShiftPx: 0 }));
+}
+for (let tMs = 0; tMs <= 1200; tMs += 1000 / 60) {
+  const { T, dDown } = writeTruth(tMs / 1000);
+  negS2.push(observePen(cam2, eye2, Rw2, T, dDown, tMs + negDt0, { clickShiftPx: TRUE_CLICK_SHIFT_2 }));
+}
+const reconNeg = new StereoReconstructor({ ...model, dt0Ms: negDt0 });
+let negStereoOk = 0, negTotal = 0;
+for (let i1 = 0, i2 = 0; i1 < negS1.length || i2 < negS2.length; ) {
+  const t1 = i1 < negS1.length ? negS1[i1].t : Infinity;
+  const t2 = i2 < negS2.length ? negS2[i2].t : Infinity;
+  if (t1 <= t2) reconNeg.pushCam1(negS1[i1++]);
+  else {
+    reconNeg.pushCam2(negS2[i2++]);
+    if (i2 > 8) {
+      negTotal++;
+      const out = reconNeg.reconstructLatest();
+      if (out && out.valid && out.zValid && !out.fallback && out.dPage?.length === 3) negStereoOk++;
+    }
+  }
+}
+
+// ─── Test 8 (Gate 8): Rolling-Shutter 18 ms / 8 ms Row-Timing & Barrel De-Skew ─
+
+const TRUE_TREAD1_MS = 18.0;
+const TRUE_TREAD2_MS = 8.0;
+
+/** Exact physical CMOS rolling-shutter observation (implicit row-timing solve for cap & upper shaft). */
+function observePenRS(cam, eye, Rw, poseFn, tFramePhysSec, tReadMs, {
+  clickShiftPx = 0, posNoisePx = 0.65, angNoiseDeg = 0.25, shaftMm = 20.0,
+} = {}) {
+  let tCap = tFramePhysSec;
+  let pCap = null;
+  for (let k = 0; k < 5; k++) {
+    pCap = projectWorld(cam, eye, Rw, poseFn(tCap).T);
+    if (!pCap) return { t: tFramePhysSec * 1000, x: 0, y: 0, ux: 0, uy: 1, valid: false, confidence: 0 };
+    tCap = tFramePhysSec + (tReadMs / 1000) * (pCap[1] / cam.h - 0.5);
+  }
+  let tMid = tCap;
+  let pMid = null;
+  for (let k = 0; k < 5; k++) {
+    const { T, dDown } = poseFn(tMid);
+    pMid = projectWorld(cam, eye, Rw, add3(T, scale3(dDown, shaftMm)));
+    if (!pMid) return { t: tFramePhysSec * 1000, x: 0, y: 0, ux: 0, uy: 1, valid: false, confidence: 0 };
+    tMid = tFramePhysSec + (tReadMs / 1000) * (pMid[1] / cam.h - 0.5);
+  }
+  const th = Math.atan2(pMid[0] - pCap[0], pMid[1] - pCap[1]) + randN(angNoiseDeg * DEG);
+  const ux = Math.sin(th), uy = Math.cos(th);
+  return {
+    t: tFramePhysSec * 1000,
+    x: pCap[0] + clickShiftPx * ux + randN(posNoisePx),
+    y: pCap[1] + clickShiftPx * uy + randN(posNoisePx),
+    ux, uy, valid: true, confidence: 95,
+  };
+}
+
+function captureDualRS(durSec, poseFn, { tRead1 = TRUE_TREAD1_MS, tRead2 = TRUE_TREAD2_MS, posNoise = 0.65, angNoise = 0.25 } = {}) {
+  const s1 = [], s2 = [];
+  for (let tMs = 0; tMs <= durSec * 1000; tMs += 1000 / 30) {
+    const tj = tMs + randN(0.5);
+    const o = observePenRS(cam1, eye1, Rw1, poseFn, tj / 1000, tRead1, { clickShiftPx: 0, posNoisePx: posNoise, angNoiseDeg: angNoise });
+    o.t = tj;
+    s1.push(o);
+  }
+  for (let tMs = 0; tMs <= durSec * 1000; tMs += 1000 / 60) {
+    const tj = tMs + randN(0.3);
+    const o = observePenRS(cam2, eye2, Rw2, poseFn, tj / 1000, tRead2, { clickShiftPx: TRUE_CLICK_SHIFT_2, posNoisePx: posNoise, angNoiseDeg: angNoise });
+    o.t = tj + TRUE_DT0_MS;
+    s2.push(o);
+  }
+  return { s1, s2 };
+}
+
+const wavePoseRS = (t) => ({
+  T: [90 * Math.sin(2.4 * t) + 20 * Math.cos(3.7 * t), 70 * Math.sin(2.8 * t + 0.6), 140 + 65 * Math.cos(1.8 * t + 0.3)],
+  dDown: normalize3([-0.20 + 0.35 * Math.sin(2.1 * t + 0.4), -0.30 + 0.25 * Math.cos(1.9 * t), -0.88]),
+});
+const calRS = new StereoCalibrator({ cam1, cam2, penLengthMm: TRUE_L_MM });
+const waveRS = captureDualRS(6.0, wavePoseRS);
+const extRS = calRS.solveExtrinsicsFromWave(waveRS.s1, waveRS.s2);
+const pivRS = captureDualRS(2.2, pivotPose);
+calRS.solvePenLengthFromPivot(pivRS.s1, pivRS.s2, TRUE_L_MM);
+const hRS = captureDualRS(1.6, strokePose(-60, -10, 60, -10, 1.6));
+const vRS = captureDualRS(1.6, strokePose(-60, -35, -60, 45, 1.6));
+calRS.solvePaperPlaneFromL(hRS.s1, hRS.s2, vRS.s1, vRS.s2);
+const modelRS = calRS.getCalibrationModel();
+
+const writeRS = captureDualRS(4.0, writeTruth);
+const evalRSModel = (m) => {
+  const r = new StereoReconstructor(m);
+  const ser = r.reconstructSeries(writeRS.s1, writeRS.s2);
+  let mx = 0, my = 0, n = 0;
+  for (let i = 4; i < ser.length - 4; i++) {
+    const tr = writeTruth((ser[i].t - TRUE_DT0_MS) / 1000);
+    mx += ser[i].xMm - tr.N[0]; my += ser[i].yMm - tr.N[1]; n++;
+  }
+  mx /= n; my /= n;
+  let xySqR = 0, zSqR = 0;
+  for (let i = 4; i < ser.length - 4; i++) {
+    const o = ser[i], tr = writeTruth((o.t - TRUE_DT0_MS) / 1000);
+    xySqR += (o.xMm - mx - tr.N[0]) ** 2 + (o.yMm - my - tr.N[1]) ** 2;
+    zSqR += (o.zMm - tr.N[2]) ** 2;
+  }
+  return { xyRms: Math.sqrt(xySqR / n), zRms: Math.sqrt(zSqR / n) };
+};
+const rsComp = evalRSModel(modelRS);
+const rsUncomp = evalRSModel({ ...modelRS, tRead1Ms: 0, tRead2Ms: 0 });
+const rsReadErr1 = Math.abs(extRS.tRead1Ms - TRUE_TREAD1_MS);
+const rsReadErr2 = Math.abs(extRS.tRead2Ms - TRUE_TREAD2_MS);
+
+// ─── Test 9 (Gate 9): Epipolar 1D Re-Lock Probe Accuracy (< 3 px) + PenPoseTracker Re-Lock ─
+
+const Fmat = computeFundamentalMatrix(model);
+const reconEpi = new StereoReconstructor(model);
+let epiMean2 = 0, epiMean1 = 0, epiMax2 = 0, epiMax1 = 0, epiCount = 0;
+let epiBlindfoldOk = Boolean(Fmat);
+const bf1 = 0.90, bf2 = 0.85;
+
+for (let i = 4; i < 90; i++) {
+  const s2 = writeStreams.s2[i];
+  reconEpi.reconstructAt(s2.t, writeStreams.s1, writeStreams.s2);
+  if (i >= 24 && i % 2 === 0) {
+    // Simulate 1-frame loss on target camera using peer camera's current valid sample
+    const tNext = (writeStreams.s2[i + 1].t - TRUE_DT0_MS) / 1000;
+    const { T, dDown } = writeTruth(tNext);
+    const s1True = observePen(cam1, eye1, Rw1, T, dDown, tNext * 1000, { clickShiftPx: 0, posNoisePx: 0, angNoiseDeg: 0 });
+    const s2True = observePen(cam2, eye2, Rw2, T, dDown, tNext * 1000 + TRUE_DT0_MS, { clickShiftPx: TRUE_CLICK_SHIFT_2, posNoisePx: 0, angNoiseDeg: 0 });
+    const p2 = reconEpi.getEpipolarPrior(2, s1True, bf2);
+    const p1 = reconEpi.getEpipolarPrior(1, s2True, bf1);
+    if (!p2 || !p1 || !p2.probes.length || !p1.probes.length) { epiBlindfoldOk = false; continue; }
+    for (const pr of p2.probes) if (pr.y >= bf2 * cam2.h) epiBlindfoldOk = false;
+    for (const pr of p1.probes) if (pr.y >= bf1 * cam1.h) epiBlindfoldOk = false;
+    const d2 = Math.min(...p2.probes.map((pr) => Math.hypot(pr.x - s2True.x, pr.y - s2True.y)));
+    const d1 = Math.min(...p1.probes.map((pr) => Math.hypot(pr.x - s1True.x, pr.y - s1True.y)));
+    epiMean2 += d2; epiMean1 += d1;
+    if (d2 > epiMax2) epiMax2 = d2;
+    if (d1 > epiMax1) epiMax1 = d1;
+    epiCount++;
+  }
+}
+epiMean2 /= Math.max(1, epiCount);
+epiMean1 /= Math.max(1, epiCount);
+const epiWorstMeanPx = Math.max(epiMean1, epiMean2);
+
+// Synthetic PenPoseTracker 1-frame full-frame epipolar re-lock & stereo-gated template freeze check
+const synthW = 1280, synthH = 720;
+const makePenSampler = (penX, penY, penTh, bgLum = 185) => (req) => {
+  const srcX = Math.max(0, Math.round(req.normX * synthW));
+  const srcY = Math.max(0, Math.round(req.normY * synthH));
+  const srcW = Math.max(16, Math.min(synthW - srcX, Math.round(req.normW * synthW)));
+  const srcH = Math.max(16, Math.min(Math.floor(synthH * req.blindfoldRatio) - srcY, Math.round(req.normH * synthH)));
+  const scale = Math.min(1, req.maxW / srcW, req.maxH / srcH);
+  const w = Math.max(16, Math.round(srcW * scale));
+  const h = Math.max(16, Math.round(srcH * scale));
+  const data = new Uint8ClampedArray(w * h * 4);
+  const ux = Math.sin(penTh), uy = Math.cos(penTh);
+  const pxDir = uy, pyDir = -ux;
+  for (let iy = 0; iy < h; iy++) {
+    const Y = srcY + ((iy + 0.5) * srcH) / h;
+    for (let ix = 0; ix < w; ix++) {
+      const X = srcX + ((ix + 0.5) * srcW) / w;
+      const dx = X - penX, dy = Y - penY;
+      const u = dx * ux + dy * uy;
+      const v = dx * pxDir + dy * pyDir;
+      let lum = bgLum;
+      if (u >= 0 && u <= 130 && Math.abs(v) <= 8) {
+        // Textured dark pen barrel with bright silver band near top (distinctive cap cue)
+        lum = u < 14 ? 42 : u < 26 ? 225 : 48 + Math.round(14 * Math.cos(v * 0.35));
+      }
+      const o = (iy * w + ix) * 4;
+      data[o] = data[o + 1] = data[o + 2] = lum; data[o + 3] = 255;
+    }
+  }
+  return { imageData: { data, width: w, height: h }, srcX, srcY, srcW, srcH, hdW: synthW, hdH: synthH };
+};
+const poseTracker = new PenPoseTracker();
+const locked = poseTracker.lockAt(320 / synthW, 180 / synthH, 0.90, makePenSampler(320, 180, 0.12));
+// Force lost state and teleport pen 380 px across the frame (far outside 110 px 2D lostR disk!)
+poseTracker.lostFrames = 2;
+poseTracker.lost = true;
+const jumpX = 700, jumpY = 210, jumpTh = -0.10;
+const fakeProbes = Array.from({ length: 25 }, (_, k) => ({
+  x: jumpX + (k - 12) * 5.0,
+  y: jumpY + (k - 12) * 1.2,
+  thetaRad: jumpTh + 0.03,
+}));
+const relockRes = poseTracker.trackFrame(100, 0.90, makePenSampler(jumpX, jumpY, jumpTh), 384, 216, {
+  epipolarPrior: { line: [-1.2 / Math.hypot(5, 1.2), 5 / Math.hypot(5, 1.2), (1.2 * jumpX - 5 * jumpY) / Math.hypot(5, 1.2)], probes: fakeProbes, thetaHatRad: jumpTh, du2Px: 0 },
+  stereoMissMm: 0.4,
+});
+const relockErrPx = relockRes?.detected ? Math.hypot(poseTracker.x - jumpX, poseTracker.y - jumpY) : Infinity;
+// Verify stereo-gated template freeze when stereoMissMm >= 2.5
+const tplBefore = poseTracker.tpl.slice();
+poseTracker.trackFrame(116, 0.90, makePenSampler(jumpX + 1, jumpY + 1, jumpTh, 140), 384, 216, { stereoMissMm: 4.2 });
+let tplMaxDiff = 0;
+for (let i = 0; i < tplBefore.length; i++) tplMaxDiff = Math.max(tplMaxDiff, Math.abs(poseTracker.tpl[i] - tplBefore[i]));
+const trackerUpgradeOk = Boolean(locked) && relockErrPx < 2.0 && tplMaxDiff === 0;
+
+// ─── Check All 9 Gates ──────────────────────────────────────────────────────
 
 const estLenFromTrueBase = penScale.Lu * TRUE_BASELINE_MM;
 const dtErrMs = Math.abs(ext.dt0Ms - TRUE_DT0_MS);
@@ -288,17 +516,19 @@ const lenRelErr = Math.abs(estLenFromTrueBase - TRUE_L_MM) / TRUE_L_MM;
 const du2ErrPx = Math.abs(ext.du2Px - (-TRUE_CLICK_SHIFT_2));
 
 const checks = [
-  { name: 'dt0 sync error <= 1.5 ms',       val: `${dtErrMs.toFixed(2)} ms (est ${ext.dt0Ms.toFixed(2)} vs ${TRUE_DT0_MS})`, pass: dtErrMs <= 1.5 },
-  { name: 'pen length scale error <= 3.0%', val: `${(lenRelErr * 100).toFixed(2)}% (est ${estLenFromTrueBase.toFixed(1)} vs ${TRUE_L_MM} mm)`, pass: lenRelErr <= 0.03 },
-  { name: 'nib XY RMS < 0.90 mm',           val: `${xyRmsMm.toFixed(3)} mm`, pass: xyRmsMm < 0.90 },
-  { name: 'nib Z RMS < 0.55 mm',            val: `${zRmsMm.toFixed(3)} mm (zThresh=${plane.zThreshMm.toFixed(2)} mm)`, pass: zRmsMm < 0.55 },
-  { name: '2mm pen-up F1 >= 96%',           val: `${(penUpF1 * 100).toFixed(1)}% (TP=${tp} FP=${fp} FN=${fn})`, pass: penUpF1 >= 0.96 },
-  { name: '10-frame 1-cam fallback < 1.8mm',val: `${fbRmsMm.toFixed(3)} mm (${fbCount}/10 frames)`, pass: fbCount >= 8 && fbRmsMm < 1.8 },
-  { name: '2° bump watchdog <= 15 frames',  val: `fired at frame ${bumpFiredAt}`, pass: bumpFiredAt > 0 && bumpFiredAt <= 16 },
+  { name: 'dt0 sync error <= 1.5 ms',         val: `${dtErrMs.toFixed(2)} ms (est ${ext.dt0Ms.toFixed(2)} vs ${TRUE_DT0_MS}; neg-dt0 live ${negStereoOk}/${negTotal})`, pass: dtErrMs <= 1.5 && negStereoOk === negTotal },
+  { name: 'pen length scale error <= 3.0%',   val: `${(lenRelErr * 100).toFixed(2)}% (est ${estLenFromTrueBase.toFixed(1)} vs ${TRUE_L_MM} mm)`, pass: lenRelErr <= 0.03 },
+  { name: 'nib XY RMS < 0.65 mm',             val: `${xyRmsMm.toFixed(3)} mm (dPage normErr=${dPageMaxNormErr.toExponential(1)})`, pass: xyRmsMm < 0.65 && contractOk && dPageMaxNormErr < 1e-9 },
+  { name: 'nib Z RMS < 0.30 mm',              val: `${zRmsMm.toFixed(3)} mm (zThresh=${plane.zThreshMm.toFixed(2)} mm)`, pass: zRmsMm < 0.30 && plane.zThreshMm >= 0.95 },
+  { name: '2mm pen-up F1 >= 98%',             val: `${(penUpF1 * 100).toFixed(1)}% (TP=${tp} FP=${fp} FN=${fn})`, pass: penUpF1 >= 0.98 },
+  { name: '10-frame 1-cam fallback < 0.75mm', val: `${fbRmsMm.toFixed(3)} mm (${fbCount}/10 frames)`, pass: fbCount >= 8 && fbRmsMm < 0.75 },
+  { name: '2° bump watchdog <= 15 frames',    val: `fired at frame ${bumpFiredAt} (bumpAlert=${bumpAlertSeen})`, pass: bumpFiredAt > 0 && bumpFiredAt <= 15 && bumpAlertSeen },
+  { name: 'RS 18ms/8ms de-skew accuracy',     val: `tRead=(${extRS.tRead1Ms.toFixed(1)}, ${extRS.tRead2Ms.toFixed(1)})ms | XY=${rsComp.xyRms.toFixed(3)} vs ${rsUncomp.xyRms.toFixed(3)}mm | Z=${rsComp.zRms.toFixed(3)} vs ${rsUncomp.zRms.toFixed(3)}mm`, pass: rsReadErr1 <= 5.0 && rsReadErr2 <= 5.0 && rsComp.xyRms < 0.75 && rsComp.zRms < 0.30 && rsComp.xyRms < rsUncomp.xyRms },
+  { name: 'epipolar 1D re-lock < 3 px',       val: `mean=(C1:${epiMean1.toFixed(2)}, C2:${epiMean2.toFixed(2)})px max=(${epiMax1.toFixed(2)}, ${epiMax2.toFixed(2)})px | trackerRelock=${relockErrPx.toFixed(2)}px`, pass: epiBlindfoldOk && epiWorstMeanPx < 3.0 && epiMax1 < 3.0 && epiMax2 < 3.0 && trackerUpgradeOk },
 ];
 
 console.log(`=== PenTop Stereo 3D Ground-Truth Harness (${baMs.toFixed(1)} ms calibration) ===`);
-console.log(`Azimuth: ${ext.azimuthDeg.toFixed(1)}° (true ~65°) | Reproj: ${ext.reprojPx.toFixed(2)} px | du2: ${ext.du2Px.toFixed(2)} px (err ${du2ErrPx.toFixed(2)} px) | Pivot RMS: ${penScale.pivotRmsMm.toFixed(2)} mm`);
+console.log(`Azimuth: ${ext.azimuthDeg.toFixed(1)}° (true ~62.3°) | Reproj: ${ext.reprojPx.toFixed(2)} px | du2: ${ext.du2Px.toFixed(2)} px (err ${du2ErrPx.toFixed(2)} px) | tRead: (${ext.tRead1Ms.toFixed(1)}, ${ext.tRead2Ms.toFixed(1)}) ms | Pivot RMS: ${penScale.pivotRmsMm.toFixed(2)} mm`);
 let allPass = true;
 for (const c of checks) {
   const tag = c.pass ? 'PASS' : 'FAIL';
@@ -306,4 +536,4 @@ for (const c of checks) {
   console.log(`  [${tag}] ${c.name.padEnd(32)} -> ${c.val}`);
 }
 if (!allPass) process.exit(1);
-console.log('ALL 7 STEREO 3D GATES PASSED!');
+console.log('ALL 9 STEREO 3D GATES PASSED!');

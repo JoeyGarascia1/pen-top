@@ -88,5 +88,15 @@
     "stereo-std/mean": 9.97,
     "stereo-wild/mean": 14.91,
     "score": 12.44
+  },
+  "decoder": {
+    "temperature": 1.1,
+    "alpha": 0.45,
+    "beta": 0.0,
+    "gamma": 1.6,
+    "wordShare": 0.6,
+    "floor": 0.97,
+    "entropyGateMin": 0.8,
+    "entropyRef": 1.0
   }
 }

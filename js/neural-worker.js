@@ -315,7 +315,7 @@ const N_SYM = 39; // blank + 38 characters
 const SPACE = 1;
 const DECODER_DEFAULTS = {
   width: 48, alpha: 0.6, beta: 0, gamma: 1.5, temperature: 1.15, topK: 8, minLogProb: -6, blankSkip: -0.02, wordShare: 0.8, floor: 0.08,
-  nbest: 8, leverSharpness: 4,
+  nbest: 8, leverSharpness: 4, entropyGateMin: 1.0, entropyRef: 0.75,
 };
 
 /**
@@ -513,7 +513,7 @@ function ctcConfidenceScore(logProbs, T, C) {
 function beamNBest(logProbs, T, C, lm, over = {}) {
   const o = { ...(lm ? lm.opts : { ...DECODER_DEFAULTS, alpha: 0, gamma: 0 }), ...over };
   if (lm) lm.setMix(o.wordShare, o.floor);
-  const { alpha, beta, gamma, width } = o;
+  const { alpha, beta, gamma, width, entropyGateMin: entMin, entropyRef: entRef } = o;
 
   const x = new Float64Array(T * C);
   const frames = []; // skip near-certain blanks, but keep one before each group so double letters survive
@@ -537,15 +537,28 @@ function beamNBest(logProbs, T, C, lm, over = {}) {
     }
   }
 
-  const node = (par, c, st, lmSum, nw, nc) => ({
-    par, c, st, lm: lmSum, nw, nc, pb: -Infinity, pn: -Infinity, qb: -Infinity, qn: -Infinity, t: -1, kids: null, tot: 0,
+  const node = (par, c, st, lmSum, nw, nc, gsum = 0) => ({
+    par, c, st, lm: lmSum, nw, nc, gsum, pb: -Infinity, pn: -Infinity, qb: -Infinity, qn: -Infinity, t: -1, kids: null, tot: 0,
   });
-  const root = node(null, 0, lm ? lm.start() : null, 0, 0, 0);
+  const root = node(null, 0, lm ? lm.start() : null, 0, 0, 0, 0);
   root.pb = 0;
   let beams = [root];
 
   for (const t of frames) {
     const off = t * C;
+    let g_t = 1.0;
+    if (entMin < 1.0) {
+      let ent = 0;
+      for (let c = 0; c < C; c++) {
+        const v = x[off + c];
+        const p = Math.exp(v);
+        if (p > 0) ent -= p * v;
+      }
+      let u = entRef > 0 ? ent / entRef : 1;
+      if (u < 0) u = 0;
+      else if (u > 1) u = 1;
+      g_t = entMin + (1 - entMin) * u;
+    }
     let ids = [];
     for (let c = 1; c < C; c++) if (x[off + c] >= o.minLogProb) ids.push(c);
     if (ids.length > o.topK) {
@@ -570,7 +583,7 @@ function beamNBest(logProbs, T, C, lm, over = {}) {
         let k = n.kids.get(c);
         if (!k) {
           const st = lm ? lm.step(n.st, c) : null;
-          k = node(n, c, st, n.lm + (st ? st.d : 0), n.nw + (c === SPACE ? 1 : 0), n.nc + 1);
+          k = node(n, c, st, n.lm + (st ? st.d : 0) * g_t, n.nw + (c === SPACE ? 1 : 0), n.nc + 1, n.gsum + g_t);
           n.kids.set(c, k);
         }
         if (k.t !== t) {
@@ -600,7 +613,10 @@ function beamNBest(logProbs, T, C, lm, over = {}) {
     let nw = n.nw;
     if (n.c > SPACE) {
       nw++; // close the last word
-      if (lm) lmSum += lm.step(n.st, SPACE).d;
+      if (lm) {
+        const cg = entMin < 1.0 && n.nc > 0 ? n.gsum / n.nc : 1.0;
+        lmSum += lm.step(n.st, SPACE).d * cg;
+      }
     }
     let text = '';
     for (let y = n; y.par; y = y.par) text = vocab[y.c] + text;
@@ -770,19 +786,23 @@ async function initEngine({ loadLexicon = false, mode = 'mono' } = {}) {
 }
 
 async function runSingleCandidate(packed, stepRatio, maxSteps, inFeatures, padSteps, opts = {}) {
-  const featObj =
-    opts.stereoMode || (inFeatures === 12 && meta?.version === 'v4-stereo')
-      ? extractStereoFromPacked(packed, {
-          zThreshMm: opts.zThreshMm ?? 1.0,
+  const isStereoFeat =
+    opts.stereoMode ||
+    ((inFeatures === 12 || inFeatures === 18) && String(meta?.version || '').includes('stereo'));
+  const featObj = isStereoFeat
+    ? extractStereoFromPacked(
+        packed,
+        inFeatures === 18
+          ? { zThreshMm: opts.zThreshMm ?? 1.0, maxSteps, inFeatures: 18 }
+          : { zThreshMm: opts.zThreshMm ?? 1.0, maxSteps }
+      )
+    : inFeatures >= 19
+      ? extractV4FromPacked(packed, {
+          yGain: opts.yGain ?? 1.41,
+          flat: Boolean(opts.flat),
           maxSteps,
         })
-      : inFeatures >= 19
-        ? extractV4FromPacked(packed, {
-            yGain: opts.yGain ?? 1.41,
-            flat: Boolean(opts.flat),
-            maxSteps,
-          })
-        : extractFromPacked(packed, stepRatio, maxSteps, inFeatures, padSteps);
+      : extractFromPacked(packed, stepRatio, maxSteps, inFeatures, padSteps);
   if (!featObj) return null;
   const inputTensor = new ort.Tensor('float32', featObj.data, [1, featObj.tensorSteps, featObj.inFeatures]);
   let outputs = null;
@@ -806,7 +826,7 @@ async function decodeLines({ lineCandidates, useLexicon, yGain = 1.41, flat = fa
   else if (useLexicon && !lexLoaded) await ensureLexiconLoaded();
 
   const t0 = performance.now();
-  const isStereo = activeMode === 'stereo' && (meta?.inFeatures === 12);
+  const isStereo = activeMode === 'stereo' && (meta?.inFeatures === 12 || meta?.inFeatures === 18);
   const stepRatio = meta?.stepRatio ?? (isStereo ? 0.16 : 0.19);
   const inFeatures = meta?.inFeatures ?? 11;
   const maxSteps = meta?.maxSteps ?? (inFeatures >= 19 || isStereo ? 448 : 288);
@@ -832,7 +852,8 @@ async function decodeLines({ lineCandidates, useLexicon, yGain = 1.41, flat = fa
   const levers = (lineCandidates[0]?.candidates || []).map((c) => c.leverPx);
   let weights = levers.map(() => 1 / levers.length);
   let texts = null;
-  if (useLexicon && languageModel) ({ texts, weights } = readPassage(readings, languageModel));
+  const decoderOver = meta?.decoder || {};
+  if (useLexicon && languageModel) ({ texts, weights } = readPassage(readings, languageModel, decoderOver));
   else if (levers.length > 1) {
     // Greedy mode has no beam score: use the network's own confidence, summed over the passage
     const conf = levers.map((_, k) => readings.reduce((x, row) => x + (row[k] ? ctcConfidenceScore(row[k].lpData, row[k].T, row[k].C) : -10), 0));

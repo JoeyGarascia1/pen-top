@@ -411,6 +411,7 @@ export class PassageKinematicsRecorder {
       this.hadDropout = false;
       const line = this.currentLine;
       if (line.samples.length === 0) line.mode = 'stereo';
+      const dp = sample.dPage;
       line.samples.push({
         tx,
         ty,
@@ -419,6 +420,9 @@ export class PassageKinematicsRecorder {
         zMm: sample.zMm ?? 0,
         zValid: Boolean(sample.zValid),
         missMm: sample.missMm ?? 0,
+        dxPage: dp ? dp[0] : NaN,
+        dyPage: dp ? dp[1] : NaN,
+        dzPage: dp ? dp[2] : NaN,
         fallback: Boolean(sample.fallback),
         ux: 0,
         uy: 1,
@@ -455,6 +459,7 @@ export class PassageKinematicsRecorder {
       const tx = s.xMm / 180;
       const ty = s.yMm / 180;
       const penDown = Boolean(s.penDown);
+      const dp = s.dPage;
       line.samples.push({
         tx,
         ty,
@@ -463,6 +468,9 @@ export class PassageKinematicsRecorder {
         zMm: s.zMm ?? 0,
         zValid: Boolean(s.zValid),
         missMm: s.missMm ?? 0,
+        dxPage: dp ? dp[0] : NaN,
+        dyPage: dp ? dp[1] : NaN,
+        dzPage: dp ? dp[2] : NaN,
         fallback: Boolean(s.fallback),
         ux: 0,
         uy: 1,
@@ -754,6 +762,10 @@ export class PassageKinematicsRecorder {
           yMm: s.yMm,
           zMm: s.zMm ?? 0,
           zValid: Boolean(s.zValid),
+          missMm: s.missMm ?? 0.5,
+          dxPage: s.dxPage,
+          dyPage: s.dyPage,
+          dzPage: s.dzPage,
           ux: NaN,
           uy: NaN,
           penDown: forNeural ? true : Boolean(s.rawPenDown),

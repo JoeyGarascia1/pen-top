@@ -1,21 +1,29 @@
 #!/usr/bin/env python3
 """
-PenTop Personal Fine-Tuner (~2-3 min on Apple Silicon MPS).
+PenTop Personal Fine-Tuner (~2-4 min on Apple Silicon MPS).
 
-Supports BOTH Monocular (`PenTop v4`, 19-ch -> `models/pentop-ctc.onnx`) and
-Dual-Camera Stereo 3D (`PenTop v4-Stereo`, 12-ch -> `models/pentop-v4-stereo.onnx`).
+Supports Monocular (`PenTop v4`, 19-ch -> `models/pentop-ctc.onnx`),
+Dual-Camera Stereo 3D v4 (`12-ch -> models/pentop-v4-stereo.onnx`), and
+Dual-Camera Stereo 3D v5 (`18-ch, T=640, SC-CTC/RoPE/LayerNorm -> models/pentop-v4-stereo.onnx`).
 
 Usage:
   python3 ml/finetune_personal.py                # auto-detects stereo vs mono samples
-  python3 ml/finetune_personal.py --stereo       # fine-tune 12-ch Stereo 3D model
-  python3 ml/finetune_personal.py --mono         # fine-tune 19-ch Mono model
+  python3 ml/finetune_personal.py --stereo       # fine-tune Stereo 3D model on ml/data/personal/
+  python3 ml/finetune_personal.py --stereo --refit-all  # final refit on all 50 clips after validation
+  python3 ml/finetune_personal.py --mono         # force 19-ch monocular fine-tuning
 
-Mixes 70% of your lightly augmented real recordings (`ml/data/personal/*.json`) with
-30% general handwriting replay so it adapts to your exact hand grip, pen, and camera
-geometry without forgetting general English! Automatically re-exports ONNX when improved.
+Key anti-overfitting & small-data multipliers:
+  - Full multi-writer replay via `loader_v4.Generator(PACKED)` (50% personal / 50% general replay)
+  - CTC forced-aligned personal word slicing & sentence remixing (25% full + 25% remixed personal words)
+  - Discriminative learning rates (stem/early conv > mid conv > attention tail) + L2-SP base-weight anchor
+  - Multi-task CTC + intermediate/SC-CTC + stereo pen-down supervision + EMA shadow weights (0.992)
+  - Full stereo augmentations (1-cam occlusion spans, paper Z-tilt, tempo warp, rotation, scale/shear)
+  - Dual acceptance gate: must improve held-out personal prompts AND not regress base dev > +1.5% CER
 """
 import argparse
+import copy
 import json
+import math
 import shutil
 import subprocess
 import sys
@@ -30,12 +38,23 @@ from torch.utils.data import Dataset, DataLoader
 from model import PenTopCTCNet, IN_FEATURES, NUM_CLASSES, encode_text, greedy_ctc_decode, normalize_target_text
 from model_v4 import PenTopV4
 from features_v4 import extract_v4
-from features_stereo import F_STEREO, MAX_STEPS_STEREO, STEP_RATIO_STEREO, extract_stereo_12ch
+from features_stereo import (
+    F_STEREO,
+    F_STEREO_V5,
+    MAX_STEPS_STEREO,
+    MAX_STEPS_STEREO_V5,
+    STEP_RATIO_STEREO,
+    extract_stereo_12ch,
+    extract_stereo_18ch,
+)
 from pentop_physics import extract_continuous_features
 from pentop_physics_v2 import apply_spec_augment, sample_to_v2_features
 from pentop_physics_v3 import extract_11ch_features, sample_to_v3_features
+import loader_v4
 import plug_v4
 import sim_stereo
+import sim_stereo_v5
+import evalkit
 from beam_search import WordLexicon, ctc_prefix_beam_search, compute_cer_wer
 
 ROOT = Path(__file__).resolve().parent
@@ -43,6 +62,226 @@ PERSONAL_DIR = ROOT / "data" / "personal"
 CKPT_DIR = ROOT / "checkpoints"
 V2_DATA = ROOT / "data" / "v2_dataset.pt"
 LEXICON_PATH = ROOT.parent / "models" / "lexicon-50k.json"
+
+# Dedicated 10-prompt sealed personal eval set (indices 40-49 of the 50-prompt stereo coverage deck)
+SEALED_PERSONAL_EVAL_PROMPTS = {
+    normalize_target_text(s)
+    for s in [
+        "the train arrives in ten minutes",
+        "my notebook sits flat on the desk",
+        "we won't need extra time tonight",
+        "green leaves cover the narrow path",
+        "bring three pens and some paper",
+        "a gentle breeze blew across town",
+        "check page 48 for chapter 9 notes",
+        "it's hard to read messy scribbles",
+        "six quick foxes jumped the fence",
+        "pack 120 boxes before 7 35 pm",
+    ]
+}
+
+
+def ctc_forced_align(log_probs: np.ndarray, target_ids: list[int]):
+    """Exact pure-NumPy CTC Viterbi forced alignment.
+    Returns list of (char_idx_in_target, start_frame, end_frame) or None if alignment fails.
+    """
+    T, C = log_probs.shape
+    L = len(target_ids)
+    if L == 0 or T < L:
+        return None
+    # Extended sequence: [blank, y0, blank, y1, ..., y_{L-1}, blank] of length S = 2*L + 1
+    S = 2 * L + 1
+    ext = [0] * S
+    for i, y in enumerate(target_ids):
+        ext[2 * i + 1] = int(y)
+
+    neg_inf = -1e18
+    dp = np.full((T, S), neg_inf, dtype=np.float64)
+    bp = np.zeros((T, S), dtype=np.int32)
+    dp[0, 0] = log_probs[0, 0]
+    if S > 1:
+        dp[0, 1] = log_probs[0, ext[1]]
+
+    for t in range(1, T):
+        lp_t = log_probs[t]
+        prev = dp[t - 1]
+        for s in range(S):
+            best_p = prev[s]
+            best_src = s
+            if s > 0 and prev[s - 1] > best_p:
+                best_p = prev[s - 1]
+                best_src = s - 1
+            if s > 1 and ext[s] != 0 and ext[s] != ext[s - 2] and prev[s - 2] > best_p:
+                best_p = prev[s - 2]
+                best_src = s - 2
+            dp[t, s] = best_p + float(lp_t[ext[s]])
+            bp[t, s] = best_src
+
+    end_s = S - 1 if (S == 1 or dp[T - 1, S - 1] >= dp[T - 1, S - 2]) else S - 2
+    if dp[T - 1, end_s] < -1e12:
+        return None
+
+    path = np.zeros(T, dtype=np.int32)
+    cur = end_s
+    for t in range(T - 1, -1, -1):
+        path[t] = cur
+        cur = int(bp[t, cur])
+
+    # Extract [start_frame, end_frame] for each target character index i (state 2*i + 1)
+    spans = []
+    for i in range(L):
+        st = 2 * i + 1
+        frames = np.where(path == st)[0]
+        if len(frames) == 0:
+            return None
+        spans.append((i, int(frames[0]), int(frames[-1])))
+    return spans
+
+
+def slice_personal_stereo_words(model, train_items, device, in_features: int, max_steps: int):
+    """Run CTC forced alignment on labeled personal stereo clips to slice clean individual real 3D words."""
+    model.eval()
+    words = []
+    use_18 = in_features >= F_STEREO_V5
+    with torch.no_grad():
+        for xy, z, zv, t_sec, dp, mm, z_thresh, text, _ in train_items:
+            parts = text.split()
+            if len(parts) < 2:
+                continue
+            target_ids = encode_text(text)
+            if use_18:
+                res = extract_stereo_18ch(
+                    xy, z, t_sec, d_page=dp, miss_mm=mm, z_valid=zv, z_thresh_mm=z_thresh, max_steps=max_steps, return_clock=True
+                )
+            else:
+                res = extract_stereo_12ch(
+                    xy, z, t_sec, z_valid=zv, z_thresh_mm=z_thresh, max_steps=max_steps, return_clock=True
+                )
+            if res[0] is None:
+                continue
+            feats, cum, g = res
+            x_t = torch.from_numpy(feats).unsqueeze(0).to(device)
+            lp = model(x_t, torch.tensor([len(feats)], device=device))[0][0, : (len(feats) + 1) // 2].cpu().numpy()
+            spans = ctc_forced_align(lp, target_ids)
+            if not spans or len(spans) != len(text):
+                continue
+
+            # Walk word character ranges in `text`
+            char_pos = 0
+            for wi, wtxt in enumerate(parts):
+                c0 = char_pos
+                c1 = char_pos + len(wtxt) - 1
+                char_pos = c1 + 2  # skip space
+                if c1 >= len(spans):
+                    break
+                # Expand slightly into half of adjacent space blanks, map stride-2 output frame -> input step -> raw sample idx
+                f0 = max(0, spans[c0][1] * 2 - 2)
+                f1 = min(len(g) - 1, spans[c1][2] * 2 + 2)
+                s0 = int(np.searchsorted(cum, g[f0], side="left"))
+                s1 = int(np.searchsorted(cum, g[f1], side="right"))
+                s0 = max(0, min(len(xy) - 1, s0))
+                s1 = max(s0 + 1, min(len(xy), s1))
+                if s1 - s0 < 8:
+                    continue
+                w_xy = xy[s0:s1].copy()
+                w_z = z[s0:s1].copy()
+                w_zv = zv[s0:s1].copy()
+                w_t = t_sec[s0:s1] - t_sec[s0]
+                w_dp = dp[s0:s1].copy() if dp is not None else None
+                w_mm = mm[s0:s1].copy() if mm is not None else None
+                # Measure local height H for clean stitching
+                dn = (w_zv > 0.5) & (w_z < z_thresh)
+                ys = w_xy[dn, 1] if int(dn.sum()) >= 6 else w_xy[:, 1]
+                h_est = max(2.5, float(np.percentile(ys, 90) - np.percentile(ys, 10)))
+                words.append((w_xy, w_z, w_zv, w_t, w_dp, w_mm, z_thresh, wtxt, h_est))
+    return words
+
+
+def stitch_personal_stereo_words(word_bank, rng: np.random.Generator, n_words: int = 3):
+    """Stitch 2-5 sliced real personal stereo words into a novel 3D sentence with minimum-jerk inter-word lifts."""
+    chosen = [word_bank[int(rng.integers(0, len(word_bank)))] for _ in range(n_words)]
+    out_xy, out_z, out_zv, out_t, out_dp, out_mm, texts = [], [], [], [], [], [], []
+    has_dp = all(w[4] is not None for w in chosen)
+    has_mm = all(w[5] is not None for w in chosen)
+    z_thresh = float(np.median([w[6] for w in chosen]))
+    # Measure user's typical lift height from lifted samples across chosen words
+    lifted = [w[1][(w[2] > 0.5) & (w[1] > z_thresh)] for w in chosen]
+    lifted = np.concatenate([a for a in lifted if len(a)]) if any(len(a) for a in lifted) else np.array([2.2])
+    lift_peak = float(np.clip(np.percentile(lifted, 75), 1.4, 5.5))
+
+    x_cursor = 0.0
+    t_cursor = 0.0
+    total_chars = 0
+    for w_xy, w_z, w_zv, w_t, w_dp, w_mm, _, wtxt, h_est in chosen:
+        if total_chars + len(wtxt) + 1 > 34 and out_xy:
+            break
+        wx = w_xy.copy()
+        dn = (w_zv > 0.5) & (w_z < z_thresh)
+        x_min = float(wx[dn, 0].min()) if int(dn.sum()) >= 4 else float(wx[:, 0].min())
+        y_med = float(np.median(wx[dn, 1])) if int(dn.sum()) >= 4 else float(np.median(wx[:, 1]))
+        wx[:, 0] -= x_min
+        wx[:, 1] -= y_med
+
+        if out_xy:
+            gap_x = h_est * float(rng.uniform(0.55, 1.15))
+            x_next = x_cursor + gap_x
+            y_jit = float(rng.uniform(-0.08, 0.08)) * h_est
+            wx[:, 0] += x_next
+            wx[:, 1] += y_jit
+
+            # Smooth 3D minimum-jerk air bridge from previous word's end to next word's start
+            p0 = out_xy[-1][-1]
+            p1 = wx[0]
+            n_air = int(rng.integers(5, 13))
+            u = np.linspace(0.0, 1.0, n_air + 2, dtype=np.float64)[1:-1]
+            s = u * u * u * (10.0 + u * (-15.0 + 6.0 * u))
+            b_xy = np.stack([p0[0] + (p1[0] - p0[0]) * s, p0[1] + (p1[1] - p0[1]) * s], axis=1)
+            b_z = lift_peak * float(rng.uniform(0.8, 1.25)) * np.sin(np.pi * u)
+            b_zv = np.ones(n_air, dtype=np.float64)
+            dt_air = float(rng.uniform(0.014, 0.022))
+            b_t = t_cursor + np.arange(1, n_air + 1, dtype=np.float64) * dt_air
+            t_cursor = float(b_t[-1]) + dt_air
+            out_xy.append(b_xy)
+            out_z.append(b_z)
+            out_zv.append(b_zv)
+            out_t.append(b_t)
+            if has_dp:
+                d0 = out_dp[-1][-1]
+                d1 = w_dp[0]
+                b_dp = d0[None, :] * (1.0 - s[:, None]) + d1[None, :] * s[:, None]
+                b_dp /= np.maximum(1e-6, np.linalg.norm(b_dp, axis=1, keepdims=True))
+                out_dp.append(b_dp)
+            if has_mm:
+                out_mm.append(np.full(n_air, 0.55, dtype=np.float64))
+        else:
+            wx[:, 0] += x_cursor
+
+        wt = w_t - w_t[0] + t_cursor
+        t_cursor = float(wt[-1]) + 0.016
+        x_cursor = float(wx[dn, 0].max()) if int(dn.sum()) >= 4 else float(wx[:, 0].max())
+        out_xy.append(wx)
+        out_z.append(w_z)
+        out_zv.append(w_zv)
+        out_t.append(wt)
+        if has_dp:
+            out_dp.append(w_dp)
+        if has_mm:
+            out_mm.append(w_mm)
+        texts.append(wtxt)
+        total_chars += len(wtxt) + 1
+
+    if not out_xy:
+        return None
+    return (
+        np.concatenate(out_xy, axis=0),
+        np.concatenate(out_z, axis=0),
+        np.concatenate(out_zv, axis=0),
+        np.concatenate(out_t, axis=0),
+        np.concatenate(out_dp, axis=0) if has_dp else None,
+        np.concatenate(out_mm, axis=0) if has_mm else None,
+        z_thresh,
+        " ".join(texts),
+    )
 
 
 def _raw_to_lever0_page(raw_pts, mirror_x=True, invert_y=False, y_gain=1.41, aspect=0.5625):
@@ -67,7 +306,9 @@ def _raw_to_lever0_page(raw_pts, mirror_x=True, invert_y=False, y_gain=1.41, asp
 
 
 def load_personal_stereo_lines():
-    """Load all recorded dual-camera Stereo 3D metric lines (xy_mm, z_mm, z_valid, t_sec, z_thresh, norm_text, fname)."""
+    """Load recorded dual-camera Stereo 3D metric lines:
+    (xy_mm, z_mm, z_valid, t_sec, d_page_or_None, miss_mm_or_None, z_thresh, norm_text, fname).
+    """
     if not PERSONAL_DIR.exists():
         return []
     out = []
@@ -102,65 +343,29 @@ def load_personal_stereo_lines():
                 zv = np.asarray([1.0 if p.get("zValid", True) else 0.0 for p in valid], dtype=np.float64)
                 t0 = float(valid[0].get("t", 0.0))
                 t_sec = np.asarray([(float(p.get("t", t0)) - t0) / 1000.0 for p in valid], dtype=np.float64)
-                out.append((xy, z, zv, t_sec, z_thresh, norm, f.name))
+                has_dp = any("dxPage" in p and "dyPage" in p and "dzPage" in p for p in valid)
+                dp = (
+                    np.asarray(
+                        [[float(p.get("dxPage", 0.0)), float(p.get("dyPage", 0.0)), float(p.get("dzPage", -1.0))] for p in valid],
+                        dtype=np.float64,
+                    )
+                    if has_dp
+                    else None
+                )
+                has_mm = any("missMm" in p for p in valid)
+                mm = (
+                    np.asarray([float(p.get("missMm", 0.5)) for p in valid], dtype=np.float64)
+                    if has_mm
+                    else None
+                )
+                out.append((xy, z, zv, t_sec, dp, mm, z_thresh, norm, f.name))
         except Exception:
             continue
     return out
 
 
-class StereoPersonalFineTuneDataset(Dataset):
-    def __init__(self, personal_items, replay_phrases, samples_per_epoch: int = 800, seed: int = 99):
-        self.personal = personal_items
-        self.replay = replay_phrases
-        self.n = samples_per_epoch
-        self.seed = seed
-        self.epoch = 0
-
-    def set_epoch(self, ep: int):
-        self.epoch = ep
-
-    def __len__(self):
-        return self.n
-
-    def __getitem__(self, idx: int):
-        rng = np.random.default_rng(self.seed + self.epoch * 10007 + idx)
-        if rng.random() < 0.70 or not self.replay:
-            xy, z, zv, t_sec, z_thresh, text, _ = self.personal[int(rng.integers(0, len(self.personal)))]
-            xy = xy.copy()
-            z = z.copy()
-            zv = zv.copy()
-            cx, cy = float(xy[:, 0].mean()), float(np.median(xy[:, 1]))
-            xy[:, 0] -= cx
-            xy[:, 1] -= cy
-            shear = float(rng.uniform(-0.08, 0.08))
-            sx = float(rng.uniform(0.92, 1.08))
-            sy = float(rng.uniform(0.92, 1.08))
-            xy[:, 0] = xy[:, 0] * sx + xy[:, 1] * shear
-            xy[:, 1] = xy[:, 1] * sy
-            xy += rng.normal(0.0, float(rng.uniform(0.0, 0.22)), size=xy.shape)
-            z = z * float(rng.uniform(0.90, 1.12)) + rng.normal(0.0, float(rng.uniform(0.0, 0.14)), size=z.shape)
-            z = np.where(zv > 0.5, z, 0.0)
-            zt = float(np.clip(z_thresh + rng.uniform(-0.20, 0.20), 0.65, 2.2))
-            feats = extract_stereo_12ch(xy, z, t_sec, z_valid=zv, z_thresh_mm=zt, max_steps=MAX_STEPS_STEREO)
-            if feats is None:
-                return None
-            feats = apply_spec_augment(feats, rng)
-        else:
-            _, text, draw_f16 = self.replay[int(rng.integers(0, len(self.replay)))]
-            res = sim_stereo.train_sample(draw_f16.astype(np.float32), rng)
-            feats = res[0] if res is not None else None
-            if feats is None:
-                return None
-
-        target_ids = encode_text(text)
-        out_len = (len(feats) + 1) // 2
-        if len(target_ids) == 0 or out_len <= len(target_ids) + 1:
-            return None
-        return torch.from_numpy(feats), torch.tensor(target_ids, dtype=torch.long), text
-
-
 def load_personal_lines(prefer_raw_lever0: bool = False):
-    """Load all recorded (xy, t_sec, shaft_u, pd, norm_text, fname, y_gain, flat) line samples."""
+    """Load monocular recorded (xy, t_sec, shaft_u, pd, norm_text, fname, y_gain, flat) line samples."""
     if not PERSONAL_DIR.exists():
         return []
     out = []
@@ -177,7 +382,6 @@ def load_personal_lines(prefer_raw_lever0: bool = False):
             y_gain = float(obj.get("yGain", 1.41))
             flat = bool(obj.get("invertY", False))
             mirror_x = bool(obj.get("mirrorX", True))
-            # Match 1:1 if line counts agree, else join all text onto first/concatenated line
             if len(text_lines) == len(src_lines):
                 pairs = list(zip(text_lines, src_lines))
             else:
@@ -211,10 +415,147 @@ def load_personal_lines(prefer_raw_lever0: bool = False):
     return out
 
 
-class PersonalFineTuneDataset(Dataset):
-    def __init__(self, personal_items, replay_phrases, in_features: int = 19, samples_per_epoch: int = 800, seed: int = 99):
+class StereoPersonalFineTuneDataset(Dataset):
+    """50% personal (25% full clips + 25% CTC word-remixed sentences) / 50% full multi-writer replay."""
+
+    def __init__(
+        self,
+        personal_items,
+        word_bank,
+        replay_gen,
+        in_features: int = F_STEREO,
+        max_steps: int = MAX_STEPS_STEREO,
+        samples_per_epoch: int = 800,
+        seed: int = 99,
+    ):
         self.personal = personal_items
-        self.replay = replay_phrases
+        self.word_bank = word_bank
+        self.replay_gen = replay_gen
+        self.in_features = in_features
+        self.max_steps = max_steps
+        self.n = samples_per_epoch
+        self.seed = seed
+        self.epoch = 0
+
+    def set_epoch(self, ep: int):
+        self.epoch = ep
+
+    def __len__(self):
+        return self.n
+
+    def __getitem__(self, idx: int):
+        rng = np.random.default_rng(self.seed + self.epoch * 10007 + idx)
+        use_18 = self.in_features >= F_STEREO_V5
+        r = rng.random()
+
+        if r < 0.50 or self.replay_gen is None:
+            # 25% full personal clip, 25% CTC-aligned remixed personal words (if word bank ready)
+            if self.word_bank and len(self.word_bank) >= 12 and r >= 0.25:
+                stitched = stitch_personal_stereo_words(self.word_bank, rng, n_words=int(rng.integers(2, 5)))
+                if stitched is None:
+                    return None
+                xy, z, zv, t_sec, dp, mm, z_thresh, text = stitched
+            else:
+                xy, z, zv, t_sec, dp, mm, z_thresh, text, _ = self.personal[int(rng.integers(0, len(self.personal)))]
+                xy, z, zv, t_sec = xy.copy(), z.copy(), zv.copy(), t_sec.copy()
+                dp = dp.copy() if dp is not None else None
+                mm = mm.copy() if mm is not None else None
+
+            N = len(xy)
+            if N < 10:
+                return None
+
+            # 1. Center + affine (scale, shear, ±4° rotation) + mild baseline wave
+            cx, cy = float(xy[:, 0].mean()), float(np.median(xy[:, 1]))
+            xy[:, 0] -= cx
+            xy[:, 1] -= cy
+            shear = float(rng.uniform(-0.14, 0.14))
+            sx = float(rng.uniform(0.88, 1.14))
+            sy = float(rng.uniform(0.88, 1.14))
+            rot = math.radians(float(rng.uniform(-4.0, 4.0)))
+            cr, sr = math.cos(rot), math.sin(rot)
+            x0 = xy[:, 0] * sx + xy[:, 1] * shear
+            y0 = xy[:, 1] * sy
+            xy[:, 0] = x0 * cr - y0 * sr
+            xy[:, 1] = x0 * sr + y0 * cr
+            if rng.random() < 0.50:
+                u = np.linspace(0.0, 1.0, N)
+                h_est = max(3.0, float(np.percentile(xy[:, 1], 90) - np.percentile(xy[:, 1], 10)))
+                xy[:, 1] += h_est * float(rng.uniform(-0.10, 0.10)) * np.sin(np.pi * u)
+
+            # 2. Paper-plane Z tilt (±0.5°) + Z scale/bias + sensor noise
+            if rng.random() < 0.65:
+                tx_ang = math.tan(math.radians(float(rng.uniform(-0.50, 0.50))))
+                ty_ang = math.tan(math.radians(float(rng.uniform(-0.50, 0.50))))
+                z = z + xy[:, 0] * tx_ang + xy[:, 1] * ty_ang + float(rng.uniform(-0.25, 0.25))
+            xy += rng.normal(0.0, float(rng.uniform(0.0, 0.28)), size=xy.shape)
+            z = z * float(rng.uniform(0.88, 1.14)) + rng.normal(0.0, float(rng.uniform(0.0, 0.18)), size=z.shape)
+
+            # 3. Global + mild local monotonic tempo warp (0.75x - 1.35x)
+            if rng.random() < 0.70 and N >= 4:
+                dt = np.maximum(1e-3, np.diff(t_sec))
+                dt = dt * float(rng.uniform(0.75, 1.35)) * np.exp(rng.normal(0.0, 0.06, len(dt)))
+                t_sec = np.concatenate([[0.0], np.cumsum(dt)])
+
+            # 4. Random 1-camera occlusion fallback spans (p=0.35) matching sim_stereo
+            if rng.random() < 0.35 and N > 24:
+                for _ in range(int(rng.integers(1, 3))):
+                    sp = int(rng.integers(4, min(17, max(5, N // 5))))
+                    s0 = int(rng.integers(2, max(3, N - sp - 2)))
+                    zv[s0 : s0 + sp] = 0.0
+                    z[s0 : s0 + sp] = 0.0
+                    arc = np.sin(np.linspace(0.0, np.pi, sp))
+                    xy[s0 : s0 + sp, 0] += arc * float(rng.normal(0.0, 0.65))
+                    xy[s0 : s0 + sp, 1] += arc * float(rng.normal(0.0, 0.65))
+                    if mm is not None:
+                        mm[s0 : s0 + sp] = 6.0
+
+            z = np.where(zv > 0.5, z, 0.0)
+            zt = float(np.clip(z_thresh + rng.uniform(-0.22, 0.22), 0.70, 2.2))
+
+            if use_18:
+                res = extract_stereo_18ch(
+                    xy, z, t_sec, d_page=dp, miss_mm=mm, z_valid=zv, z_thresh_mm=zt, max_steps=self.max_steps, return_clock=True
+                )
+            else:
+                res = extract_stereo_12ch(
+                    xy, z, t_sec, z_valid=zv, z_thresh_mm=zt, max_steps=self.max_steps, return_clock=True
+                )
+            if res[0] is None:
+                return None
+            feats, cum, g = res
+            # Real stereo pen-down target (ignore 1-cam fallback frames with -1!)
+            rz = np.interp(g, cum, z)
+            rzv = np.interp(g, cum, zv)
+            pen_t = np.where(rzv > 0.5, (rz < zt).astype(np.float32), -1.0).astype(np.float32)
+            feats = apply_spec_augment(feats, rng)
+        else:
+            # Full multi-writer general handwriting replay via loader_v4.Generator!
+            sample = self.replay_gen.sample(rng)
+            if sample is None:
+                return None
+            draw, text = sample
+            res = sim_stereo_v5.train_sample(draw, rng) if use_18 else sim_stereo.train_sample(draw, rng)
+            if res is None:
+                return None
+            feats, pen_t = res
+
+        target_ids = encode_text(text)
+        out_len = (len(feats) + 1) // 2
+        if len(target_ids) == 0 or out_len <= len(target_ids) + 1 or not np.isfinite(feats).all():
+            return None
+        return (
+            torch.from_numpy(feats),
+            torch.from_numpy(pen_t[::2].astype(np.float32)),
+            torch.tensor(target_ids, dtype=torch.long),
+            text,
+        )
+
+
+class PersonalFineTuneDataset(Dataset):
+    def __init__(self, personal_items, replay_gen, in_features: int = 19, samples_per_epoch: int = 800, seed: int = 99):
+        self.personal = personal_items
+        self.replay_gen = replay_gen
         self.in_features = in_features
         self.n = samples_per_epoch
         self.seed = seed
@@ -228,8 +569,7 @@ class PersonalFineTuneDataset(Dataset):
 
     def __getitem__(self, idx: int):
         rng = np.random.default_rng(self.seed + self.epoch * 10007 + idx)
-        # 70% user's real webcam samples (lightly augmented), 30% general handwriting replay
-        if rng.random() < 0.70 or not self.replay:
+        if rng.random() < 0.55 or self.replay_gen is None:
             xy, t_sec, shaft_u, pen_down, text, _, y_gain, flat = self.personal[int(rng.integers(0, len(self.personal)))]
             xy = xy.copy()
             q10, q90 = np.percentile(xy[:, 1], [10, 90])
@@ -242,7 +582,7 @@ class PersonalFineTuneDataset(Dataset):
             sy = float(rng.uniform(0.90, 1.10))
             xy[:, 0] = xy[:, 0] * sx + xy[:, 1] * shear
             xy[:, 1] = xy[:, 1] * sy
-            if shaft_u is not None:  # the drawn shaft goes through the same stretch and shear
+            if shaft_u is not None:
                 shaft_u = np.stack([shaft_u[:, 0] * sx + shaft_u[:, 1] * shear, shaft_u[:, 1] * sy], axis=1)
                 shaft_u = (shaft_u / np.maximum(1e-6, np.linalg.norm(shaft_u, axis=1, keepdims=True))).astype(np.float32)
             xy += rng.normal(0.0, H * float(rng.uniform(0.0, 0.02)), size=xy.shape).astype(np.float32)
@@ -256,14 +596,17 @@ class PersonalFineTuneDataset(Dataset):
                 return None
             feats = apply_spec_augment(feats, rng)
         else:
-            _, text, draw_f16 = self.replay[int(rng.integers(0, len(self.replay)))]
+            sample = self.replay_gen.sample(rng)
+            if sample is None:
+                return None
+            draw, text = sample
             if self.in_features >= 19:
-                res = plug_v4.train_sample(draw_f16.astype(np.float32), rng)
+                res = plug_v4.train_sample(draw, rng)
                 feats = res[0] if res is not None else None
             elif self.in_features >= 11:
-                feats, _ = sample_to_v3_features(draw_f16.astype(np.float32), rng, mode="train", step_ratio=0.19, max_steps=288)
+                feats, _ = sample_to_v3_features(draw, rng, mode="train", step_ratio=0.19, max_steps=288)
             else:
-                feats, _ = sample_to_v2_features(draw_f16.astype(np.float32), rng, mode="train", step_ratio=0.19, max_steps=288)
+                feats, _ = sample_to_v2_features(draw, rng, mode="train", step_ratio=0.19, max_steps=288)
             if feats is None:
                 return None
 
@@ -271,7 +614,8 @@ class PersonalFineTuneDataset(Dataset):
         out_len = (len(feats) + 1) // 2
         if len(target_ids) == 0 or out_len <= len(target_ids) + 1:
             return None
-        return torch.from_numpy(feats), torch.tensor(target_ids, dtype=torch.long), text
+        pen_t = np.full(out_len, -1.0, dtype=np.float32)
+        return torch.from_numpy(feats), torch.from_numpy(pen_t), torch.tensor(target_ids, dtype=torch.long), text
 
 
 def collate(batch):
@@ -280,52 +624,87 @@ def collate(batch):
         return None
     B = len(batch)
     F_dim = batch[0][0].shape[1]
-    # v4 (19-ch mono & 12-ch stereo) masks lengths dynamically; v3/v2 pad to fixed 288
-    max_t = max(f.shape[0] for f, _, _ in batch) if F_dim in (12, 19) else 288
+    # v4/v5 (12, 18, 19-ch) mask lengths dynamically; v3/v2 pad to fixed 288
+    max_t = max(f.shape[0] for f, _, _, _ in batch) if F_dim in (12, 18, 19) else 288
     max_t += max_t % 2
+    out_t = max_t // 2
     feats = torch.zeros(B, max_t, F_dim, dtype=torch.float32)
+    pens = torch.full((B, out_t), -1.0, dtype=torch.float32)
     feat_lens = torch.zeros(B, dtype=torch.long)
     targets = []
     target_lens = torch.zeros(B, dtype=torch.long)
     texts = []
-    for i, (f, tgt, txt) in enumerate(batch):
+    for i, (f, p, tgt, txt) in enumerate(batch):
         feats[i, : f.shape[0]] = f
+        p_len = min(out_t, len(p))
+        pens[i, :p_len] = p[:p_len]
         feat_lens[i] = f.shape[0]
         targets.append(tgt)
         target_lens[i] = len(tgt)
         texts.append(txt)
-    return feats, feat_lens, torch.cat(targets, dim=0), target_lens, texts
+    return feats, pens, feat_lens, torch.cat(targets, dim=0), target_lens, texts
+
+
+def build_discriminative_groups(model, base_lr: float, is_v4: bool):
+    """Split parameters into 3 groups: early conv/stem (1.0x), late conv (0.5x), attention tail & heads (0.1x)."""
+    if not is_v4:
+        return [{"params": list(model.parameters()), "lr": base_lr, "group_kind": "conv"}]
+    early, late, tail = [], [], []
+    for name, p in model.named_parameters():
+        if not p.requires_grad:
+            continue
+        if name.startswith("tail.") or name.startswith("ctc_head.") or name.startswith("pen_head.") or name.startswith("inter_head") or name.startswith("sc_projs."):
+            tail.append(p)
+        elif name.startswith("blocks.") and int(name.split(".")[1]) >= 8 or name.startswith("head_proj.") or name.startswith("interleave_layers."):
+            late.append(p)
+        else:
+            early.append(p)
+    groups = []
+    if early:
+        groups.append({"params": early, "lr": base_lr, "group_kind": "conv"})
+    if late:
+        groups.append({"params": late, "lr": base_lr * 0.5, "group_kind": "conv"})
+    if tail:
+        groups.append({"params": tail, "lr": base_lr * 0.1, "group_kind": "tail"})
+    return groups
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--epochs", type=int, default=16)
-    parser.add_argument("--lr", type=float, default=2.0e-4)
+    parser.add_argument("--lr", type=float, default=1.5e-4)
     parser.add_argument("--base-ckpt", type=str, default="")
-    parser.add_argument("--stereo", action="store_true", help="fine-tune the 12-ch Dual-Camera Stereo 3D model")
+    parser.add_argument("--stereo", action="store_true", help="fine-tune the Dual-Camera Stereo 3D model (12-ch or 18-ch)")
     parser.add_argument("--mono", action="store_true", help="force monocular 19-ch model fine-tuning")
-    parser.add_argument("--force", action="store_true", help="install the model even if the held-out lines did not improve")
+    parser.add_argument("--refit-all", action="store_true", help="train on ALL personal clips (use only after validating on 40/10 split)")
+    parser.add_argument("--force", action="store_true", help="install the model even if the acceptance gates did not pass")
     args = parser.parse_args()
 
     stereo_items = load_personal_stereo_lines()
-    use_stereo = args.stereo or (not args.mono and len(stereo_items) >= 5 and (CKPT_DIR / "pentop_v4_stereo_best.pt").exists())
+    default_stereo_ckpt = next(
+        (p for p in [CKPT_DIR / "pentop_v5_stereo_best.pt", CKPT_DIR / "pentop_v4_stereo_best.pt"] if p.exists()),
+        CKPT_DIR / "pentop_v4_stereo_best.pt",
+    )
+    use_stereo = args.stereo or (not args.mono and len(stereo_items) >= 5 and default_stereo_ckpt.exists())
 
     if use_stereo:
-        base_path = Path(args.base_ckpt) if args.base_ckpt else (CKPT_DIR / "pentop_v4_stereo_best.pt")
+        base_path = Path(args.base_ckpt) if args.base_ckpt else default_stereo_ckpt
         if not base_path.exists():
-            print(f"Stereo base checkpoint not found at {base_path}. Train PenTop v4-Stereo first!")
+            print(f"Stereo base checkpoint not found at {base_path}. Train PenTop Stereo first!")
             sys.exit(1)
         ckpt = torch.load(base_path, map_location="cpu", weights_only=False)
         is_v4 = True
-        in_features = int(ckpt["config"].in_features)
-        hidden = int(ckpt["config"].hidden)
-        num_blocks = int(ckpt["config"].blocks)
+        cfg = ckpt["config"]
+        in_features = int(cfg["in_features"] if isinstance(cfg, dict) else cfg.in_features)
+        hidden = int(cfg["hidden"] if isinstance(cfg, dict) else cfg.hidden)
+        num_blocks = int(cfg["blocks"] if isinstance(cfg, dict) else cfg.blocks)
+        max_steps = MAX_STEPS_STEREO_V5 if in_features >= F_STEREO_V5 else MAX_STEPS_STEREO
         items = stereo_items
         if len(items) < 5:
             print(f"Found only {len(items)} Stereo 3D personal samples in {PERSONAL_DIR}.")
-            print("Record at least 10-50 dual-camera sentences in PenTop (3D Dual-Cam ON -> Personal Fine-Tuning Deck) first!")
+            print("Record 20-50 dual-camera sentences in PenTop (3D Dual-Cam ON -> Personal Fine-Tuning Deck) first!")
             sys.exit(1)
-        text_idx = 5
+        text_idx = 7
     else:
         base_path = Path(args.base_ckpt) if args.base_ckpt else next(
             (p for p in [
@@ -338,55 +717,95 @@ def main():
         )
         ckpt = torch.load(base_path, map_location="cpu", weights_only=False)
         is_v4 = "config" in ckpt
-        in_features = int(ckpt["config"].in_features) if is_v4 else int(ckpt.get("in_features", IN_FEATURES))
-        hidden = int(ckpt["config"].hidden) if is_v4 else int(ckpt.get("hidden", 224))
-        num_blocks = int(ckpt["config"].blocks) if is_v4 else int(ckpt.get("num_blocks", 10))
+        cfg = ckpt.get("config")
+        in_features = int(cfg["in_features"] if isinstance(cfg, dict) else cfg.in_features) if is_v4 else int(ckpt.get("in_features", IN_FEATURES))
+        hidden = int(cfg["hidden"] if isinstance(cfg, dict) else cfg.hidden) if is_v4 else int(ckpt.get("hidden", 224))
+        num_blocks = int(cfg["blocks"] if isinstance(cfg, dict) else cfg.blocks) if is_v4 else int(ckpt.get("num_blocks", 10))
+        max_steps = 448 if is_v4 else 288
         items = load_personal_lines(prefer_raw_lever0=is_v4)
         if len(items) < 5:
             print(f"Found only {len(items)} personal samples in {PERSONAL_DIR}.")
-            print("Record at least 10-40 real sentences in PenTop (Settings -> Decoding -> Personal Fine-Tuning Deck) first!")
+            print("Record at least 10-50 real sentences in PenTop (Settings -> Decoding -> Personal Fine-Tuning Deck) first!")
             sys.exit(1)
         text_idx = 4
 
-    # Hold out ~20% of user's own recordings for honest personal validation!
-    # Split by prompt: the deck cycles, so the same sentence can be recorded twice and must not sit on both sides.
-    texts = sorted({it[text_idx] for it in items})
-    np.random.default_rng(0).shuffle(texts)
-    held = set(texts[: max(2, len(texts) // 5)])
-    val_items = [it for it in items if it[text_idx] in held]
-    train_items = [it for it in items if it[text_idx] not in held]
+    # Split personal clips: prefer our 10 dedicated sealed eval prompts if present; else 20% unique prompt holdout
+    if args.refit_all:
+        train_items = list(items)
+        val_items = [it for it in items if it[text_idx] in SEALED_PERSONAL_EVAL_PROMPTS]
+        if not val_items:
+            val_items = items[: max(2, len(items) // 5)]
+    else:
+        sealed_hits = [it for it in items if it[text_idx] in SEALED_PERSONAL_EVAL_PROMPTS]
+        non_sealed = [it for it in items if it[text_idx] not in SEALED_PERSONAL_EVAL_PROMPTS]
+        if len(sealed_hits) >= 3 and len(non_sealed) >= 5:
+            val_items = sealed_hits
+            train_items = non_sealed
+        else:
+            texts = sorted({it[text_idx] for it in items})
+            np.random.default_rng(0).shuffle(texts)
+            held = set(texts[: max(2, len(texts) // 5)])
+            val_items = [it for it in items if it[text_idx] in held]
+            train_items = [it for it in items if it[text_idx] not in held]
     if len(train_items) < 3:
         print("Too few different sentences: record more prompts first.")
         sys.exit(1)
 
-    replay = []
-    if V2_DATA.exists():
-        v2c = torch.load(V2_DATA, weights_only=False)
-        replay = v2c.get("train_phrases", [])[:4000]
+    # Full multi-writer replay generator (all 150 BRUSH writers + PluColl + PenPal + UNIPEN/MathWriting/UJI!)
+    replay_gen = loader_v4.Generator(loader_v4.PACKED) if (loader_v4.PACKED / "index.pkl").exists() else None
+    if replay_gen is None:
+        print("Warning: ml/data/packed/ not found; run `python3 ml/loader_v4.py --prepare` for full multi-writer replay.")
 
     device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+    if device.type == "mps":
+        torch.mps.set_per_process_memory_fraction(0.6)
+
     if is_v4:
         model = PenTopV4(ckpt["config"]).to(device)
     else:
         model = PenTopCTCNet(in_features=in_features, num_classes=NUM_CLASSES, hidden=hidden, num_blocks=num_blocks).to(device)
     model.load_state_dict(ckpt["model_state"])
 
-    mode_lbl = "v4-stereo 12ch" if use_stereo else f"{'v4 ' if is_v4 else ''}{in_features}ch"
+    # Snapshot frozen base weights theta_0 for L2-SP anchor + EMA shadow model (0.992)
+    base_params = {n: p.detach().clone() for n, p in model.named_parameters()}
+    ema_model = copy.deepcopy(model).to(device)
+    ema_model.requires_grad_(False)
+    e_floats = [v for v in ema_model.state_dict().values() if v.is_floating_point()]
+    m_floats = [v for v in model.state_dict().values() if v.is_floating_point()]
+
+    mode_lbl = f"{'v5' if in_features >= 18 else 'v4'}-stereo {in_features}ch" if use_stereo else f"{'v4 ' if is_v4 else ''}{in_features}ch"
     print(
         f"Fine-tuning from {base_path.name} ({mode_lbl}) on {device} | personal train={len(train_items)}, personal val={len(val_items)} | epochs={args.epochs}",
         flush=True,
     )
 
+    # CTC forced-aligned personal word slicing for stereo sentence remixing!
+    word_bank = []
+    if use_stereo:
+        word_bank = slice_personal_stereo_words(model, train_items, device, in_features=in_features, max_steps=max_steps)
+        print(f"CTC forced-aligned {len(word_bank)} personal stereo words for sentence remixing.", flush=True)
+
     lexicon = WordLexicon(LEXICON_PATH) if LEXICON_PATH.exists() else None
+    # Load compact 60-line base stereo dev gate set (checks we don't forget general English!)
+    base_dev_rows = []
+    if use_stereo and (ROOT / "data" / "v2_dataset.pt").exists():
+        try:
+            dev_sets = evalkit.load_sets("dev")
+            base_dev_rows = list(dev_sets.get("everyday_stitched", [])[:35]) + list(dev_sets.get("penpal", [])[:25])
+        except Exception:
+            base_dev_rows = []
 
     @torch.no_grad()
-    def eval_personal():
-        model.eval()
+    def eval_personal(eval_net):
+        eval_net.eval()
         refs, hyps, bhyps = [], [], []
         for it in val_items:
             if use_stereo:
-                xy, z, zv, t_sec, z_thresh, text, _ = it
-                feats = extract_stereo_12ch(xy, z, t_sec, z_valid=zv, z_thresh_mm=z_thresh, max_steps=MAX_STEPS_STEREO)
+                xy, z, zv, t_sec, dp, mm, z_thresh, text, _ = it
+                if in_features >= F_STEREO_V5:
+                    feats = extract_stereo_18ch(xy, z, t_sec, d_page=dp, miss_mm=mm, z_valid=zv, z_thresh_mm=z_thresh, max_steps=max_steps)
+                else:
+                    feats = extract_stereo_12ch(xy, z, t_sec, z_valid=zv, z_thresh_mm=z_thresh, max_steps=max_steps)
             else:
                 xy, t_sec, shaft_u, pen_down, text, _, y_gain, flat = it
                 if is_v4:
@@ -399,11 +818,11 @@ def main():
                 continue
             if is_v4:
                 x = torch.from_numpy(feats).unsqueeze(0).to(device)
-                lp = model(x, torch.tensor([len(feats)], device=device))[0]
+                lp = eval_net(x, torch.tensor([len(feats)], device=device))[0]
             else:
                 x = torch.zeros(1, 288, feats.shape[1])
                 x[0, : len(feats)] = torch.from_numpy(feats)
-                lp, _ = model(x.to(device))
+                lp, _ = eval_net(x.to(device))
             lp_np = lp[0, : (len(feats) + 1) // 2].cpu().numpy()
             refs.append(text)
             hyps.append(greedy_ctc_decode(lp_np))
@@ -411,96 +830,170 @@ def main():
                 bhyps.append(ctc_prefix_beam_search(lp_np, lexicon=lexicon))
         g_cer, g_wer = compute_cer_wer(refs, hyps)
         b_cer, b_wer = compute_cer_wer(refs, bhyps) if bhyps else (g_cer, g_wer)
-        return g_cer, g_wer, b_cer, b_wer, list(zip(refs, hyps, bhyps))
+        return g_cer, g_wer, b_cer, b_wer
 
-    pre_g, _, pre_b, _, _ = eval_personal()
-    print(f"Before fine-tuning on your real clips -> Greedy CER={pre_g:.2f}% | Beam CER={pre_b:.2f}%", flush=True)
+    @torch.no_grad()
+    def eval_base_dev(eval_net):
+        if not base_dev_rows:
+            return None
+        eval_net.eval()
+        refs, hyps = [], []
+        sim_mod = sim_stereo_v5 if in_features >= F_STEREO_V5 else sim_stereo
+        for i, (_, txt, draw) in enumerate(base_dev_rows):
+            feats = sim_mod.eval_sample(draw, 9000 + i, wild=False)
+            if feats is None:
+                continue
+            x = torch.from_numpy(feats).unsqueeze(0).to(device)
+            lp = eval_net(x, torch.tensor([len(feats)], device=device))[0]
+            lp_np = lp[0, : (len(feats) + 1) // 2].cpu().numpy()
+            refs.append(txt)
+            hyps.append(greedy_ctc_decode(lp_np))
+        cer, _ = compute_cer_wer(refs, hyps)
+        return cer
 
+    pre_g, _, pre_b, _ = eval_personal(ema_model)
+    pre_base = eval_base_dev(ema_model)
+    base_str = f" | Base Dev CER={pre_base:.2f}%" if pre_base is not None else ""
+    print(f"Before fine-tuning -> Personal Greedy CER={pre_g:.2f}% | Beam CER={pre_b:.2f}%{base_str}", flush=True)
+
+    spe = max(400, len(train_items) * 16)
     if use_stereo:
-        ds = StereoPersonalFineTuneDataset(train_items, replay, samples_per_epoch=max(320, len(train_items) * 16))
+        ds = StereoPersonalFineTuneDataset(
+            train_items, word_bank, replay_gen, in_features=in_features, max_steps=max_steps, samples_per_epoch=spe
+        )
     else:
-        ds = PersonalFineTuneDataset(train_items, replay, in_features=in_features, samples_per_epoch=max(320, len(train_items) * 16))
+        ds = PersonalFineTuneDataset(train_items, replay_gen, in_features=in_features, samples_per_epoch=spe)
     loader = DataLoader(ds, batch_size=16 if is_v4 else 24, shuffle=True, num_workers=0, collate_fn=collate, drop_last=True)
-    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.epochs * len(loader))
 
-    best_cer = pre_g
-    best_state = {k: v.cpu().clone() for k, v in model.state_dict().items()}
+    param_groups = build_discriminative_groups(model, args.lr, is_v4)
+    opt = torch.optim.AdamW(param_groups, weight_decay=0.0)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, args.epochs * len(loader)))
+
     t0 = time.time()
-
+    step_idx = 0
     for ep in range(1, args.epochs + 1):
         ds.set_epoch(ep)
         model.train()
+        # Keep BatchNorm1d frozen to base stats (LayerNorm in v5 trains safely!)
         for m in model.modules():
             if isinstance(m, torch.nn.BatchNorm1d):
-                m.eval()  # keep the base statistics; a few lines cannot re-estimate them
+                m.eval()
         tot_loss = 0.0
         steps = 0
         for batch in loader:
             if batch is None:
                 continue
-            feats, feat_lens, targets, target_lens, _ = batch
+            feats, pens, feat_lens, targets, target_lens, _ = batch
             out_lens = (feat_lens + 1) // 2
             opt.zero_grad(set_to_none=True)
             if is_v4:
-                lp = model(feats.to(device), feat_lens.to(device))[0]
+                lp, pp, inter = model(feats.to(device), feat_lens.to(device), return_inter=True)
             else:
-                lp, _ = model(feats.to(device))
-            loss = F.ctc_loss(lp.transpose(0, 1).to("cpu"), targets, out_lens, target_lens, blank=0, zero_infinity=True).to(device)
+                lp, pp = model(feats.to(device))
+                inter = None
+
+            ctc = lambda p: F.ctc_loss(p.transpose(0, 1).to("cpu"), targets, out_lens, target_lens, blank=0, zero_infinity=True).to(device)
+            loss = ctc(lp)
+            if inter is not None:
+                if isinstance(inter, (list, tuple)):
+                    iloss = sum(ctc(p) for p in inter) / len(inter)
+                else:
+                    iloss = ctc(inter)
+                loss = 0.75 * loss + 0.25 * iloss
+
+            # Stereo pen-down auxiliary supervision (ignores -1 masked fallback frames)
+            pd = pens.to(device)
+            mask = (torch.arange(lp.shape[1])[None] < out_lens[:, None]).float().to(device)
+            pm = mask * (pd >= 0)
+            if float(pm.sum()) > 0:
+                pen_loss = (F.binary_cross_entropy_with_logits(pp, pd.clamp(min=0), reduction="none") * pm).sum() / pm.sum().clamp(min=1)
+                loss = loss + 0.25 * pen_loss
+
+            # L2-SP anchor regularization pulling weights toward base checkpoint theta_0
+            l2_conv = torch.zeros((), device=device)
+            l2_tail = torch.zeros((), device=device)
+            for name, p in model.named_parameters():
+                if not p.requires_grad:
+                    continue
+                diff_sq = (p - base_params[name]).pow(2).sum()
+                if name.startswith("tail.") or name.startswith("ctc_head.") or name.startswith("inter_head"):
+                    l2_tail = l2_tail + diff_sq
+                else:
+                    l2_conv = l2_conv + diff_sq
+            loss = loss + 1e-3 * l2_conv + 5e-3 * l2_tail
+
             if not torch.isfinite(loss):
                 continue
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
             sched.step()
+            step_idx += 1
+            d = min(0.992, (1 + step_idx) / (10 + step_idx))
+            with torch.no_grad():
+                torch._foreach_lerp_(e_floats, m_floats, 1.0 - d)
             tot_loss += float(loss.item())
             steps += 1
 
-        g_cer, g_wer, b_cer, b_wer, samps = eval_personal()
-        print(f"Epoch {ep:02d}/{args.epochs} | loss={tot_loss/max(1,steps):.3f} | Personal Val CER: greedy={g_cer:.2f}%, beam={b_cer:.2f}%", flush=True)
+        if device.type == "mps":
+            torch.mps.empty_cache()
+        g_cer, g_wer, b_cer, b_wer = eval_personal(ema_model)
+        print(
+            f"Epoch {ep:02d}/{args.epochs} | loss={tot_loss/max(1,steps):.3f} | EMA Personal Val CER: greedy={g_cer:.2f}%, beam={b_cer:.2f}%",
+            flush=True,
+        )
 
-    # The last epoch is the result: choosing the best epoch on the held-out lines would make the reported number too good.
-    best_cer = g_cer
-    best_state = {k: v.cpu().clone() for k, v in model.state_dict().items()}
-    ckpt_prefix = "pentop_v4_stereo_personal" if use_stereo else "pentop_ctc_personal"
-    out_ckpt = CKPT_DIR / f"{ckpt_prefix}_best.pt"
-    if best_cer >= pre_g and not args.force:
-        out_ckpt = CKPT_DIR / f"{ckpt_prefix}_rejected.pt"
+    post_base = eval_base_dev(ema_model)
+    base_reg = (post_base - pre_base) if (post_base is not None and pre_base is not None) else 0.0
+    passed_personal = args.refit_all or (g_cer < pre_g) or (b_cer < pre_b)
+    passed_base = base_reg <= 1.5
+
+    ckpt_prefix = ("pentop_v5_stereo_personal" if in_features >= F_STEREO_V5 else "pentop_v4_stereo_personal") if use_stereo else "pentop_ctc_personal"
+    accepted = args.force or (passed_personal and passed_base)
+    out_ckpt = CKPT_DIR / f"{ckpt_prefix}_{'best' if accepted else 'rejected'}.pt"
+
     save_obj = {
-        "model_state": best_state,
+        "model_state": {k: v.cpu().clone() for k, v in ema_model.state_dict().items()},
         "in_features": in_features,
         "hidden": hidden,
         "num_blocks": num_blocks,
         "epoch": args.epochs,
-        "val_clean_cer": best_cer,
+        "val_clean_cer": g_cer,
+        "val_beam_cer": b_cer,
         "val_noisy_cer": ckpt.get("val_noisy_cer", 0),
         "pen_f1": ckpt.get("pen_f1", 0),
-        "version": f"{'v4-stereo' if use_stereo else ('v4' if is_v4 else ckpt.get('version', 'v3'))}-personal",
+        "version": f"{('v5-stereo' if in_features >= 18 else 'v4-stereo') if use_stereo else ('v4' if is_v4 else ckpt.get('version', 'v3'))}-personal",
     }
     if is_v4:
         save_obj["config"] = ckpt["config"]
     torch.save(save_obj, out_ckpt)
-    print(f"\nPersonal fine-tuning complete in {(time.time()-t0)/60:.1f} min! Saved {out_ckpt.name} (Personal CER {pre_g:.1f}% -> {best_cer:.1f}%)")
-    if out_ckpt.name.endswith("rejected.pt"):
-        print(f"Held-out lines did not improve ({pre_g:.1f}% -> {best_cer:.1f}%), so the browser model was left alone. Use --force to install it anyway.")
+
+    base_msg = f" | Base Dev CER {pre_base:.2f}% -> {post_base:.2f}% (delta {base_reg:+.2f}%)" if post_base is not None else ""
+    print(f"\nPersonal fine-tuning complete in {(time.time()-t0)/60:.1f} min! Saved {out_ckpt.name}")
+    print(f"Personal CER: greedy {pre_g:.2f}% -> {g_cer:.2f}%, beam {pre_b:.2f}% -> {b_cer:.2f}%{base_msg}")
+
+    if not accepted:
+        print("Dual acceptance gate NOT passed (personal did not improve or base dev regressed > +1.5%). Browser model left unchanged. Use --force to override.")
         return
+
     live_name = "pentop-v4-stereo.onnx" if use_stereo else "pentop-ctc.onnx"
     live = ROOT.parent / "models" / live_name
     backup = live.with_name(f"{live.stem}.base.onnx")
     if live.exists() and not backup.exists():
         shutil.copy2(live, backup)
-        print(f"Kept the previous model as {backup.name}")
+        print(f"Kept previous base model as {backup.name}")
     print(f"Exporting updated models/{live_name} ...")
     if use_stereo:
+        ver_tag = "v5-stereo" if in_features >= F_STEREO_V5 else "v4-stereo"
         subprocess.run(
             [
                 sys.executable,
                 str(ROOT / "export_v4.py"),
                 "--ckpt", str(out_ckpt),
                 "--out", str(live),
-                "--steps", str(MAX_STEPS_STEREO),
+                "--steps", str(max_steps),
                 "--step-ratio", str(STEP_RATIO_STEREO),
-                "--version", "v4-stereo",
+                "--version", ver_tag,
             ],
             check=True,
         )

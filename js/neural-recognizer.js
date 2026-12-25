@@ -10,7 +10,7 @@
  */
 
 export { extractV4, extractV4FromPoints } from './features-v4.js';
-export { extractStereo12ch, extractStereoFromPacked } from './features-stereo.js';
+export { extractStereo12ch, extractStereo18ch, extractStereoFromPacked } from './features-stereo.js';
 
 function percentileSorted(sorted, q) {
   if (sorted.length === 0) return 0;
@@ -280,9 +280,10 @@ function packLinePoints(pts) {
   return buf;
 }
 
-function packStereoLinePoints(pts) {
+function packStereoLinePoints(pts, stride = 5) {
   const n = pts.length;
-  const buf = new Float32Array(n * 5);
+  const effStride = stride >= 9 ? 9 : 5;
+  const buf = new Float32Array(n * effStride);
   let t0 = 0;
   for (let i = 0; i < n; i++) {
     if (!pts[i].gap && Number.isFinite(pts[i].t)) {
@@ -292,12 +293,19 @@ function packStereoLinePoints(pts) {
   }
   for (let i = 0; i < n; i++) {
     const p = pts[i];
-    const b = i * 5;
+    const b = i * effStride;
+    const hasD = Number.isFinite(p.dxPage) && Number.isFinite(p.dyPage) && Number.isFinite(p.dzPage);
     buf[b] = Number.isFinite(p.xMm) ? p.xMm : 0;
     buf[b + 1] = Number.isFinite(p.yMm) ? p.yMm : 0;
     buf[b + 2] = Number.isFinite(p.zMm) ? p.zMm : 0;
     buf[b + 3] = Number.isFinite(p.t) ? p.t - t0 : 0;
-    buf[b + 4] = (p.penDown ? 1 : 0) | (p.gap ? 2 : 0) | (p.zValid ? 4 : 0);
+    buf[b + 4] = (p.penDown ? 1 : 0) | (p.gap ? 2 : 0) | (p.zValid ? 4 : 0) | (hasD ? 8 : 0);
+    if (effStride >= 9) {
+      buf[b + 5] = hasD ? p.dxPage : 0;
+      buf[b + 6] = hasD ? p.dyPage : 0;
+      buf[b + 7] = hasD ? p.dzPage : -1;
+      buf[b + 8] = Number.isFinite(p.missMm) ? p.missMm : 0.5;
+    }
   }
   return buf;
 }
@@ -412,14 +420,21 @@ export class NeuralPassageRecognizer {
       if (!ok) return null;
     }
 
-    const useNativeStereo = hasStereoLines && this.activeMode === 'stereo' && (this.meta?.inFeatures === 12);
+    const stereoF = this.meta?.inFeatures || 12;
+    const useNativeStereo = hasStereoLines && this.activeMode === 'stereo' && (stereoF === 12 || stereoF === 18);
     const isV4 = (this.meta?.inFeatures || 11) >= 19;
     const savedLever = kinematics.config.leverLengthPx;
     const savedInvertY = Boolean(kinematics.config.invertY);
     const yGain = hasStereoLines ? 1.41 : Number(kinematics.config.yGain) || 1.41;
 
     const candidateSpecs = useNativeStereo
-      ? [{ leverPx: 0, flat: false, nativeStereo: true }]
+      ? this.deepRead
+        ? [
+            { leverPx: 0, flat: false, nativeStereo: true, zThreshMm: Math.max(0.65, zThreshMm - 0.25) },
+            { leverPx: 0, flat: false, nativeStereo: true, zThreshMm },
+            { leverPx: 0, flat: false, nativeStereo: true, zThreshMm: Math.min(2.4, zThreshMm + 0.25) },
+          ]
+        : [{ leverPx: 0, flat: false, nativeStereo: true, zThreshMm }]
       : hasStereoLines
         ? [{ leverPx: 0, flat: false, virtualStereo: true }]
         : isV4
@@ -457,7 +472,7 @@ export class NeuralPassageRecognizer {
           let procPts = kinematics.getProcessedLinePoints(job.line, 'projected', { forNeural: true });
           let packed;
           if (spec.nativeStereo && job.line.mode === 'stereo') {
-            packed = packStereoLinePoints(procPts);
+            packed = packStereoLinePoints(procPts, stereoF >= 18 ? 9 : 5);
           } else {
             if (spec.virtualStereo && job.line.mode === 'stereo') {
               procPts = metricStereoToVirtualV4(procPts);
@@ -465,7 +480,13 @@ export class NeuralPassageRecognizer {
             packed = packLinePoints(procPts);
           }
           transfers.push(packed.buffer);
-          job.candidates.push({ leverPx: spec.leverPx, flat: spec.flat, yGain, zThreshMm, packed });
+          job.candidates.push({
+            leverPx: spec.leverPx,
+            flat: spec.flat,
+            yGain,
+            zThreshMm: spec.zThreshMm ?? zThreshMm,
+            packed,
+          });
         }
       }
       for (const job of lineCandidates) delete job.line;

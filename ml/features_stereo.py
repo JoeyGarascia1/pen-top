@@ -1,23 +1,30 @@
-"""PenTop v4-Stereo 12-channel metric nib + height feature extractor.
+"""PenTop v4-Stereo (12-ch) & v5-Stereo (18-ch) metric nib + 3D barrel feature extractor.
 Exact mirror of js/features-stereo.js (verified by ml/test_stereo_parity.py).
 
-Channels (F = 12):
-  0-1  dx/H, dy/H           metric nib step normalized by line height H
-  2    (y - y_med)/H        vertical position relative to line median
-  3-4  cos_t, sin_t         unit stroke direction
-  5-6  cos_dt, sin_dt       turn cosine and sine
-  7    log1p(v/v_med)/3     relative nib speed
-  8    log1p(dt/mean_dt)/3  dwell timing
-  9    z_mm / H             metric nib height above paper (0 when z_valid=False)
-  10   dz_mm / H            metric vertical lift step (0 when z_valid=False)
-  11   soft_pen_down        sigmoid((z_thresh - z_mm)/0.4); 0.5 when z_valid=False
+Channels 0-11 (v4-Stereo, F = 12):
+  0-1   dx/H, dy/H             metric nib step normalized by line height H
+  2     (y - y_med)/H          vertical position relative to line median
+  3-4   cos_t, sin_t           unit stroke direction
+  5-6   cos_dt, sin_dt         turn cosine and sine
+  7     log1p(v/v_med)/3       relative nib speed
+  8     log1p(dt/mean_dt)/3    dwell timing
+  9     z_mm / H               metric nib height above paper (0 when z_valid=False)
+  10    dz_mm / H              metric vertical lift step (0 when z_valid=False)
+  11    soft_pen_down          sigmoid((z_thresh - z_mm)/0.4); 0.5 when z_valid=False
+
+Channels 12-17 (v5-Stereo extension, F = 18):
+  12-14 4*(d_page - med)       median-centered 3D barrel orientation in paper frame (clipped [-2.5, 2.5])
+  15-16 10*dd_x, 10*dd_y       3D barrel angular step in paper frame (clipped [-2.5, 2.5])
+  17    stereo_quality         z_valid * exp(-clip(miss_mm, 0, 20) / 2.0); 0.0 on 1-cam fallback
 """
 import math
 import numpy as np
 
 F_STEREO = 12
+F_STEREO_V5 = 18
 STEP_RATIO_STEREO = 0.16
 MAX_STEPS_STEREO = 448
+MAX_STEPS_STEREO_V5 = 640
 JUMP_CAP_H = 3.0
 
 
@@ -29,17 +36,19 @@ def pct(v, q):
     return float(v[lo] * (1.0 - (i - lo)) + v[hi] * (i - lo))
 
 
-def extract_stereo_12ch(
+def _extract_stereo_core(
     xy_mm,
     z_mm,
     t_sec,
+    d_page=None,
+    miss_mm=None,
     z_valid=None,
     z_thresh_mm=1.0,
     step_ratio=STEP_RATIO_STEREO,
     max_steps=MAX_STEPS_STEREO,
+    in_features=F_STEREO,
     return_clock=False,
 ):
-    """Extract (T, 12) float32 features from metric stereo nib (x_mm, y_mm, z_mm, t_sec)."""
     xy = np.asarray(xy_mm, np.float64)
     z = np.asarray(z_mm, np.float64)
     t = np.asarray(t_sec, np.float64)
@@ -105,11 +114,11 @@ def extract_stereo_12ch(
     mean_dt = max(1e-4, float((rt[-1] - rt[0]) / (n - 1)))
 
     valid_z = rzv > 0.5
-    # Smooth sigmoid soft_pen_down: 1.0 on paper (z=0), 0.5 at z=z_thresh, ~0.07 at z=z_thresh+1mm
     z_arg = np.clip((rz - z_thresh_mm) / 0.4, -20.0, 20.0)
     soft_pd = 1.0 / (1.0 + np.exp(z_arg))
 
-    f = np.zeros((n, F_STEREO), dtype=np.float64)
+    F_dim = F_STEREO_V5 if in_features >= F_STEREO_V5 else F_STEREO
+    f = np.zeros((n, F_dim), dtype=np.float64)
     f[:, 0] = np.clip(dx / H, -2.0, 2.0)
     f[:, 1] = np.clip(dy / H, -2.0, 2.0)
     f[:, 2] = np.clip((ry - y_med) / H, -2.5, 2.5)
@@ -123,7 +132,73 @@ def extract_stereo_12ch(
     f[:, 10] = np.where(valid_z, np.clip(dz / H, -1.5, 1.5), 0.0)
     f[:, 11] = np.where(valid_z, soft_pd, 0.5)
 
+    if F_dim >= F_STEREO_V5:
+        if d_page is not None:
+            dp = np.asarray(d_page, np.float64)
+            if dp.shape == (N, 3):
+                rdx = I(dp[:, 0])
+                rdy = I(dp[:, 1])
+                rdz = I(dp[:, 2])
+                # Re-normalize interpolated unit 3D barrel direction
+                dnorm = np.maximum(1e-6, np.sqrt(rdx * rdx + rdy * rdy + rdz * rdz))
+                rdx /= dnorm
+                rdy /= dnorm
+                rdz /= dnorm
+                ref_mask = valid_z if int(valid_z.sum()) >= 8 else np.ones(n, dtype=bool)
+                mdx = pct(rdx[ref_mask], 0.5)
+                mdy = pct(rdy[ref_mask], 0.5)
+                mdz = pct(rdz[ref_mask], 0.5)
+                f[:, 12] = np.clip(4.0 * (rdx - mdx), -2.5, 2.5)
+                f[:, 13] = np.clip(4.0 * (rdy - mdy), -2.5, 2.5)
+                f[:, 14] = np.clip(4.0 * (rdz - mdz), -2.5, 2.5)
+                f[:, 15] = np.clip(10.0 * D(rdx), -2.5, 2.5)
+                f[:, 16] = np.clip(10.0 * D(rdy), -2.5, 2.5)
+        if miss_mm is not None:
+            mm = np.asarray(miss_mm, np.float64)
+            rmiss = I(mm)
+        else:
+            rmiss = np.full(n, 0.5, dtype=np.float64)
+        f[:, 17] = np.where(valid_z, np.exp(-np.clip(rmiss, 0.0, 20.0) / 2.0), 0.0)
+
     out = f.astype(np.float32)
     if return_clock:
         return out, cum, g
     return out
+
+
+def extract_stereo_12ch(
+    xy_mm,
+    z_mm,
+    t_sec,
+    z_valid=None,
+    z_thresh_mm=1.0,
+    step_ratio=STEP_RATIO_STEREO,
+    max_steps=MAX_STEPS_STEREO,
+    return_clock=False,
+):
+    """Extract (T, 12) float32 features for PenTop v4-Stereo."""
+    return _extract_stereo_core(
+        xy_mm, z_mm, t_sec,
+        d_page=None, miss_mm=None, z_valid=z_valid, z_thresh_mm=z_thresh_mm,
+        step_ratio=step_ratio, max_steps=max_steps, in_features=F_STEREO, return_clock=return_clock,
+    )
+
+
+def extract_stereo_18ch(
+    xy_mm,
+    z_mm,
+    t_sec,
+    d_page=None,
+    miss_mm=None,
+    z_valid=None,
+    z_thresh_mm=1.0,
+    step_ratio=STEP_RATIO_STEREO,
+    max_steps=MAX_STEPS_STEREO_V5,
+    return_clock=False,
+):
+    """Extract (T, 18) float32 features for PenTop v5-Stereo (adds Δd_page, δd_xy, stereo_quality)."""
+    return _extract_stereo_core(
+        xy_mm, z_mm, t_sec,
+        d_page=d_page, miss_mm=miss_mm, z_valid=z_valid, z_thresh_mm=z_thresh_mm,
+        step_ratio=step_ratio, max_steps=max_steps, in_features=F_STEREO_V5, return_clock=return_clock,
+    )
