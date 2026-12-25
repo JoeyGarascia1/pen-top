@@ -55,8 +55,9 @@ def predict(net, feats, device, width, batch=32):
 def evaluate(net, dev, device, width, chosen):
     """CER and WER per condition and set. score = mean over the chosen conditions of their mean CER."""
     r = {}
+    eval_bs = 16 if width > 448 else 32
     for (view, name), rows in dev.items():
-        hyp = [greedy_ctc_decode(l) for l in predict(net, [f for _, f in rows], device, width)]
+        hyp = [greedy_ctc_decode(l) for l in predict(net, [f for _, f in rows], device, width, batch=eval_bs)]
         cer, wer = compute_cer_wer([t for t, _ in rows], hyp)
         r[f"{view}/{name}"] = (round(cer, 2), round(wer, 2))
     for view in dict.fromkeys(v for v, _ in dev):          # phrases whose text was seen in training do not count

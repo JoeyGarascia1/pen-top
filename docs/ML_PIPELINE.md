@@ -2,7 +2,7 @@
 
 The scripts in `ml/` prepare datasets, simulate realistic 3D camera + hand physics, train PenTop's local neural CTC models on Apple Silicon MPS (or CPU), and export FP16-storage ONNX weights for the browser.
 
-You don't need any of this to run the app — both trained models are already included: **PenTop v4** (`models/pentop-ctc.onnx`, `9.47 MB`, single-camera 19-ch) and **PenTop v4-Stereo** (`models/pentop-v4-stereo.onnx`, `9.46 MB`, dual-camera metric 3D 12-ch).
+You don't need any of this to run the app — both trained models are already included: **PenTop v4** (`models/pentop-ctc.onnx`, `9.47 MB`, single-camera 19-ch) and **PenTop v5-Stereo** (`models/pentop-v4-stereo.onnx`, `12.14 MB`, dual-camera metric 3D 18-ch).
 
 ## Setup
 
@@ -16,15 +16,18 @@ pip install torch numpy onnx onnxruntime
 
 | Source | Used for | Size after cleaning | Licence |
 | :--- | :--- | :--- | :--- |
-| [BRUSH](https://github.com/brownvc/decoupled-style-descriptors) | Real pen strokes from 170 writers (deduplicated) | 23,460 clean training + 3,156 held-out phrases | Non-commercial |
-| [PenPal](https://huggingface.co/datasets/breitburg/penpal) | Synthetic everyday English handwriting | 4,920 training + 959 held-out lines | MIT |
-| [PluColl](https://zenodo.org/records/7894283) | Real handwritten English words **with recorded in-air (`Z=0`) motion** | 39,475 training (35 writers) + 5,371 val (8 writers) | CC BY 4.0 |
-| [FrequencyWords](https://github.com/hermitdave/FrequencyWords) | Lexicon & 5-gram character LM for beam search | 46,693 words + 161 KB 5-gram trie | CC BY-SA 4.0 |
-| Your own recordings (optional) | Personal fine-tuning (`ml/data/personal/`) | 20–50 prompted sentences | Private to you |
+| [BRUSH](https://github.com/brownvc/decoupled-style-descriptors) | Real pen strokes from 170 writers (deduplicated; separate lower/upper buckets) | 23,460 train + 3,156 held-out phrases, 62.7k words, 141.9k chars | Non-commercial |
+| [PenPal](https://huggingface.co/datasets/breitburg/penpal) | Synthetic everyday English handwriting (streamed Parquet) | 50,000 deduplicated train + 959 held-out lines | MIT |
+| [PluColl](https://zenodo.org/records/7894283) | Real handwritten English words **with recorded in-air (`Z=0`) motion** | 39,475 train (35 writers) + 5,371 val (8 writers) | CC BY 4.0 |
+| [UNIPEN `train_r01_v07`](https://zenodo.org/records/1195803) | Real cursive/print lines, words & chars **with real `.PEN_UP` in-air strokes** | **804 writers**: 12,351 train lines, 71,020 words, 64,487 chars | Research NC |
+| [MathWriting 2024](https://storage.googleapis.com/mathwriting_data/mathwriting-2024.tgz) | Isolated human digits (`0–9`) & Latin symbols (streamed HTTP) | 2,886 clean train symbols + val split | CC BY-NC-SA 4.0 |
+| [UJIpenchars2](https://archive.ics.uci.edu/dataset/177/ujipenchars2) | Isolated online characters (`a–z`, `A–Z`, `0–9`) | **60 writers**: 4,960 train + 2,480 val chars | CC BY 4.0 |
+| [FrequencyWords](https://github.com/hermitdave/FrequencyWords) | Scrubbed lexicon & 5-gram character LM for beam search | **35,072** clean words (`11.6k` OCR tokens purged) + 161 KB 5-gram trie | CC BY-SA 4.0 |
+| Your own recordings (optional) | Personal fine-tuning (`ml/data/personal/`) | 50-prompt coverage deck (40 train + 10 sealed eval) | Private to you |
 
 - BRUSH writers `0–149` are used for training, `150–159` for dev validation, and **`160–169` are sealed for final testing only**.
 - PenPal's two held-out handwriting styles are split one to dev and one to sealed test.
-- Packed memmap caches (`ml/data/packed/`, `213,125` drawings / `30.5M` points) are built by `ml/loader_v4.py` and stay local (git-ignored).
+- Packed memmap caches (`ml/data/packed/`, **469,454 drawings / 98.56M points**) are built by `ml/loader_v4.py` (with `H_px`-scaled kerning, BRUSH `count^-0.5` de-biasing, and 22% Temporal Stitch-CutMix) and stay local (git-ignored).
 
 ## Camera & hand physics simulation (`v4`)
 
@@ -52,78 +55,62 @@ Computed identically in Python and JavaScript (`max_abs_diff = 1.19e-13`) from r
 | 16–17 | Line polarity correlation `corr ∈ [-1, 1]` and `log₂(scale/H)/4` |
 | 18 | Page pose flag (`1.0` = flat desk / `invertY`, `0.0` = propped notebook) |
 
-## Model evolution (`v1` → `v4`)
+## Model evolution (`v1` → `v5-Stereo`)
 
-`PenTopV4` in [model_v4.py](../ml/model_v4.py) is a **4.94M-parameter** hybrid `12-Conv + 2-Attention` network (`hidden=288`, 12 masked depthwise-separable Conv+SE blocks with intermediate CTC auxiliary supervision at block 6, followed by 2 multi-head self-attention layers with `4` heads, `dim=224`).
-
-| Version | Architecture | Input | Parameters | ONNX Size | Sealed-Test Mean CER (Unseen) | Everyday English (Unseen Writers) |
+| Version | Architecture | Input | Parameters | ONNX Size | Sealed-Test Unseen Mean CER | Unseen Phrases / Everyday English |
 | :--- | :--- | :--- | ---: | ---: | :--- | :--- |
 | v1 | 10-Conv SE | 8 ch | 1.89M | — | — | — |
 | v2 | 12-Conv SE | 8 ch | 3.59M | 6.9 MB | — | — |
-| v3 | 12-Conv SE | 11 ch | 3.59M | 6.9 MB | 84.1% planted / 21.7% sliding | 83.7% planted / 22.5% sliding |
-| **v4 (mono, included)** | **12-Conv SE + 2-Attention** | **19 ch** | **4.94M** | **9.47 MB** | **6.6%** planted / **6.9%** sliding | **5.1%** CER (`17.1%` WER) |
-| **v4-Stereo (3D, included)** | **12-Conv SE + 2-Attention** | **12 ch** | **4.94M** | **9.46 MB** | **4.5%** std / **7.0%** wild (`97.5%` pen F1) | **1.8%** CER (`7.3%` WER) |
+| v3 | 12-Conv SE | 11 ch | 3.59M | 6.9 MB | 84.1% planted / 21.7% sliding | 82.4% / 83.7% |
+| **v4 (mono, included)** | **12-Conv SE + 2-Attention** | **19 ch** | **4.94M** | **9.47 MB** | **6.6%** planted / **6.9%** sliding | `16.3%` / `5.1%` CER (`17.1%` WER) |
+| v4-Stereo (3D) | 12-Conv SE + 2-Attention | 12 ch | 4.94M | 9.46 MB | 4.5% std / 7.0% wild (`97.5%` pen F1) | `11.0%` / `1.8%` CER (`7.3%` WER) |
+| **v5-Stereo (3D, included)** | **12-Conv + SC-CTC(4,8) + 3-RoPE-Attn + SwiGLU + LN** | **18 ch, T=640** | **6.14M** | **12.14 MB** | **2.3%** std / **4.5%** wild (`97.7%` pen F1) | **`4.4%`** / **`1.7%`** CER (**`6.8%`** WER) |
 
-*(All rows are apples-to-apples sealed-test evaluations on unseen BRUSH writers `160–169` + held-out PenPal style with the unified 46.7k-word + 5-gram char LM beam search.)*
+*(All rows are apples-to-apples sealed-test evaluations on unseen BRUSH writers `160–169` + held-out PenPal style 1; `v5-Stereo` is evaluated through the harder true 2-camera forward-projection simulator `ml/sim_stereo_v5.py` with authentic `Lu` finger-vs-arm error, rolling-shutter barrel shear, bursty hand-shortened angle noise, and plane-projected 1-cam occlusions.)*
 
-### 12 metric Stereo 3D input features (`features_stereo.py` / `js/features-stereo.js`)
+### 18 metric Stereo 3D input features (`features_stereo.py` / `js/features-stereo.js`)
 
-Computed identically in Python and JavaScript (`max_abs_diff = 2.45e-14`) from triangulated `(x_mm, y_mm, z_mm, z_valid, t_sec)`:
+Computed identically in Python and JavaScript (`max_abs_diff = 1.47e-14`) from triangulated `(x_mm, y_mm, z_mm, d_page, miss_mm, z_valid, t_sec)`:
 
-`[dx/H, dy/H, (y-y_med)/H, cos θ, sin θ, cos Δθ, sin Δθ, log_speed, log_dwell, z_mm/H, dz_mm/H, soft_pen_down]`
+`[dx/H, dy/H, (y-y_med)/H, cos θ, sin θ, cos Δθ, sin Δθ, log_speed, log_dwell, z_mm/H, dz_mm/H, soft_pen_down, 4*(dx_p - med), 4*(dy_p - med), 4*(dz_p - med), 10*ddx_p, 10*ddy_p, z_valid*exp(-miss_mm/2)]`
 
-When a frame uses the 1-camera occlusion fallback (`z_valid = 0`), channels `9–11` cleanly mask to `(0, 0, 0.5)`.
+When a frame uses the 1-camera occlusion fallback (`z_valid = 0`), channels `9–11` mask to `(0, 0, 0.5)` and channel `17` masks to `0.0`.
 
-## Train and export (`PenTop v4` & `PenTop v4-Stereo`)
+## Train and export (`PenTop v4` & `PenTop v5-Stereo`)
 
-Run from the repository root (BRUSH is ~570 MB; PluColl is ~55 MB from Zenodo):
+Run from the repository root:
 
 ```bash
-# 1. Download & prepare clean deduplicated data + PluColl + packed memmap cache
+# 1. Download & prepare all 6 datasets + packed memmap cache (469k drawings / 98.6M points)
 python3 ml/download_brush.py
 python3 ml/download_penpal.py
+python3 ml/download_unipen.py
+python3 ml/download_mathwriting.py
+python3 ml/download_ujipenchars2.py
 python3 ml/prepare_v2_data.py
 python3 ml/prepare_plucoll.py
 python3 ml/loader_v4.py --prepare
 
-# 2. Build unified 46.7k-word lexicon + 5-gram character LM
+# 2. Build scrubbed 35.1k-word lexicon + 5-gram character LM
 python3 ml/build_lexicon.py
 python3 ml/build_lm.py
 
-# 3. Train PenTop v4 (90 min on 8 GB Apple M1 MPS, capped at 60% Metal VRAM)
-python3 ml/train_v4.py \
-  --out ml/data/runs_v4/pentop_v4_attn12 \
-  --minutes 90 --epoch-samples 20000 --frames 8192 --workers 2 \
-  --sim plug_v4 --data plug_v4 --lr 0.0012 --ema 0.9992 --inter 0.3 \
-  --model '{"tail":"attn","tail_layers":2,"heads":4,"inter_ctc":6}'
-
-# 4. Export FP16-storage monocular ONNX (9.47 MB, dynamic length masking, parity verified)
-python3 ml/export_v4.py --ckpt ml/data/runs_v4/pentop_v4_attn12/best.pt --out models/pentop-ctc.onnx --steps 448
-
-# 5. Train & export PenTop v4-Stereo (60 min warm-started from v4, 12-ch metric 3D nib + height)
-python3 ml/train_v4.py \
-  --out ml/data/runs_v4/pentop_v4_stereo_attn12 \
-  --minutes 60 --epoch-samples 20000 --frames 8192 --workers 2 \
-  --sim sim_stereo --data plug_v4 --lr 0.0012 --warmup 0.05 --ema 0.9992 --inter 0.3 --pen 0.3 \
-  --model '{"tail":"attn","tail_layers":2,"heads":4,"inter_ctc":6}' \
-  --warm ml/checkpoints/pentop_ctc_v4_best.pt
-python3 ml/export_v4.py \
-  --ckpt ml/data/runs_v4/pentop_v4_stereo_attn12/best.pt \
-  --out models/pentop-v4-stereo.onnx --steps 448 --step-ratio 0.16 --version v4-stereo
+# 3. Train, export & dev-tune PenTop v5-Stereo in one command (180 min on 8 GB Apple Silicon MPS)
+MINUTES=180 bash ml/train_v5_stereo.sh
 ```
 
 ## Personal fine-tuning (Mono & Stereo 3D)
 
-Fine-tuning adapts either `PenTop v4` (single-camera) or `PenTop v4-Stereo` (dual-camera 3D) directly to your exact hand grip, pen, and desk setup in ~2–3 minutes on Apple Silicon MPS:
+Fine-tuning adapts either `PenTop v4` (single-camera) or `PenTop v5-Stereo` (dual-camera 3D) directly to your exact hand grip, pen, and desk setup in ~2–4 minutes on Apple Silicon MPS:
 
-1. Start the app (`node server.mjs`) and open **Settings → Decoding → Personal Fine-Tuning Deck** (55 built-in prompts).
-2. Record 20–50 prompted sentences (single-camera or with **3D Dual-Cam ON**). Metric stereo `(xMm, yMm, zMm, zValid)` and raw camera trajectories are saved to `ml/data/personal/` (git-ignored).
+1. Start the app (`node server.mjs`) and open **Settings → Decoding → Personal Fine-Tuning Deck** (50 curated coverage prompts: 40 Train + 10 Sealed Eval covering all `a–z`, `0–9`, contractions, double letters, and confusion pairs).
+2. Record 40–50 prompted sentences (single-camera or with **3D Dual-Cam ON**). Metric stereo `(xMm, yMm, zMm, dxPage, dyPage, dzPage, missMm, zValid)` and raw camera trajectories are saved to `ml/data/personal/` (git-ignored).
 3. Run:
 
    ```bash
-   python3 ml/finetune_personal.py            # auto-detects stereo vs mono samples
-   python3 ml/finetune_personal.py --stereo   # explicitly fine-tune 12-ch Stereo 3D model
-   python3 ml/finetune_personal.py --mono     # explicitly fine-tune 19-ch Mono model
+   python3 ml/finetune_personal.py              # auto-detects stereo vs mono samples
+   python3 ml/finetune_personal.py --stereo     # explicitly fine-tune Stereo 3D model
+   python3 ml/finetune_personal.py --stereo --refit-all  # final refit on all 50 clips after validation
    ```
 
-The script automatically loads the matching base checkpoint (`pentop_v4_stereo_best.pt` or `pentop_ctc_v4_best.pt`), holds back ~20% of unique prompts for honest validation, freezes BatchNorm statistics, mixes 30% replay to prevent forgetting, guards against regression (backing up `*.base.onnx`), and re-exports the updated ONNX model.
+The script loads `ml/checkpoints/pentop_v5_stereo_best.pt` (or `pentop_v4_stereo_best.pt` / `pentop_ctc_v4_best.pt`), uses **CTC forced-aligned personal word slicing & sentence remixing** (`25%` full clips + `25%` remixed personal words + `50%` full multi-writer `loader_v4` replay), discriminative LRs + L2-SP anchor + EMA (`0.992`), dual-gate validation (must improve your 10 sealed eval prompts AND regress base dev `< +1.5%`), backs up `*.base.onnx`, and auto-exports the updated ONNX model.

@@ -6,11 +6,11 @@ PenTop reconstructs handwriting from the motion of a plain pen's cap and upper b
 flowchart LR
     Cam1["Cam 1 · Webcam / Clip"] --> Track1["PenPoseTracker<br/>96px barrel patch · 0 paper px"]
     Cam2["Cam 2 · iPhone USB-C (Optional 3D)"] --> Track2["PenPoseTracker<br/>60 fps · 0 paper px"]
-    Track1 -->|"raw cap (x,y), barrel θ, captureTime"| Stereo["Stereo 3D Engine (Optional)<br/>Catmull-Rom sync · cap-ray + barrel-plane"]
+    Track1 -->|"raw cap (x,y), barrel θ, captureTime"| Stereo["Stereo 3D Engine (Optional)<br/>9-DOF RS de-skew · 11-state IEKF+RTS"]
     Track2 --> Stereo
     Track1 -->|"single-cam path"| Kin["Kinematics<br/>line-splitter, adaptive 3D rebuild, sheet"]
-    Stereo -->|"metric nib (x, y, z mm)"| Kin
-    Kin -->|"zero-copy Float32Array"| Worker["Web Worker (MT-WASM)<br/>4.94M PenTop v4 ONNX + 5-gram beam"]
+    Stereo -->|"metric nib (x,y,z) + dPage + miss"| Kin
+    Kin -->|"zero-copy Float32Array"| Worker["Web Worker (MT-WASM)<br/>4.94M v4 / 6.14M v5-Stereo ONNX"]
     Worker --> Local["Local Transcript"]
     Kin -->|"rendered passage PNG"| Server["Local Server (127.0.0.1)<br/>sandboxed agy CLI"]
     Server --> Gemini["Gemini 4 Neon Transcript"]
@@ -40,19 +40,19 @@ The horizon restricts tracking and live visual display (replaced with a diagonal
   2. **Adaptive visual sheet rebuild:** When planted-wrist finger-pivoting is detected (`corr < -0.35`, where the pen top moves opposite the nib), automatically rebuilds upright nib coordinates for the Passage Sheet and optional Gemini 4 Neon image.
   3. **Post-recording line splitting ([line-splitter.js](../js/line-splitter.js)):** Splits multi-line passages from fast right-to-left carriage-return sweeps while guarding against backward planted-wrist word swings.
 - **Dual-camera Stereo 3D mode ([stereo-engine.js](../js/stereo-engine.js)):**
-  1. **12-second zero-checkerboard calibration:** Solves asynchronous USB/ISP lag `Δt₀`, extrinsics `(R, t)`, click-height offset `Δu₂` via 7-DOF Levenberg–Marquardt BA, closed-form nib-pinned pen length `L_u`, and SVD 3D paper plane `(p₀, eₓ, eᵧ, nₚ, z_thresh)`.
-  2. **Metric 3D nib reconstruction:** Resamples Cam 1 (`30 fps`) onto Cam 2 (`60 fps`) with 4-point non-uniform Catmull-Rom cubic interpolation, triangulates 3D cap `T` by ray midpoint, intersects the two 3D barrel planes `n₁ × n₂` for exact 3D rod direction `d` (zero aperture error), and projects `N = T + L_u d` onto the metric paper plane `(x_mm, y_mm, z_mm)` with `~0.86 mm` XY / `~0.35 mm` Z RMS and `98%` 2 mm pen-up F1.
-  3. **Fault tolerance:** Brief 1-camera occlusions use a closed-form rigid-rod circle-plane fallback with two-sided Hermite depth bridging; a 15-frame `d_miss` watchdog alerts if a camera is bumped or Center Stage turns on.
+  1. **12-second zero-checkerboard calibration:** Solves asynchronous USB/ISP lag `Δt₀`, extrinsics `(R, t)`, click-height offset `Δu₂`, and rolling-shutter readout `(tRead1, tRead2)` via 9-DOF Levenberg–Marquardt BA, closed-form nib-pinned pen length `L_u`, and SVD 3D paper plane `(p₀, eₓ, eᵧ, nₚ, z_thresh)`.
+  2. **11-State 3D Rigid-Rod IEKF + Offline RTS Smoother + Rolling-Shutter De-Skew:** Compensates per-row cap timestamps and intra-frame barrel tilt shear (`1.84 → 0.70 mm` XY under 18/8 ms RS), then fuses both asynchronous streams in metric paper coordinates (`x = [N, vN, tx, ty, vtx, vty, bz]`) with Student-t innovation weighting and online paper Z-drift tracking (`0.63 mm` XY / `0.21 mm` Z RMS, `99.0%` 2 mm pen-up F1).
+  3. **Epipolar 1D Re-Lock & Fault Tolerance:** Uses the calibrated Fundamental matrix `F` to re-acquire a lost pen cap along a 1D depth ray in `<1 ms` (`0.34 px` on a `380 px` teleport), gates template updates on `missMm < 2.5 mm`, bridges 1-camera occlusions with backward RTS smoothing (`0.64 mm` RMS), and runs an independent 15-frame raw `d_miss` bump watchdog.
 
 ## Decoding
 
-### Local neural readers (`PenTop v4` & `PenTop v4-Stereo`)
+### Local neural readers (`PenTop v4` & `PenTop v5-Stereo`)
 
 [neural-worker.js](../js/neural-worker.js) runs entirely off the UI thread in an ES-module Web Worker using ONNX Runtime Web (`2–4` WASM SIMD threads when COOP/COEP cross-origin isolated), automatically swapping between single-camera and stereo models while calling `session.release()` first so browser RAM never doubles:
 
-1. **Single-camera (`PenTop v4`):** [features-v4.js](../js/features-v4.js) extracts **19 live-geometry features** (exact mirror of [ml/features_v4.py](../ml/features_v4.py), max diff `1.2e-13`) for `models/pentop-ctc.onnx` (**4.94M parameters**, `9.47 MB` FP16, `4.6–11.3 ms` per line in 4-thread CPU ORT).
-2. **Dual-camera Stereo 3D (`PenTop v4-Stereo`):** [features-stereo.js](../js/features-stereo.js) extracts **12 metric nib + height features** (exact mirror of [ml/features_stereo.py](../ml/features_stereo.py), max diff `2.45e-14`) for `models/pentop-v4-stereo.onnx` (**4.94M parameters**, `9.46 MB` FP16, `6.1–13.6 ms` per line in 4-thread CPU ORT).
-3. Both models use `12` masked depthwise-separable Conv+SE blocks + `2` multi-head self-attention layers (`maxSteps = 448`, `padSteps = 0`), decoded by a unified CTC prefix beam search fusing a **46,693-word lexicon** (`models/lexicon-50k.json`) with a **5-gram character backoff LM** (`models/charlm.json`), verified bit-identical to [ml/beam_search.py](../ml/beam_search.py).
+1. **Single-camera (`PenTop v4`):** [features-v4.js](../js/features-v4.js) extracts **19 live-geometry features** (exact mirror of [ml/features_v4.py](../ml/features_v4.py), max diff `1.2e-13`) for `models/pentop-ctc.onnx` (**4.94M parameters**, `9.47 MB` FP16, `12-Conv SE + 2-Attention`, `maxSteps = 448`, `4.6–11.3 ms` per line in 4-thread CPU ORT).
+2. **Dual-camera Stereo 3D (`PenTop v5-Stereo`):** [features-stereo.js](../js/features-stereo.js) extracts **18 metric nib + 3D barrel + quality features** (exact mirror of [ml/features_stereo.py](../ml/features_stereo.py), max diff `1.5e-14`) for `models/pentop-v4-stereo.onnx` (**6.14M parameters**, `12.14 MB` FP16, `12-Conv SE + SC-CTC(4,8) + 3-RoPE-Attention + SwiGLU + LayerNorm`, `maxSteps = 640`, `7.9–23.6 ms` per line in 4-thread CPU ORT).
+3. Both models are decoded by a unified CTC prefix beam search fusing a scrubbed **35,072-word lexicon** (`models/lexicon-50k.json`) with a **5-gram character backoff LM** (`models/charlm.json`) and frame-entropy confidence-gated LM scaling, verified bit-identical to [ml/beam_search.py](../ml/beam_search.py) (`max score diff 1.4e-14`).
 
 If ONNX cannot load, [recognizer.js](../js/recognizer.js) falls back to template matching.
 

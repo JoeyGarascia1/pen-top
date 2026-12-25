@@ -597,7 +597,7 @@ def batches(sim, gen, seed, frames):
     """Endless stream of (features, lengths, pen_down at half rate, targets, target_lengths)."""
     rng = np.random.default_rng(seed)
     W = widths(sim.MAX_STEPS)
-    size = {w: max(8, frames // w // 4 * 4) for w in W}
+    size = {w: max(4, frames // w // 2 * 2) for w in W}
     wait = {w: [] for w in W}
     while True:
         s = gen.sample(rng)

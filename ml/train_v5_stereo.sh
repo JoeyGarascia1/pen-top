@@ -19,7 +19,7 @@ fi
 echo "=== PenTop v5-Stereo Training Run (${MINUTES} min on Apple Silicon MPS) ==="
 echo "Data: ml/data/packed (469k drawings / 98.6M pts: BRUSH + 50k PenPal + PluColl + UNIPEN + MathWriting + UJI)"
 echo "Model: 18-ch, T=640, 12-Conv + SC-CTC(4,8) + Interleaved RoPE-Attn(6) + 2-Tail RoPE-Attn + SwiGLU + LayerNorm"
-echo "Objective: CTC + multi-tap SC-CTC (0.3) + pen-down (0.3) + fixed CR-CTC (0.2, --frames 4096)"
+echo "Objective: CTC + multi-tap SC-CTC (0.3) + pen-down (0.3) + fixed CR-CTC (0.2, --frames 3584)"
 
 # Keep Mac awake ONLY for the duration of this script; guaranteed cleanup on exit or Ctrl+C!
 caffeinate -i -s -w $$ &
@@ -32,7 +32,7 @@ python3 ml/train_v4.py \
   --out "${OUT_DIR}" \
   --minutes "${MINUTES}" \
   --epoch-samples 20000 \
-  --frames 4096 \
+  --frames 3584 \
   --workers 2 \
   --sim sim_stereo_v5 \
   --data loader_v4 \

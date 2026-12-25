@@ -68,18 +68,20 @@ def read_bin(fn):
 def load_stereo_dev_samples(per_slice: int = 12):
     """Generate real stereo log-probs on split='dev' (CPU onnxruntime) when no .bin files are supplied."""
     import onnxruntime as ort
-    import evalkit, sim_stereo
+    import evalkit, sim_stereo, sim_stereo_v5
 
     sets = evalkit.load_sets("dev")
     so = ort.SessionOptions()
     so.intra_op_num_threads = 4
     sess = ort.InferenceSession(str(ROOT / "models/pentop-v4-stereo.onnx"), so, providers=["CPUExecutionProvider"])
+    in_dim = sess.get_inputs()[0].shape[2]
+    sim_mod = sim_stereo_v5 if isinstance(in_dim, int) and in_dim >= 18 else sim_stereo
     out = []
     for wild in (False, True):
         for name in ("new_phrases", "everyday_stitched", "penpal"):
             got = 0
             for i, (_, _, draw) in enumerate(sets[name]):
-                feat = sim_stereo.eval_sample(draw, 9000 + i, wild=wild)
+                feat = sim_mod.eval_sample(draw, 9000 + i, wild=wild)
                 if feat is None:
                     continue
                 lp = sess.run(["log_probs"], {"features": feat[None, :, :].astype(np.float32)})[0][0, :(len(feat) + 1) // 2]

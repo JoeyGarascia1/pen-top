@@ -1,8 +1,8 @@
 {
   "modelFile": "models/pentop-v4-stereo.onnx",
-  "version": "v4-stereo",
-  "architecture": "12-Conv + 2-Attn",
-  "params": 4938143,
+  "version": "v5-stereo",
+  "architecture": "12-Conv + SC-CTC + 3-RoPE-Attn + LN",
+  "params": 6142406,
   "quantized": "FP16-WASM-FP32",
   "vocab": [
     "<blank>",
@@ -45,58 +45,58 @@
     "9",
     "'"
   ],
-  "inFeatures": 12,
+  "inFeatures": 18,
   "stepRatio": 0.16,
-  "maxSteps": 448,
+  "maxSteps": 640,
   "padSteps": 0,
-  "sizeMB": 9.46,
-  "maxOnnxParityDiff": 0.0237,
-  "epoch": 8,
+  "sizeMB": 12.14,
+  "maxOnnxParityDiff": 0.0039,
+  "epoch": 5,
   "dev": {
     "stereo-std/new_phrases": [
-      12.92,
-      47.1
+      8.74,
+      36.23
     ],
     "stereo-std/seen_phrases": [
-      1.71,
-      9.77
+      2.97,
+      18.25
     ],
     "stereo-std/everyday_stitched": [
-      10.66,
-      40.87
+      10.33,
+      42.46
     ],
     "stereo-std/penpal": [
-      6.34,
-      21.38
+      5.76,
+      19.9
     ],
     "stereo-wild/new_phrases": [
-      19.06,
-      59.06
+      15.09,
+      51.09
     ],
     "stereo-wild/seen_phrases": [
-      3.78,
-      15.94
+      7.68,
+      34.19
     ],
     "stereo-wild/everyday_stitched": [
-      17.23,
-      52.61
+      17.56,
+      56.03
     ],
     "stereo-wild/penpal": [
-      8.43,
-      27.4
+      7.17,
+      23.34
     ],
-    "stereo-std/mean": 9.97,
-    "stereo-wild/mean": 14.91,
-    "score": 12.44
+    "stereo-std/mean": 8.28,
+    "stereo-wild/mean": 13.27,
+    "score": 10.77
   },
   "decoder": {
-    "temperature": 1.1,
-    "alpha": 0.45,
-    "beta": 0.0,
-    "gamma": 1.6,
-    "wordShare": 0.6,
+    "temperature": 1.25,
+    "alpha": 0.35,
+    "beta": -0.15,
+    "gamma": 1.2,
+    "wordShare": 0.5,
     "floor": 0.97,
     "entropyGateMin": 0.8,
-    "entropyRef": 1.0
+    "entropyRef": 0.75
   }
 }

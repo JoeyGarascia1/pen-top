@@ -1,6 +1,6 @@
 # PenTop Dual-Camera Stereo 3D Implementation Plan (MacBook + iPhone)
 
-> **Status:** **Phases S1 & S2 COMPLETE & VERIFIED** — 7/7 synthetic 3D ground-truth gates passed (`0.86 mm` XY / `0.35 mm` Z / `98.0%` pen-up F1), 100/100 12-ch feature parity passed (`2.45e-14`), live dual-cam UI verified, and dedicated `PenTop v4-Stereo` (`9.46 MB` FP16 ONNX) trained & sealed-test benchmarked (**`4.46%` unseen mean CER**, **`1.77%` everyday-English CER / `7.25%` WER**, **`0.62%` PenPal CER**, **`97.5%` pen-down F1**). Ready for dual-camera hardware testing and `--stereo` personal fine-tuning.
+> **Status:** **Phases S1, S2 & `v5-Stereo` COMPLETE & VERIFIED** — 9/9 synthetic 3D ground-truth gates passed (`0.63 mm` XY / `0.21 mm` Z / `99.0%` 2 mm pen-up F1 / 9-DOF RS de-skew `1.84 → 0.70 mm` / epipolar 1D re-lock `0.34 px`), 100/100 12-ch & 18-ch feature parity passed (`1.5e-14`), and dedicated **`PenTop v5-Stereo`** (`6.14M` params, `18-ch`, `T=640`, `SC-CTC + 3-RoPE-Attn + SwiGLU + LN`, `12.14 MB` FP16 ONNX, trained on 469k drawings with `CR-CTC`) benchmarked on the sealed test split: **`2.28%` unseen mean Beam CER (`11.43%` WER)**, **`4.35%` unseen phrases**, **`1.72%` everyday English (`6.77%` WER)**, **`0.78%` PenPal**, **`4.53%` wild CER**, and **`97.7%` pen-down F1**. Ready for live dual-camera testing and 50-clip `--stereo` personal fine-tuning.
 
 ---
 

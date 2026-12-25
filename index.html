@@ -541,7 +541,7 @@ NEVER THE PAPER</textarea>
         <div class="drawer-group">
           <h3>Local Neural CTC (ONNX)</h3>
           <p class="drawer-desc">
-            Runs our 4.94M-param 12-Conv + 2-Attention continuous-ink neural networks locally in a Web Worker with a 46.7k-word + char 5-gram beam search — automatically switching between 19-ch single-camera (<code>PenTop v4</code>) and 12-ch dual-camera 3D (<code>PenTop v4-Stereo</code>).
+            Runs custom continuous-ink neural networks locally in a Web Worker with a scrubbed 35.1k-word + char 5-gram entropy-gated beam search — automatically switching between 19-ch single-camera (<code>PenTop v4</code>, 4.94M) and 18-ch dual-camera 3D (<code>PenTop v5-Stereo</code>, 6.14M SC-CTC + RoPE).
           </p>
           <label class="toggle-control">
             <input id="chkUseNeuralCtc" type="checkbox" checked />

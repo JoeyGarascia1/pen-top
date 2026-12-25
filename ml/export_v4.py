@@ -55,7 +55,15 @@ if __name__ == "__main__":
         ck = torch.load(a.ckpt, map_location="cpu", weights_only=False)
         net = PenTopV4(ck["config"]); net.load_state_dict(ck["model_state"]); meta = dict(epoch=ck.get("epoch"), dev=ck.get("dev"))
     r = export(net, a.out, a.steps); print(json.dumps({**r, **bench(a.out, a.steps, net.cfg.in_features)}))
-    arch = f"{net.cfg.blocks}-Conv + {net.cfg.tail_layers}-{net.cfg.tail.title()}"
+    n_attn = net.cfg.tail_layers + len(net.cfg.interleave_attn or ())
+    tags = [f"{net.cfg.blocks}-Conv"]
+    if net.cfg.sc_ctc:
+        tags.append("SC-CTC")
+    if n_attn:
+        tags.append(f"{n_attn}-{'RoPE-' if net.cfg.rope else ''}{net.cfg.tail.title()}")
+    if net.cfg.norm == "ln":
+        tags.append("LN")
+    arch = " + ".join(tags)
     Path(a.out).with_name(Path(a.out).stem + "-meta.json").write_text(json.dumps(dict(
         modelFile=f"models/{Path(a.out).name}", version=a.version, architecture=arch, params=r["params"],
         quantized="FP16-WASM-FP32", vocab=VOCAB, inFeatures=net.cfg.in_features,
