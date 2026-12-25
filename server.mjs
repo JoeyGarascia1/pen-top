@@ -458,6 +458,7 @@ const server = http.createServer(async (req, res) => {
           cameraAngleDeg: Number(body.cameraAngleDeg || 45),
           mirrorX: body.mirrorX !== false,
           invertY: Boolean(body.invertY),
+          notebookPose: body.notebookPose === 'flat' ? 'flat' : 'tilted',
           yGain: Number(body.yGain || 1.41),
           savedAt: new Date().toISOString(),
         };

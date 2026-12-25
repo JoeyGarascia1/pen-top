@@ -95,6 +95,10 @@
               Unlock
             </button>
           </div>
+          <div class="segmented" role="group" aria-label="Notebook Pose" title="Match how your notebook is angled toward the camera">
+            <button id="btnPoseTilted" class="seg-btn active" type="button">Tilted 45°</button>
+            <button id="btnPoseFlat" class="seg-btn" type="button">Flat Desk</button>
+          </div>
           <span id="quietTelemetry" class="status-mono">Paper blocked · Ready</span>
         </div>
 
@@ -396,6 +400,11 @@ NEVER THE PAPER</textarea>
             <input id="chkUseNeuralCtc" type="checkbox" checked />
             <span class="toggle-track" aria-hidden="true"></span>
             <span>Use Neural CTC for offline reading</span>
+          </label>
+          <label class="toggle-control">
+            <input id="chkDeepRead" type="checkbox" />
+            <span class="toggle-track" aria-hidden="true"></span>
+            <span>Deep Read (multi-lever voting, slower)</span>
           </label>
           <span id="neuralStatusNote" class="meta-caption">Standby · Loads on demand (6.9 MB FP16)</span>
         </div>

@@ -127,6 +127,9 @@ class PenTopStudioApp {
     };
 
     this.traceView = 'projected'; // 'projected' | 'raw' | 'ribbon'
+    this.notebookPose = 'tilted'; // 'tilted' | 'flat'
+    this.fpsTimestamps = [];
+    this.measuredFps = 0;
     this.showMask = true;
     this.showLever = true;
     this.showAirTrails = false;
@@ -636,8 +639,15 @@ class PenTopStudioApp {
       this.kinematics.setConfig({ mirrorX: e.target.checked });
     });
     $('chkInvertY').addEventListener('change', (e) => {
-      this.kinematics.setConfig({ invertY: e.target.checked });
+      const inv = e.target.checked;
+      this.notebookPose = inv ? 'flat' : 'tilted';
+      $('btnPoseTilted')?.classList.toggle('active', !inv);
+      $('btnPoseFlat')?.classList.toggle('active', inv);
+      this.kinematics.setConfig({ invertY: inv });
+      this.renderPassageCanvas();
     });
+    $('btnPoseTilted')?.addEventListener('click', () => this.setNotebookPose('tilted', true));
+    $('btnPoseFlat')?.addEventListener('click', () => this.setNotebookPose('flat', true));
     $('chkAutoWrap').addEventListener('change', (e) => {
       this.kinematics.setConfig({ autoLineWrap: e.target.checked });
     });
@@ -755,6 +765,9 @@ class PenTopStudioApp {
       } else {
         this.ensureNeuralReady();
       }
+    });
+    $('chkDeepRead')?.addEventListener('change', (e) => {
+      this.neuralRecognizer.deepRead = e.target.checked;
     });
     $('chkUseLexicon').addEventListener('change', (e) => {
       this.recognizer.useLexicon = e.target.checked;
@@ -974,6 +987,8 @@ class PenTopStudioApp {
     this.running = false;
     this.loopToken++; // Immediately cancels any pending rAF / rVFC loop!
     this.lastVideoMediaTime = -1;
+    this.fpsTimestamps = [];
+    this.measuredFps = 0;
     this.directHd.unlock();
     this.vision.unlockTarget();
     this.updateLockUI();
@@ -1199,10 +1214,55 @@ class PenTopStudioApp {
       this.setStatus('Camera live', 'ready');
       this.showToast('Click directly on your pen top to lock tracking');
       this.ensureNeuralReady();
+      // Gently lock exposure/white-balance/focus after AE settles (prevents mid-word brightness shifts)
+      setTimeout(() => this.lockCameraAutoControls(newStream, myCamToken), 800);
       this.startFrameLoop();
     } catch (err) {
       this.setStatus('Camera blocked', '');
       this.showToast(`Could not open webcam: ${err.message}`);
+    }
+  }
+
+  setNotebookPose(pose, announce = false) {
+    const isFlat = pose === 'flat';
+    this.notebookPose = isFlat ? 'flat' : 'tilted';
+    $('btnPoseTilted')?.classList.toggle('active', !isFlat);
+    $('btnPoseFlat')?.classList.toggle('active', isFlat);
+    $('chkInvertY').checked = isFlat;
+    this.kinematics.setConfig({ invertY: isFlat });
+    const angleInfo = this.kinematics.setCameraElevationDeg(isFlat ? 25 : 45);
+    this.updateAngleUI(angleInfo);
+    this.renderPassageCanvas();
+    if (announce) {
+      this.showToast(
+        isFlat
+          ? 'Flat Desk pose: vertical strokes inverted to match downward-looking camera'
+          : 'Tilted 45° pose: standard upright stroke orientation'
+      );
+    }
+  }
+
+  async lockCameraAutoControls(stream, camToken) {
+    if (camToken !== this.cameraStartToken || !stream) return;
+    const track = stream.getVideoTracks?.()[0];
+    if (!track || track.readyState !== 'live' || typeof track.getCapabilities !== 'function') return;
+    try {
+      const caps = track.getCapabilities();
+      const adv = {};
+      if (Array.isArray(caps.whiteBalanceMode) && caps.whiteBalanceMode.includes('manual')) {
+        adv.whiteBalanceMode = 'manual';
+      }
+      if (Array.isArray(caps.focusMode) && caps.focusMode.includes('manual')) {
+        adv.focusMode = 'manual';
+      }
+      if (Array.isArray(caps.exposureMode) && caps.exposureMode.includes('manual')) {
+        adv.exposureMode = 'manual';
+      }
+      if (Object.keys(adv).length > 0) {
+        await track.applyConstraints({ advanced: [adv] });
+      }
+    } catch {
+      // Browser/camera doesn't allow locking these controls — safely ignore
     }
   }
 
@@ -1466,18 +1526,27 @@ class PenTopStudioApp {
         this.drawOpticalLens(imageData, track, kin);
 
         const nowUi = performance.now();
+        // Rolling 1-second achieved FPS tracker (helps confirm 30 vs 60 fps camera delivery!)
+        this.fpsTimestamps.push(nowUi);
+        const cutoff = nowUi - 1000;
+        while (this.fpsTimestamps.length > 0 && this.fpsTimestamps[0] < cutoff) {
+          this.fpsTimestamps.shift();
+        }
+        this.measuredFps = this.fpsTimestamps.length;
+
         if (nowUi - this.lastTelemetryMs >= 120) {
           this.lastTelemetryMs = nowUi;
+          const fpsStr = this.measuredFps >= 5 ? ` · ${this.measuredFps} fps` : '';
           if (track.detected) {
-            const msStr = track.computeMs ? `${track.computeMs.toFixed(1)} ms` : '';
+            const msStr = track.computeMs ? ` · ${track.computeMs.toFixed(1)} ms` : '';
             const lockText = track.targetLocked
               ? `Locked ${track.confidence}%`
               : `Tracking ${track.confidence}%`;
-            $('quietTelemetry').textContent = `Paper blocked · ${lockText}${msStr ? ` · ${msStr}` : ''}`;
+            $('quietTelemetry').textContent = `Paper blocked · ${lockText}${msStr}${fpsStr}`;
           } else if (!track.calibrating) {
             $('quietTelemetry').textContent = track.targetLocked
-              ? 'Paper blocked · Return pen to circle'
-              : 'Paper blocked · Click pen top to lock';
+              ? `Paper blocked · Return pen to circle${fpsStr}`
+              : `Paper blocked · Click pen top to lock${fpsStr}`;
           }
         }
 
@@ -1889,6 +1958,7 @@ class PenTopStudioApp {
           cameraAngleDeg: this.kinematics.config.cameraElevationDeg,
           mirrorX: this.kinematics.config.mirrorX,
           invertY: this.kinematics.config.invertY,
+          notebookPose: this.notebookPose,
           yGain: this.kinematics.config.yGain,
         }),
       });

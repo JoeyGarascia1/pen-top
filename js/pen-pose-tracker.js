@@ -20,6 +20,14 @@ export class PenPoseTracker {
     this.filters = [0, 1, 2, 3].map(() => new OneEuroFilter(4.2, 0.12, 1.0));
     this.hdW = 1280;
     this.hdH = 720;
+    // Pre-allocated scratch buffers (zero GC per frame!)
+    this._bufG = new Float32Array(0);
+    this._bufT = new Float32Array(0);
+    this._refR = new Float32Array(0);
+    this._refJ = new Float32Array(0);
+    this._absBuf = [];
+    this._patchCoarse = new Float32Array(0);
+    this._patchFull = new Float32Array(0);
     this.unlock();
   }
 
@@ -38,6 +46,7 @@ export class PenPoseTracker {
     this.x = this.y = this.th = 0; // th: angle from "straight down", ux = sin(th), uy = cos(th)
     this.vx = this.vy = this.vth = 0;
     this.tpl = this.anchor = null;
+    this.anchorStd = 0;
     this.bank = [];
     this.lastScore = 0;
     this.shaftUx = 0;
@@ -60,15 +69,22 @@ export class PenPoseTracker {
       return this.grab(x0 * kx, y0 * ky, x1 * kx, y1 * ky, bf, sample);
     }
     const { data, width: w, height: h } = p.imageData;
-    const g = new Float32Array(w * h), t = new Float32Array(w * h);
-    for (let i = 0; i < w * h; i++) g[i] = (77 * data[i * 4] + 150 * data[i * 4 + 1] + 29 * data[i * 4 + 2]) / 256;
-    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const len = w * h;
+    if (this._bufG.length < len) {
+      this._bufG = new Float32Array(len);
+      this._bufT = new Float32Array(len);
+    }
+    const g = this._bufG, t = this._bufT;
+    for (let i = 0; i < len; i++) g[i] = (77 * data[i * 4] + 150 * data[i * 4 + 1] + 29 * data[i * 4 + 2]) / 256;
+    for (let y = 0; y < h; y++) {
       const r = y * w;
-      t[r + x] = (g[r + Math.max(0, x - 1)] + 2 * g[r + x] + g[r + Math.min(w - 1, x + 1)]) / 4;
+      for (let x = 0; x < w; x++) {
+        t[r + x] = (g[r + Math.max(0, x - 1)] + 2 * g[r + x] + g[r + Math.min(w - 1, x + 1)]) * 0.25;
+      }
     }
     for (let y = 0; y < h; y++) {
       const a = Math.max(0, y - 1) * w, b = y * w, c = Math.min(h - 1, y + 1) * w;
-      for (let x = 0; x < w; x++) g[b + x] = (t[a + x] + 2 * t[b + x] + t[c + x]) / 4;
+      for (let x = 0; x < w; x++) g[b + x] = (t[a + x] + 2 * t[b + x] + t[c + x]) * 0.25;
     }
     return { g, w, h, x0: p.srcX, y0: p.srcY, sx: p.srcW / w, sy: p.srcH / h };
   }
@@ -124,15 +140,40 @@ export class PenPoseTracker {
     this.coarse = []; // every 3rd point on both axes, for the first search
     const nv = Vv.filter((_, i) => U[i] === -over).length;
     for (let i = 0; i < U.length; i++) if (((i / nv) | 0) % 3 === 0 && (i % nv) % 3 === 0) this.coarse.push(i);
+    this._refR = new Float32Array(U.length);
+    this._refJ = new Float32Array(U.length * 3);
+    this._patchFull = new Float32Array(U.length);
+    this._patchCoarse = new Float32Array(this.coarse.length);
   }
 
-  samplePatch(im, x, y, th, idx = null) {
-    const ux = Math.sin(th), uy = Math.cos(th), n = idx ? idx.length : this.gU.length, out = new Float32Array(n);
+  samplePatch(im, x, y, th, idx = null, outBuf = null) {
+    const ux = Math.sin(th), uy = Math.cos(th), n = idx ? idx.length : this.gU.length;
+    const out = outBuf && outBuf.length === n ? outBuf : new Float32Array(n);
     for (let k = 0; k < n; k++) {
       const i = idx ? idx[k] : k, u = this.gU[i], v = this.gV[i];
       out[k] = PenPoseTracker.at(im, x + ux * u + uy * v, y + uy * u - ux * v);
     }
     return out;
+  }
+
+  patchStd(p) {
+    let sw = 0, m = 0;
+    for (let i = 0; i < p.length; i++) {
+      const a = p[i];
+      if (a !== a) continue;
+      const w = this.gW[i];
+      sw += w; m += w * a;
+    }
+    if (sw < 1) return 0;
+    m /= sw;
+    let v = 0;
+    for (let i = 0; i < p.length; i++) {
+      const a = p[i];
+      if (a !== a) continue;
+      const d = a - m;
+      v += this.gW[i] * d * d;
+    }
+    return Math.sqrt(v / sw);
   }
 
   /** Weighted zero-mean NCC; points outside the frame are ignored. */
@@ -156,14 +197,14 @@ export class PenPoseTracker {
 
   /** Gauss-Newton on (x, y, th) with gain and bias solved in closed form and Tukey-like weights. */
   refine(im, tpl, x, y, th, iters = 12) {
-    const n = this.gU.length, at = PenPoseTracker.at, r = new Float32Array(n), J = new Float32Array(n * 3);
+    const n = this.gU.length, at = PenPoseTracker.at, r = this._refR, J = this._refJ, abs = this._absBuf;
     for (let it = 0; it < iters; it++) {
       const ux = Math.sin(th), uy = Math.cos(th);
       let sw = 0, mp = 0, mt = 0;
       const val = r; // reuse
       for (let i = 0; i < n; i++) {
         const u = this.gU[i], v = this.gV[i], X = x + ux * u + uy * v, Y = y + uy * u - ux * v;
-        const q = at(im, X, Y), gx = (at(im, X + 1, Y) - at(im, X - 1, Y)) / 2, gy = (at(im, X, Y + 1) - at(im, X, Y - 1)) / 2;
+        const q = at(im, X, Y), gx = (at(im, X + 1, Y) - at(im, X - 1, Y)) * 0.5, gy = (at(im, X, Y + 1) - at(im, X, Y - 1)) * 0.5;
         val[i] = q;
         J[i * 3] = gx; J[i * 3 + 1] = gy;
         J[i * 3 + 2] = gx * (uy * u - ux * v) + gy * (-ux * u - uy * v);
@@ -174,7 +215,7 @@ export class PenPoseTracker {
       let c = 0, vt = 0;
       for (let i = 0; i < n; i++) if (val[i] === val[i]) { const w = this.gW[i], b = tpl[i] - mt; c += w * (val[i] - mp) * b; vt += w * b * b; }
       const gain = Math.max(0.4, Math.min(2.5, vt > 1e-3 ? c / vt : 1));
-      const abs = [];
+      abs.length = 0;
       for (let i = 0; i < n; i++) if (val[i] === val[i]) { val[i] = val[i] - mp - gain * (tpl[i] - mt); if (i % 3 === 0) abs.push(Math.abs(val[i])); }
       abs.sort((a, b) => a - b);
       const k = Math.max(3, 3.2 * 1.48 * (abs[abs.length >> 1] || 1));
@@ -212,11 +253,15 @@ export class PenPoseTracker {
     const b = im && this.findBarrel(im, x, y);
     if (!b || b.s < 0.35) return false;
     const f = this.findBarrel(im, x, y, b.th - 2 * DEG, b.th + 2 * DEG, 0.4 * DEG, b.w) || b;
-    this.th = f.th; this.halfW = f.w / 2;
-    this.x = x + Math.cos(f.th) * f.mid; this.y = y - Math.sin(f.th) * f.mid; // slide the click onto the barrel axis
+    const cx = x + Math.cos(f.th) * f.mid, cy = y - Math.sin(f.th) * f.mid; // snap click onto barrel centerline
+    // Micro-pass centered on the snapped barrel axis to tighten initial angle alignment
+    const f2 = this.findBarrel(im, cx, cy, f.th - 1.2 * DEG, f.th + 1.2 * DEG, 0.2 * DEG, f.w) || f;
+    this.th = f2.th; this.halfW = f2.w / 2;
+    this.x = cx + Math.cos(f2.th) * f2.mid; this.y = cy - Math.sin(f2.th) * f2.mid;
     this.makeGrid(this.halfW);
     this.tpl = this.samplePatch(im, this.x, this.y, this.th);
     this.anchor = this.tpl.slice();
+    this.anchorStd = this.patchStd(this.anchor);
     this.bank = [this.anchor];
     this.active = true;
     this.lastScore = 1;
@@ -233,12 +278,15 @@ export class PenPoseTracker {
     const im = this.grab(Math.min(px, px + ex) - m, py - m, Math.max(px, px + ex) + m, py + ey + m, bf, sample);
     if (!im) return this.lostResult(px, py, R, bf, procW, procH, t0);
 
+    const minStd = Math.max(4.0, this.anchorStd * 0.25);
     let best = null;
     const tryPose = (c, tpl, bias = 0) => {
       const p = this.refine(im, tpl, c.x, c.y, c.th);
       if (!p || Math.hypot(p.x - px, p.y - py) > R + 12 || Math.abs(p.th) > 78 * DEG) return;
-      const patch = this.samplePatch(im, p.x, p.y, p.th), s = this.ncc(patch, tpl) - bias;
-      if (!best || s > best.s + 0.003) best = { ...p, s, patch, tpl };
+      const patch = this.samplePatch(im, p.x, p.y, p.th, null, this._patchFull);
+      if (this.patchStd(patch) < minStd) return; // reject flat/empty background
+      const s = this.ncc(patch, tpl) - bias;
+      if (!best || s > best.s + 0.003) best = { ...p, s, patch: patch.slice(), tpl };
     };
     // 1. Predicted pose. Normally enough.
     if (this.lostFrames === 0) { tryPose({ x: px, y: py, th: pth }, this.tpl); tryPose({ x: this.x, y: this.y, th: this.th }, this.tpl); }
@@ -251,7 +299,7 @@ export class PenPoseTracker {
         for (const da of angs) for (let dy = -R; dy <= R; dy += st) for (let dx = -R; dx <= R; dx += st) {
           if (dx * dx + dy * dy > R * R) continue;
           const th = pth + da * DEG, X = px + dx, Y = py + dy;
-          const s = this.ncc(this.samplePatch(im, X, Y, th, this.coarse), tpl, this.coarse) - 0.0012 * Math.hypot(dx, dy);
+          const s = this.ncc(this.samplePatch(im, X, Y, th, this.coarse, this._patchCoarse), tpl, this.coarse) - 0.0012 * Math.hypot(dx, dy);
           if (cands.length < 4 || s > cands[cands.length - 1].s) {
             const near = cands.find((c) => Math.hypot(c.x - X, c.y - Y) < 9);
             if (near) { if (s > near.s) Object.assign(near, { s, x: X, y: Y, th }); }
@@ -265,16 +313,24 @@ export class PenPoseTracker {
     }
     const need = this.lostFrames > 1 ? o.minScore + 0.08 : o.minScore;
     if (!best || best.s < need) return this.lostResult(px, py, R, bf, procW, procH, t0);
+    // Guard against sticking to background edges after the pen leaves the frame
+    const anchorSim = this.ncc(best.patch, this.anchor);
+    if (this.lostFrames > 0 && anchorSim < 0.38) {
+      let bankBest = anchorSim;
+      for (const bt of this.bank) bankBest = Math.max(bankBest, this.ncc(best.patch, bt));
+      if (bankBest < 0.50) return this.lostResult(px, py, R, bf, procW, procH, t0);
+    }
     if (best.tpl !== this.tpl && this.lostFrames > 1) this.tpl = best.tpl.slice();
 
     // 3. Remove drift against the locked template while the pen still looks the same
     const a = this.refine(im, this.anchor, best.x, best.y, best.th, 8);
     if (a && Math.hypot(a.x - best.x, a.y - best.y) < 6 && Math.abs(a.th - best.th) < 4 * DEG) {
-      const patch = this.samplePatch(im, a.x, a.y, a.th), sa = this.ncc(patch, this.anchor);
-      if (sa > o.anchorMin) best = { ...a, s: Math.max(best.s, sa), patch };
+      const patch = this.samplePatch(im, a.x, a.y, a.th, null, this._patchFull), sa = this.ncc(patch, this.anchor);
+      if (sa > o.anchorMin) best = { ...a, s: Math.max(best.s, sa), patch: patch.slice() };
     }
     const jump = Math.hypot(best.x - px, best.y - py);
-    if (this.lostFrames === 0 && jump < 14) {
+    // Only adapt template while still correlated with original pen anchor (blocks morphing into background!)
+    if (this.lostFrames === 0 && jump < 14 && anchorSim >= 0.45) {
       const al = o.alpha + Math.max(0, 0.9 - best.s) * 0.8;
       for (let i = 0; i < this.tpl.length; i++) if (best.patch[i] === best.patch[i]) this.tpl[i] += al * (best.patch[i] - this.tpl[i]);
       const b0 = this.bank[this.bank.length - 1];

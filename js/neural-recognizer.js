@@ -212,6 +212,7 @@ export class NeuralPassageRecognizer {
     this.lexiconSize = 0;
     this.bigramSize = 0;
     this.useLexicon = true;
+    this.deepRead = false;
     this.ready = false;
     this.loadingPromise = null;
     this.loadError = null;
@@ -299,12 +300,14 @@ export class NeuralPassageRecognizer {
       if (!ok) return null;
     }
 
-    // Uncalibrated clips are read from the raw pen top (lever 0), which beats every other fixed lever and the old sweep.
-    // The worker accepts several candidates per line and combines them, should a later model need that.
-    // setConfig(), not a plain assignment: getProcessedLinePoints() caches by config version, so changing leverLengthPx
-    // directly returned the same points for every lever.
+    // Uncalibrated clips default to raw pen top (lever 0) for instant speed (~70ms).
+    // When Deep Read is enabled, evaluate [0, 24, 48] and fuse N-best candidates via exact CTC rescoring!
     const savedLever = kinematics.config.leverLengthPx;
-    const candidateLevers = [kinematics.calibration?.isCalibrated ? savedLever : 0];
+    const candidateLevers = kinematics.calibration?.isCalibrated
+      ? [savedLever]
+      : this.deepRead
+        ? [0, 24, 48]
+        : [0];
 
     const lineCandidates = [];
     const transfers = [];
