@@ -113,7 +113,7 @@ function readRawBody(req, maxBytes = 64 * 1024 * 1024) {
     req.on('data', (chunk) => {
       total += chunk.length;
       if (total > maxBytes) {
-        reject(new Error('Clip too large (max 64 MB)'));
+        reject(new Error(`Clip too large (max ${Math.round(maxBytes / 1048576)} MB)`));
         req.destroy();
         return;
       }
@@ -408,7 +408,7 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === 'POST' && cleanUrl === '/api/clips') {
       try {
-        const buf = await readRawBody(req);
+        const buf = await readRawBody(req, 256 * 1024 * 1024);
         if (!buf || buf.length < 100) {
           sendJson(res, 400, { ok: false, error: 'Empty clip data' });
           return;

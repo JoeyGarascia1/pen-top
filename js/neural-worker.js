@@ -862,10 +862,9 @@ async function decodeLines({ lineCandidates, useLexicon, yGain = 1.41, flat = fa
   let weights = levers.map(() => 1 / levers.length);
   let texts = null;
   let lineScores = null;
-  let decoderGamma = DECODER_DEFAULTS.gamma;
   const decoderOver = meta?.decoder || {};
   if (useLexicon && languageModel) {
-    ({ texts, weights, lineScores, gamma: decoderGamma } = readPassage(readings, languageModel, decoderOver));
+    ({ texts, weights, lineScores } = readPassage(readings, languageModel, decoderOver));
   } else if (levers.length > 1) {
     // Greedy mode has no beam score: use the network's own confidence, summed over the passage
     const conf = levers.map((_, k) => readings.reduce((x, row) => x + (row[k] ? ctcConfidenceScore(row[k].lpData, row[k].T, row[k].C) : -10), 0));
@@ -910,9 +909,11 @@ async function decodeLines({ lineCandidates, useLexicon, yGain = 1.41, flat = fa
   const words = fullText ? fullText.split(/\s+/).filter(Boolean).length : 0;
   const meanConf = confLines > 0 ? Math.round(confSum / confLines) : 0;
   const beamScorePerChar = scoreCharTotal > 0 ? Number((scoreWeightedSum / scoreCharTotal).toFixed(3)) : null;
-  // Gamma-normalized beam score per char (AUC 0.955 vs 0.83 for peak prob!) flags unreadable/out-of-domain lines cleanly
-  const normBeamScore = beamScorePerChar !== null ? beamScorePerChar - decoderGamma : null;
-  const lowConfidence = !fullText || meanConf < 55 || (normBeamScore !== null && normBeamScore < -2.35);
+  // Warn when the beam score per character is under the model's limit. Measured on simulated dev lines of real words (1,050 v4,
+  // 1,200 v5): -0.4 warns on 63% / 56% of lines with over 20% wrong letters and 95-96% of those with over 40%, and on 6% / 4% of good
+  // ones. The scale depends on the decoder settings, so measure again after changing them. Greedy mode has no beam score.
+  const minScore = Number.isFinite(meta?.minScorePerChar) ? meta.minScorePerChar : -0.4;
+  const lowConfidence = !fullText || meanConf < 55 || (beamScorePerChar !== null && beamScorePerChar < minScore);
 
   return {
     engine: 'neural-ctc',

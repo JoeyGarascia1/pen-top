@@ -802,7 +802,7 @@ export class PassageKinematicsRecorder {
           dzPage: s.dzPage,
           ux: NaN,
           uy: NaN,
-          penDown: forNeural ? true : Boolean(s.rawPenDown),
+          penDown: Boolean(s.rawPenDown),
           gap: false,
           t: s.t,
           liftPx: 0,

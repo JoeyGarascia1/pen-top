@@ -54,7 +54,7 @@ PenTop ships with two local continuous-ink neural CTC models (the Web Worker loa
 
 ## Simulated benchmarks
 
-> **Important:** Every number in the table below is measured on **simulated** camera trajectories (recorded or synthetic tablet strokes passed through our 3D camera / stereo simulators). **Real-world dual-camera handwriting has not been scored yet**, and single-camera `v4` currently struggles on real unadapted clips (due to slower, pause-heavy human timing and tracker drift) until retrained on realistic timing and fine-tuned on real recordings.
+> **Important:** Every number in the table below is measured on **simulated** camera trajectories (recorded or synthetic tablet strokes passed through our 3D camera / stereo simulators). **Real-world dual-camera handwriting has not been scored yet**, and on 4 real single-camera clips, unadapted `PenTop v4` currently gets **79–84% CER** (essentially chance on whole lines, due to slower pause-heavy timing, reach-back motion, and tracker drift) until retrained on realistic motion and fine-tuned on real recordings.
 
 Results below use the app's unified 35.1k-word + 5-gram entropy-gated beam search across three unseen-writer subsets (BRUSH writers `150–159` = **dev**, `388` lines; BRUSH writers `160–169` = **sealed test**, `381` lines; plus held-out PenPal styles). Both splits are quoted because writer difficulty varies substantially across splits. CER and WER are character and word error rates (lower is better).
 

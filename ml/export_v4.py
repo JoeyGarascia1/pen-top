@@ -64,7 +64,10 @@ if __name__ == "__main__":
     if net.cfg.norm == "ln":
         tags.append("LN")
     arch = " + ".join(tags)
-    Path(a.out).with_name(Path(a.out).stem + "-meta.json").write_text(json.dumps(dict(
+    meta_path = Path(a.out).with_name(Path(a.out).stem + "-meta.json")
+    if meta_path.exists() and (dec := json.loads(meta_path.read_text()).get("decoder")):
+        meta["decoder"] = dec                              # tuned beam settings belong to the model slot: keep them across exports
+    meta_path.write_text(json.dumps(dict(
         modelFile=f"models/{Path(a.out).name}", version=a.version, architecture=arch, params=r["params"],
         quantized="FP16-WASM-FP32", vocab=VOCAB, inFeatures=net.cfg.in_features,
         stepRatio=a.step_ratio, maxSteps=a.steps, padSteps=0, sizeMB=r["mb"], maxOnnxParityDiff=r["max_diff"], **meta), indent=2))

@@ -21,30 +21,47 @@ import { StereoCalibrator, StereoReconstructor, makeIntrinsics } from './stereo-
 
 const THEME_STORAGE_KEY = 'penTop_theme_v1';
 const API_HEADERS = { 'X-PenTop-Client': '1' };
+const TAKE_VIDEO_BPS = 4000000;
+const FT_PROMPT_STORAGE_KEY = 'penTop_ftPrompt_v1';
 const APP_VERSION = 'pentop-v5-stereo-2026-12-25';
 
-// Curated 50-Prompt Personal Fine-Tuning Deck (40 Train + 10 Sealed Eval, 20-34 chars/line)
-// Covers 100% a-z, 100% digits 0-9, contractions, all 12 common double letters & handwriting confusion pairs.
-const PERSONAL_FT_TRAIN_COUNT = 40;
+// Curated 50-Prompt Personal Fine-Tuning Deck (40 Train + 10 Sealed Eval, 20-35 chars/line)
+// Lines 1-20 alternate train / sealed eval, so stopping after any even number of lines leaves a balanced set, and a
+// 20-line session holds all 10 sealed lines, every letter a-z, every digit and 5 words that are NOT in the word list
+// (4% of the words, as in ordinary English text; otherwise the word list would know every answer).
+// Lines 21-50 are all train. A line is sealed by its TEXT (same list in ml/finetune_personal.py), not by its position.
 const PERSONAL_FT_PROMPTS = [
-  // 1-10: Everyday high-frequency English & core bigrams/trigrams
-  'the weather is really nice today',
+  // 1-20: first session (odd = train, even = sealed eval)
   'we should meet at the coffee shop',
+  'the train arrives in ten minutes',
+  'this morning felt quiet and calm',
+  'my notebook sits flat on the desk',
+  "we're going out if it doesn't rain",
+  "we won't need extra time tonight",
+  'meet marcus at costco after lunch',
+  'check page 48 for chapter 9 notes',
+  'nothing beats a good warm dinner',
+  'green leaves cover the narrow path',
+  "i'll call you back when i'm free",
+  'bring three pens and some paper',
+  'priya moved from oakland to tucson',
+  'pack 120 boxes before 7 35 pm',
+  "that's why they can't join us yet",
+  'a gentle breeze blew across town',
+  'flight 1975 leaves gate 6 soon',
+  "it's hard to read messy scribbles",
+  'jazz rhythm moves quickly',
+  'six quick foxes jumped the fence',
+  // 21-50: later sessions (all train): everyday lines, then letters that look alike, double letters, digits, rare letters
+  'the weather is really nice today',
   'please send me the updated notes',
   'their plan worked better than ours',
   'everything looks clear on the page',
-  'this morning felt quiet and calm',
   'could you check the main schedule',
   'another bright idea came through',
-  'nothing beats a good warm dinner',
   'she finished writing the summary',
-  // 11-15: Contractions & apostrophes
   "don't forget to lock the front door",
   "it's already past seven o'clock",
-  "we're going out if it doesn't rain",
-  "i'll call you back when i'm free",
-  "that's why they can't join us yet",
-  // 16-25: Confusion minimal pairs (rn/m, cl/d, u/v/n/w, a/o/e/c, i/l/t, g/y/q/p, h/b/k)
   'warm morning light hit the barn',
   'clean dark clouds drift past cold',
   'never under a vivid evening view',
@@ -53,38 +70,22 @@ const PERSONAL_FT_PROMPTS = [
   'gray fog clings to rocky peaks',
   'quick purple flags snap boldly',
   'both knobs turn back smoothly',
-  'fresh craft paper folds flatly',
   'sixty hazy jokes vex lazy judges',
-  // 26-31: Double letters (ee, ll, tt, ss, oo, nn, rr, mm, pp, ff, dd, cc)
   'coffee cups clutter wooden tables',
   'running errands takes full effort',
   'sweet apples dropped off the tree',
   'hammer nails into sturdy boards',
-  'success needs steady focus daily',
   'soccer balls bounced across grass',
-  // 32-36: Digits 0-9 in natural real-world context
   'room 402 opens at 8 30 am sharp',
-  'flight 1975 leaves gate 6 soon',
   'order 3849 cost 25 dollars total',
   'call 867 5309 before 12 45 pm',
   'version 2026 fixed 14 small bugs',
-  // 37-40: Short lines & rare-letter density (j, k, q, v, x, z)
   'just pick five boxes',
   'zero extra quiz questions',
-  'jazz rhythm moves quickly',
   'fix the broken valve next',
-  // 41-50: Dedicated Sealed Personal Eval Set (held out automatically by ml/finetune_personal.py!)
-  'the train arrives in ten minutes',
-  'my notebook sits flat on the desk',
-  "we won't need extra time tonight",
-  'green leaves cover the narrow path',
-  'bring three pens and some paper',
-  'a gentle breeze blew across town',
-  'check page 48 for chapter 9 notes',
-  "it's hard to read messy scribbles",
-  'six quick foxes jumped the fence',
-  'pack 120 boxes before 7 35 pm',
 ];
+const PERSONAL_FT_SEALED = new Set([1, 3, 5, 7, 9, 11, 13, 15, 17, 19].map((i) => PERSONAL_FT_PROMPTS[i]));
+const isSealedFtPrompt = (text) => PERSONAL_FT_SEALED.has(String(text || '').trim().toLowerCase().replace(/\s+/g, ' '));
 
 const $ = (id) => document.getElementById(id);
 
@@ -181,13 +182,11 @@ class PenTopStudioApp {
     this.stereoClipChunks = [];
     this.clipRecStartMs = 0;
     this.clipRecTimer = null;
-    this.ftRecCam1 = null;
-    this.ftRecCam2 = null;
-    this.ftChunks1 = [];
-    this.ftChunks2 = [];
-    this.ftVideoMime = '';
-    this.pendingSampleClips = null;
-    this.ftClipsPromise = null;
+    this.take = null; // the take being filmed (see beginTake)
+    this.sampleTakes = []; // finished takes of the current prompt
+    this.calibRecord = null; // raw data and clips of the 3D calibration in use
+    this.calibPending = null; // the same for a calibration still under way, or one that failed
+    this.savingSample = false;
 
     // Scale- & translation-invariant 4-step calibration wizard state
     this.guidedCalib = {
@@ -397,6 +396,7 @@ class PenTopStudioApp {
       note.textContent = 'Standby · Loads on demand (9.5 MB FP16)';
     }
     this.refreshPersonalSampleCount();
+    this.showFtPrompt(localStorage.getItem(FT_PROMPT_STORAGE_KEY)); // carry on where the last session stopped
     this.updateCalibrationStatusUI();
   }
 
@@ -1038,6 +1038,11 @@ class PenTopStudioApp {
       }
     });
 
+    // A reload throws away the 3D calibration and any unsaved line: ask first.
+    window.addEventListener('beforeunload', (e) => {
+      if (this.stereoCalibModel || (this.source === 'webcam' && this.kinematics.hasAnyWriting())) e.preventDefault();
+    });
+
     window.addEventListener('keyup', (e) => {
       if (e.code === 'Space') this.kinematics.spacebarDown = false;
     });
@@ -1187,6 +1192,7 @@ class PenTopStudioApp {
   }
 
   stopCurrentSource() {
+    if (this.source === 'webcam' && this.kinematics.recording) this.toggleRecording(); // keep the take that is running
     this.stopRawClipRecording(false);
     this.cameraStartToken++; // Cancels any in-flight getUserMedia() stream!
     this.running = false;
@@ -1409,78 +1415,82 @@ class PenTopStudioApp {
     }
   }
 
-  startSampleVideoCapture() {
-    if (!$('chkFtSaveVideo')?.checked) return;
-    if (this.source !== 'webcam' || !this.stream || typeof window.MediaRecorder === 'undefined') return;
-    // Avoid colliding with standalone Save Clip button
-    if (this.mediaRecorder && this.mediaRecorder.state === 'recording') return;
-    // Stop any previous sample recorder cleanly before starting a fresh one
-    this.stopSampleVideoCapture(true);
-
+  /**
+   * Film the running cameras and keep, per camera, every frame time and raw tracker reading on the shared page clock.
+   * Everything belongs to the returned take, so a later take can never overwrite or empty an earlier one.
+   */
+  beginTake({ video = true } = {}) {
     const mimeType = this._pickVideoMimeType();
-    this.ftVideoMime = mimeType || 'video/webm';
-    this.ftChunks1 = [];
-    this.ftChunks2 = [];
-    this.pendingSampleClips = null;
-
-    try {
-      this.ftRecCam1 = new MediaRecorder(this.stream, mimeType ? { mimeType } : undefined);
-      this.ftRecCam1.ondataavailable = (e) => {
-        if (e.data && e.data.size > 0) this.ftChunks1.push(e.data);
-      };
-      this.ftRecCam1.start(250);
-
-      if (this.stereoRunning && this.stereoStream) {
-        this.ftRecCam2 = new MediaRecorder(this.stereoStream, mimeType ? { mimeType } : undefined);
-        this.ftRecCam2.ondataavailable = (e) => {
-          if (e.data && e.data.size > 0) this.ftChunks2.push(e.data);
-        };
-        this.ftRecCam2.start(250);
-      } else {
-        this.ftRecCam2 = null;
+    const take = { startedAt: new Date().toISOString(), mimeType: mimeType || 'video/webm', cams: {}, problems: [], stopMs: null };
+    const film = (cam, stream) => {
+      const c = (take.cams[cam] = { rec: null, chunks: [], rows: [], startCallMs: performance.now(), startMs: null, stopped: Promise.resolve() });
+      if (!video) return;
+      try {
+        const rec = new MediaRecorder(stream, { ...(mimeType ? { mimeType } : {}), videoBitsPerSecond: TAKE_VIDEO_BPS });
+        rec.ondataavailable = (e) => { if (e.data && e.data.size > 0) c.chunks.push(e.data); };
+        rec.onstart = () => { c.startMs = performance.now(); };
+        rec.onerror = (e) => take.problems.push(`${cam} video: ${e.error?.message || 'recorder error'}`);
+        c.stopped = new Promise((resolve) => { rec.onstop = resolve; });
+        c.startCallMs = performance.now();
+        rec.start(250);
+        c.rec = rec;
+      } catch (err) {
+        c.stopped = Promise.resolve();
+        take.problems.push(`${cam} video did not start: ${err.message}`);
       }
-    } catch {
-      this.ftRecCam1 = null;
-      this.ftRecCam2 = null;
-    }
+    };
+    if (this.stream) film('cam1', this.stream);
+    if (this.stereoRunning && this.stereoStream) film('cam2', this.stereoStream);
+    this.take = take;
+    return take;
   }
 
+  /** Called for every camera frame while filming. A frame without a tracked pen is stored as its time only. */
+  noteTakeFrame(cam, tMs, track) {
+    const c = this.take?.cams[cam];
+    if (!c || this.take.stopMs !== null) return;
+    const W = track?.hdSize?.w;
+    c.rows.push(
+      track?.detected && W && track.isoRawTip && track.rawShaftDown
+        ? [tMs, track.isoRawTip.x * W, track.isoRawTip.y * W, track.rawShaftDown.x, track.rawShaftDown.y, track.confidence].map((v, i) => Number(v.toFixed(i === 0 || i > 4 ? 2 : i > 2 ? 5 : 3)))
+        : [Number(tMs.toFixed(2))]
+    );
+  }
+
+  async endTake(take) {
+    if (this.take === take) this.take = null;
+    take.stopMs ??= performance.now();
+    for (const c of Object.values(take.cams)) if (c.rec && c.rec.state !== 'inactive') c.rec.stop();
+    await Promise.all(Object.values(take.cams).map((c) => Promise.race([c.stopped, new Promise((r) => setTimeout(r, 4000))])));
+    return take;
+  }
+
+  /** Upload a finished take's clips and return what has to be saved next to them. Clips already uploaded are not sent again. */
+  async uploadTake(take, stem, withClips = true) {
+    const out = { startedAt: take.startedAt, stopMs: Number(take.stopMs.toFixed(2)), rowFormat: 't_ms,x_px,y_px,ux,uy,confidence', cams: {} };
+    for (const [cam, c] of Object.entries(take.cams)) {
+      if (withClips && !c.clip && c.chunks.length > 0) c.clip = (await this._uploadClipBlob(new Blob(c.chunks, { type: take.mimeType }), `${stem}-${cam}`))?.name || null;
+      out.cams[cam] = { clip: c.clip || null, startCallMs: Number(c.startCallMs.toFixed(2)), startMs: c.startMs === null ? null : Number(c.startMs.toFixed(2)), rows: c.rows };
+    }
+    return out;
+  }
+
+  startSampleVideoCapture() {
+    if (this.source !== 'webcam' || !this.stream) return;
+    const wanted = Boolean($('chkFtSaveVideo')?.checked);
+    const busy = this.mediaRecorder?.state === 'recording';
+    const take = this.beginTake({ video: wanted && !busy });
+    if (wanted && busy) take.problems.push('video: stop Save Clip first');
+    if (take.problems.length > 0) this.showToast(`NOT filming this take: ${take.problems.join('; ')}`, 12000);
+    else if (this.stereoEnabled && !this.stereoCalibModel) this.showToast('3D is not calibrated: this line will be saved without a 3D path', 8000);
+  }
+
+  /** Ends the running take and keeps it with the current prompt, or throws it away. */
   stopSampleVideoCapture(discard = false) {
-    const r1 = this.ftRecCam1;
-    const r2 = this.ftRecCam2;
-    this.ftRecCam1 = null;
-    this.ftRecCam2 = null;
-    if (!r1 && !r2) return Promise.resolve(this.pendingSampleClips);
-
-    const stopOne = (rec) =>
-      new Promise((resolve) => {
-        if (!rec || rec.state === 'inactive') return resolve();
-        rec.addEventListener('stop', () => resolve(), { once: true });
-        try {
-          rec.stop();
-        } catch {
-          resolve();
-        }
-      });
-
-    const p = Promise.all([stopOne(r1), stopOne(r2)]).then(() => {
-      if (discard) {
-        this.ftChunks1 = [];
-        this.ftChunks2 = [];
-        this.pendingSampleClips = null;
-        return null;
-      }
-      const cam1Blob = this.ftChunks1.length > 0 ? new Blob(this.ftChunks1, { type: this.ftVideoMime }) : null;
-      const cam2Blob = this.ftChunks2.length > 0 ? new Blob(this.ftChunks2, { type: this.ftVideoMime }) : null;
-      this.ftChunks1 = [];
-      this.ftChunks2 = [];
-      if (cam1Blob || cam2Blob) {
-        this.pendingSampleClips = { cam1Blob, cam2Blob, mimeType: this.ftVideoMime };
-      }
-      return this.pendingSampleClips;
-    });
-    this.ftClipsPromise = p;
-    return p;
+    const take = this.take;
+    if (!take) return;
+    const done = this.endTake(take);
+    if (!discard) this.sampleTakes.push(done);
   }
 
   async refreshCameraList() {
@@ -1734,9 +1744,14 @@ class PenTopStudioApp {
   }
 
   advanceFtPrompt() {
-    this.ftPromptIdx = (this.ftPromptIdx + 1) % PERSONAL_FT_PROMPTS.length;
+    this.showFtPrompt(this.ftPromptIdx + 1);
+  }
+
+  showFtPrompt(idx) {
+    this.ftPromptIdx = (Number(idx) || 0) % PERSONAL_FT_PROMPTS.length;
+    localStorage.setItem(FT_PROMPT_STORAGE_KEY, String(this.ftPromptIdx));
     if ($('inpFtPrompt')) $('inpFtPrompt').value = PERSONAL_FT_PROMPTS[this.ftPromptIdx];
-    const tag = this.ftPromptIdx >= PERSONAL_FT_TRAIN_COUNT ? ' · Sealed Eval' : ' · Train';
+    const tag = isSealedFtPrompt(PERSONAL_FT_PROMPTS[this.ftPromptIdx]) ? ' · Sealed Eval' : ' · Train';
     if ($('ftPromptIndex')) {
       $('ftPromptIndex').textContent = `Prompt ${this.ftPromptIdx + 1} / ${PERSONAL_FT_PROMPTS.length}${tag}`;
     }
@@ -1750,6 +1765,7 @@ class PenTopStudioApp {
       this.setStatus('Paused', 'ready');
       this.renderPassageCanvas();
     } else {
+      if (this.stereoCalib.capturing) return this.showToast('Finish or cancel the calibration step first.');
       // Invalidate any in-flight Neon decode & clear stale results!
       this.decodeToken++;
       this.lastAiResult = null;
@@ -1778,7 +1794,8 @@ class PenTopStudioApp {
   clearPassage() {
     this.decodeToken++; // Discard any in-flight Neon reply!
     this.stopSampleVideoCapture(true);
-    this.pendingSampleClips = null;
+    this.sampleTakes = [];
+    if (this.kinematics.recording) this.startSampleVideoCapture(); // Clear during a recording starts the line, and its film, afresh
     this.stereoSegStartIdx = 0;
     this.stereoSegCam1 = [];
     this.stereoSegCam2 = [];
@@ -1929,6 +1946,8 @@ class PenTopStudioApp {
             this.showToast('Background calibrated');
           }
         }
+
+        if (this.take && this.source === 'webcam') this.noteTakeFrame('cam1', sharedClockMs, track);
 
         // Feed Cam 1 pose into Dual-Camera Stereo 3D ring buffer / calibration / recording when Stereo is active!
         if (this.source === 'webcam' && this.stereoEnabled) {
@@ -2222,7 +2241,7 @@ class PenTopStudioApp {
         ctx.restore();
       }
 
-      if (this.showLever && kin.valid) {
+      if (this.showLever && kin.valid && kin.projCam) {
         const projX = kin.projCam.x * sx;
         const projY = kin.projCam.y * sy;
         ctx.save();
@@ -2499,13 +2518,44 @@ class PenTopStudioApp {
   }
 
   async savePersonalTrainingSample() {
+    if (this.savingSample) return; // a second click must not save the line twice
+    this.savingSample = true;
+    $('btnFtSaveSample').disabled = true;
+    try {
+      await this._savePersonalTrainingSample();
+    } finally {
+      this.savingSample = false;
+      $('btnFtSaveSample').disabled = false;
+    }
+  }
+
+  /** Reasons why the filmed takes are not complete (empty when all is well). */
+  takeProblems(takes) {
+    const out = takes.length === 0 && this.kinematics.hasAnyWriting() ? ['this line was not filmed'] : [];
+    takes.forEach((take, i) => {
+      const say = (m) => out.push(takes.length > 1 ? `take ${i + 1}: ${m}` : m);
+      take.problems.forEach(say);
+      for (const cam of this.stereoEnabled ? ['cam1', 'cam2'] : ['cam1']) {
+        const c = take.cams[cam];
+        if (!c) say(`${cam} was not running`);
+        else if (c.chunks.length === 0) { if (!take.problems.some((p) => p.includes(cam))) say(`${cam} has no video`); }
+        else if (!c.rows.length || take.stopMs - c.rows[c.rows.length - 1][0] > 1000) say(`${cam} stopped sending frames`);
+      }
+    });
+    return out;
+  }
+
+  async _savePersonalTrainingSample() {
     const text = ($('inpFtPrompt')?.value || '').trim();
     if (!text) return this.showToast('Enter the sentence you wrote first.');
     if (this.kinematics.recording) {
       this.toggleRecording();
     }
-    if (this.ftClipsPromise) {
-      await this.ftClipsPromise.catch(() => null);
+    const takes = await Promise.all(this.sampleTakes);
+    const wantVideo = this.source === 'webcam' && Boolean($('chkFtSaveVideo')?.checked);
+    const problems = wantVideo ? this.takeProblems(takes) : [];
+    if (problems.length > 0) {
+      return this.showToast(`NOT saved: ${problems.join('; ')}. Press Clear (C) and write the line again, or untick the video box to save it without video.`, 15000);
     }
 
     const lines = [];
@@ -2513,13 +2563,14 @@ class PenTopStudioApp {
     const stereoRawLines = [];
     const packRaw = (arr) =>
       arr.map((s) => ({
-        t: Math.round(s.t),
-        x: Number(s.x.toFixed(2)),
-        y: Number(s.y.toFixed(2)),
-        ux: Number(s.ux.toFixed(4)),
-        uy: Number(s.uy.toFixed(4)),
+        t: Number(s.t.toFixed(2)), // whole ms and 4-digit angles changed what the models read back
+        x: Number(s.x.toFixed(3)),
+        y: Number(s.y.toFixed(3)),
+        ux: Number(s.ux.toFixed(6)),
+        uy: Number(s.uy.toFixed(6)),
         v: s.valid ? 1 : 0,
         c: Math.round(s.confidence ?? 0),
+        ...(s.valid && s.angleValid === false ? { av: 0 } : {}), // barrel angle failed: ux, uy are old values
       }));
 
     for (const line of this.kinematics.lines) {
@@ -2531,23 +2582,23 @@ class PenTopStudioApp {
       });
       const compact = pts.map((p) => {
         const pt = {
-          x: Number(p.x.toFixed(5)),
-          y: Number(p.y.toFixed(5)),
-          ux: Number((Number.isFinite(p.ux) ? p.ux : 0).toFixed(4)),
-          uy: Number((Number.isFinite(p.uy) ? p.uy : 1).toFixed(4)),
-          t: Math.round(p.t),
+          x: Number(p.x.toFixed(7)),
+          y: Number(p.y.toFixed(7)),
+          ux: Number((Number.isFinite(p.ux) ? p.ux : 0).toFixed(6)),
+          uy: Number((Number.isFinite(p.uy) ? p.uy : 1).toFixed(6)),
+          t: Number(p.t.toFixed(2)),
           penDown: Boolean(p.penDown),
           gap: Boolean(p.gap),
         };
         if (isStereoLine && Number.isFinite(p.xMm) && Number.isFinite(p.yMm)) {
-          pt.xMm = Number(p.xMm.toFixed(3));
-          pt.yMm = Number(p.yMm.toFixed(3));
-          pt.zMm = Number((p.zMm ?? 0).toFixed(3));
+          pt.xMm = Number(p.xMm.toFixed(4));
+          pt.yMm = Number(p.yMm.toFixed(4));
+          pt.zMm = Number((p.zMm ?? 0).toFixed(4));
           pt.zValid = Boolean(p.zValid);
           if (Number.isFinite(p.dxPage) && Number.isFinite(p.dyPage) && Number.isFinite(p.dzPage)) {
-            pt.dxPage = Number(p.dxPage.toFixed(4));
-            pt.dyPage = Number(p.dyPage.toFixed(4));
-            pt.dzPage = Number(p.dzPage.toFixed(4));
+            pt.dxPage = Number(p.dxPage.toFixed(6));
+            pt.dyPage = Number(p.dyPage.toFixed(6));
+            pt.dzPage = Number(p.dzPage.toFixed(6));
           }
           if (Number.isFinite(p.missMm)) {
             pt.missMm = Number(p.missMm.toFixed(3));
@@ -2557,12 +2608,12 @@ class PenTopStudioApp {
       });
       // Also preserve raw camera-space (tx, ty, ux, uy, t) so recordings survive future v4 geometry upgrades!
       const rawCompact = line.samples.map((s) => ({
-        tx: Number((s.tx ?? 0).toFixed(5)),
-        ty: Number((s.ty ?? 0).toFixed(5)),
-        ux: Number((s.ux ?? 0).toFixed(4)),
-        uy: Number((s.uy ?? 1).toFixed(4)),
+        tx: Number((s.tx ?? 0).toFixed(7)),
+        ty: Number((s.ty ?? 0).toFixed(7)),
+        ux: Number((s.ux ?? 0).toFixed(6)),
+        uy: Number((s.uy ?? 1).toFixed(6)),
         av: s.angleValid !== false,
-        t: Math.round(s.t ?? 0),
+        t: Number((s.t ?? 0).toFixed(2)),
         gap: Boolean(s.gap),
       }));
       if (compact.length >= 6) {
@@ -2586,18 +2637,15 @@ class PenTopStudioApp {
     const sampleId = `${stamp}-${rand}`;
 
     try {
-      // Upload paired Cam 1 + Cam 2 raw video clips (if enabled & recorded) linked directly by sampleId!
+      // Upload each take's clips; `clips` keeps the first take's names, `captureMeta.takes` lists every take with its frame times
       const clips = {};
-      if ($('chkFtSaveVideo')?.checked && this.pendingSampleClips) {
-        const { cam1Blob, cam2Blob } = this.pendingSampleClips;
-        if (cam1Blob) {
-          const up1 = await this._uploadClipBlob(cam1Blob, `sample-${sampleId}-cam1`);
-          if (up1?.name) clips.cam1 = up1.name;
-        }
-        if (cam2Blob) {
-          const up2 = await this._uploadClipBlob(cam2Blob, `sample-${sampleId}-cam2`);
-          if (up2?.name) clips.cam2 = up2.name;
-        }
+      const savedTakes = [];
+      for (let i = 0; i < takes.length; i++) {
+        savedTakes.push(await this.uploadTake(takes[i], `sample-${sampleId}${i ? `-take${i + 1}` : ''}`, wantVideo));
+      }
+      for (const cam of ['cam1', 'cam2']) {
+        const first = savedTakes.find((k) => k.cams[cam]?.clip);
+        if (first) clips[cam] = first.cams[cam].clip;
       }
 
       const stereoExtra = {};
@@ -2607,9 +2655,14 @@ class PenTopStudioApp {
         stereoExtra.stereoCalib = JSON.parse(JSON.stringify(this.stereoCalibModel));
       }
 
+      const deckIdx = PERSONAL_FT_PROMPTS.indexOf(text);
       const cam1Track = this.stream?.getVideoTracks?.()[0];
       const cam2Track = this.stereoStream?.getVideoTracks?.()[0];
       const captureMeta = {
+        clock: 'performance.now of the page, ms; clip frame times count from the first filmed frame',
+        timeOriginMs: performance.timeOrigin,
+        takes: savedTakes,
+        ...(this.stereoEnabled ? { calibration: this.stereoCalibModel ? this.calibRecord : this.calibPending } : {}),
         cam1: {
           label: cam1Track?.label || null,
           width: this.video?.videoWidth || null,
@@ -2617,6 +2670,7 @@ class PenTopStudioApp {
           measuredFps: this.measuredFps || null,
           blindfoldRatio: Number(this.vision.config.blindfoldRatio.toFixed(4)),
           lock: this.cam1LockInfo,
+          settings: cam1Track?.getSettings?.() || null,
         },
         ...(this.stereoEnabled
           ? {
@@ -2627,6 +2681,7 @@ class PenTopStudioApp {
                 measuredFps: this.stereoMeasuredFps || null,
                 blindfoldRatio: Number(this.stereoBlindfoldRatio.toFixed(4)),
                 lock: this.cam2LockInfo,
+                settings: cam2Track?.getSettings?.() || null,
               },
             }
           : {}),
@@ -2645,8 +2700,8 @@ class PenTopStudioApp {
         body: JSON.stringify({
           sampleId,
           text,
-          promptIndex: this.ftPromptIdx + 1,
-          promptSplit: this.ftPromptIdx >= PERSONAL_FT_TRAIN_COUNT ? 'eval' : 'train',
+          // From the text itself: the field can be edited, for example to repeat an earlier line
+          ...(deckIdx >= 0 ? { promptIndex: deckIdx + 1, promptSplit: isSealedFtPrompt(text) ? 'eval' : 'train' } : {}),
           lines,
           rawLines,
           ...stereoExtra,
@@ -2666,13 +2721,14 @@ class PenTopStudioApp {
       const data = await res.json();
       if (!res.ok || !data.ok) throw new Error(data?.error || 'Save failed');
       $('ftSavedCount').textContent = `${data.count} personal sample${data.count === 1 ? '' : 's'} saved (aim for 20–50)`;
-      const clipNote = clips.cam1 && clips.cam2 ? ' + Cam 1/2 videos' : clips.cam1 ? ' + Cam 1 video' : '';
+      const clipNote = clips.cam1 && clips.cam2 ? ' + Cam 1/2 videos' : clips.cam1 ? ' + Cam 1 video' : ' WITHOUT video';
       this.showToast(`Saved sample #${data.count}${clipNote} ("${text}")`);
       // Advance prompt & clear sheet cleanly (clearPassage preserves ftPromptIdx!)
-      this.advanceFtPrompt();
+      if (deckIdx < 0 || deckIdx === this.ftPromptIdx) this.advanceFtPrompt();
+      else this.showFtPrompt(this.ftPromptIdx); // a repeated line: go back to where the deck was
       this.clearPassage();
     } catch (err) {
-      this.showToast(`Could not save sample: ${err.message}`);
+      this.showToast(`Could not save sample: ${err.message}. Nothing is lost yet: press Save Sample again.`, 15000);
     }
   }
 
@@ -2780,7 +2836,7 @@ class PenTopStudioApp {
       .replace(/"/g, '&quot;');
   }
 
-  showToast(message) {
+  showToast(message, ms = 2800) {
     const el = $('toast');
     el.textContent = message;
     el.setAttribute('aria-hidden', 'false');
@@ -2789,7 +2845,7 @@ class PenTopStudioApp {
     this.toastTimer = setTimeout(() => {
       el.classList.remove('visible');
       el.setAttribute('aria-hidden', 'true');
-    }, 2800);
+    }, ms);
   }
 
   // ─── Dual-Camera Stereo 3D (MacBook + iPhone Continuity Camera) ───────────
@@ -2979,6 +3035,7 @@ class PenTopStudioApp {
           uy: track.rawShaftDown.y,
           valid: true,
           confidence: track.confidence,
+          angleValid: track.angleValid !== false,
         }
       : { t: sharedMs, x: 0, y: 0, ux: 0, uy: 1, valid: false, confidence: 0 };
 
@@ -3013,6 +3070,7 @@ class PenTopStudioApp {
           ? this.stereoTracker.trackFrame(sharedMs, this.stereoBlindfoldRatio, (req) => this.sampleStereoHdPatch(req), procW, procH, cam2Opts)
           : { detected: false, targetLocked: false, confidence: 0, paperPixelsInspected: 0 };
         this.stereoLastTrack = track2;
+        if (this.take) this.noteTakeFrame('cam2', sharedMs, track2);
 
         if (this.stereoTracker.active) {
           const s2 = track2.detected
@@ -3024,6 +3082,7 @@ class PenTopStudioApp {
                 uy: track2.rawShaftDown.y,
                 valid: true,
                 confidence: track2.confidence,
+                angleValid: track2.angleValid !== false,
               }
             : { t: sharedMs, x: 0, y: 0, ux: 0, uy: 1, valid: false, confidence: 0 };
 
@@ -3214,6 +3273,8 @@ class PenTopStudioApp {
     if (!this.running || !this.stereoRunning) {
       return this.showToast('Start BOTH Webcam (Cam 1) and iPhone Cam 2 first.');
     }
+    if (this.kinematics.recording) return this.showToast('Stop recording before you calibrate.');
+    if (this.stereoCalib.capturing) this.keepCalibStep('restarted');
     if (!this.directHd.active || !this.stereoTracker.active) {
       return this.showToast('Click your pen cap on BOTH camera feeds to lock tracking first.');
     }
@@ -3234,12 +3295,14 @@ class PenTopStudioApp {
       horiz1: [], horiz2: [],
       vert1: [], vert2: [],
     };
+    this.calibPending = { id: new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19), penLengthMm: penMm, cam1: { w: w1, h: h1 }, cam2: { w: w2, h: h2 }, steps: [] };
     $('stereoCalibBox')?.classList.remove('hidden');
     $('stereoBumpBanner')?.classList.add('hidden');
     this.updateStereoWizardUI();
   }
 
   cancelStereoCalibWizard() {
+    if (this.stereoCalib.capturing) this.keepCalibStep('cancelled');
     this.stereoCalib.active = false;
     this.stereoCalib.capturing = false;
     $('stereoCalibBox')?.classList.add('hidden');
@@ -3256,6 +3319,23 @@ class PenTopStudioApp {
       badge.className = 'meta-badge stereo-badge';
     }
     this.showToast('Stereo 3D calibration cleared');
+  }
+
+  /** Keep the raw streams and the film of the calibration step that just ended, so that it can be solved again later. */
+  keepCalibStep(result, stepNo = this.stereoCalib.step) {
+    const take = this.take;
+    const rec = this.calibPending;
+    if (!take || !rec) return;
+    const step = { step: ['wave', 'pivot', 'horiz', 'vert'][stepNo], result, take: null };
+    rec.steps.push(step);
+    const stem = `calib-${rec.id}-${rec.steps.length}-${step.step}`;
+    this.endTake(take)
+      .then(() => this.uploadTake(take, stem))
+      .then((t) => { step.take = t; })
+      .catch((err) => {
+        step.take = { error: err.message };
+        this.showToast(`Calibration video not saved: ${err.message}`, 12000);
+      });
   }
 
   updateStereoWizardUI() {
@@ -3300,11 +3380,14 @@ class PenTopStudioApp {
       sc[k1] = [];
       sc[k2] = [];
       sc.capturing = true;
+      this.beginTake({ video: this.mediaRecorder?.state !== 'recording' });
       this.updateStereoWizardUI();
       return;
     }
 
     sc.capturing = false;
+    const stepNo = sc.step;
+    let result = 'ok';
     try {
       if (sc.step === 0) {
         const ext = this.stereoCalibrator.solveExtrinsicsFromWave(sc.wave1, sc.wave2);
@@ -3327,6 +3410,7 @@ class PenTopStudioApp {
         const plane = this.stereoCalibrator.solvePaperPlaneFromL(sc.horiz1, sc.horiz2, sc.vert1, sc.vert2);
         const model = this.stereoCalibrator.getCalibrationModel();
         this.stereoCalibModel = model;
+        this.calibRecord = this.calibPending;
         this.stereoReconstructor.setCalibration(model);
         sc.active = false;
         $('stereoCalibBox')?.classList.add('hidden');
@@ -3341,9 +3425,11 @@ class PenTopStudioApp {
         this.showToast(`Stereo 3D Locked! Press Record (R) and write flat on your desk.`);
       }
     } catch (err) {
-      this.showToast(`Step ${sc.step + 1} retry: ${err.message}`);
+      result = err.message;
+      this.showToast(`Step ${sc.step + 1} retry: ${err.message}`, 8000);
       this.updateStereoWizardUI();
     }
+    this.keepCalibStep(result, stepNo);
   }
 }
 
