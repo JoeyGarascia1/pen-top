@@ -26,11 +26,12 @@ from model_v4 import ConfigV4, PenTopV4, save_dict, warm_start
 clock = time.monotonic            # does not advance while a Mac sleeps, so --minutes means minutes of work
 
 
-def dev_features(sim):
+def dev_features(sim, most=0):
     dev = pickle.load(open(loader_v4.PACKED / "index.pkl", "rb"))["dev"]
     out = {}
     for view, kw, _ in sim.EVAL_VIEWS:
         for name, rows in dev.items():                     # same seeds as evalkit.logits
+            rows = rows[:most] if most else rows
             fs = [(t, sim.eval_sample(d, 9000 + i, **kw)) for i, (t, d) in enumerate(rows)]
             out[view, name] = [(t, f) for t, f in fs if f is not None]
     return out
@@ -120,6 +121,8 @@ def main():
     a.add_argument("--smooth", type=float, default=0.0, help="label smoothing: KL to uniform over characters")
     a.add_argument("--cr", type=float, default=0.0, help="consistency weight (CR-CTC uses 0.2); doubles the cost of a line")
     a.add_argument("--model", default="{}", help="JSON overrides for ConfigV4"); a.add_argument("--warm", default=str(ML / "checkpoints/pentop_ctc_v3_best.pt"))
+    a.add_argument("--dev-lines", type=int, default=0, help="score at most this many dev lines per set and view (0 = all)")
+    a.add_argument("--stretch", type=float, default=0, help="stop cleanly after this many minutes; run the same command again to continue")
     a.add_argument("--save-every", type=float, default=3.0, help="minutes between last.pt saves"); a.add_argument("--mem", type=float, default=0.6)
     a.add_argument("--log-every", type=float, default=30.0, help="seconds")
     a.add_argument("--device", default="mps" if torch.backends.mps.is_available() else "cpu")
@@ -160,7 +163,7 @@ def main():
     def checkpoint():
         save(last, net, ema={k: v.cpu() for k, v in ema.state_dict().items()}, opt=opt.state_dict(), st=st)
 
-    dev = dev_features(sim); chosen = [v for v, _, use in sim.EVAL_VIEWS if use]
+    dev = dev_features(sim, a.dev_lines); chosen = [v for v, _, use in sim.EVAL_VIEWS if use]
     print(f"{device} params={sum(p.numel() for p in net.parameters()):,} cfg={net.cfg}\nargs={vars(a)}", flush=True)
     data = loader_v4.Stream(a.sim, a.data, a.seed + 7919 * st["step"], a.frames, a.workers)
     base, t0, t_save = st["elapsed"], clock(), clock()
@@ -168,7 +171,7 @@ def main():
     per_width, t_log = {}, clock()                         # step time by batch width, to spot swapping or slow shapes
     progress = lambda: max(st["elapsed"] / 60 / a.minutes if a.minutes else 0.0, st["samples"] / a.samples if a.samples else 0.0)
     try:
-        while progress() < 1.0:
+        while progress() < 1.0 and not (a.stretch and clock() - t0 > a.stretch * 60):
             w0 = clock(); x, n, pen, tg, tl = data.next(); wait += clock() - w0
             net.train()
             for g in opt.param_groups:
@@ -254,9 +257,11 @@ def main():
             elif clock() - t_save > a.save_every * 60:
                 checkpoint(); t_save = clock()
             st["elapsed"] = base + clock() - t0
+        if progress() < 1.0:
+            checkpoint(); print(f"paused at {st['elapsed'] / 60:.1f} of {a.minutes:g} min; run again to continue", flush=True)
     finally:
         data.close()
-    print("best dev score", st["best"], "->", out / "best.pt")
+    if st["best"] < 1e9: print("best dev score", st["best"], "->", out / "best.pt")
 
 
 if __name__ == "__main__":

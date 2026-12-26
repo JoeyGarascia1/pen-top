@@ -65,8 +65,8 @@ if __name__ == "__main__":
         tags.append("LN")
     arch = " + ".join(tags)
     meta_path = Path(a.out).with_name(Path(a.out).stem + "-meta.json")
-    if meta_path.exists() and (dec := json.loads(meta_path.read_text()).get("decoder")):
-        meta["decoder"] = dec                              # tuned beam settings belong to the model slot: keep them across exports
+    if meta_path.exists():                                 # tuned beam settings belong to the model slot: keep them across exports
+        old = json.loads(meta_path.read_text()); meta.update({k: old[k] for k in ("decoder", "both", "minScorePerChar") if k in old})
     meta_path.write_text(json.dumps(dict(
         modelFile=f"models/{Path(a.out).name}", version=a.version, architecture=arch, params=r["params"],
         quantized="FP16-WASM-FP32", vocab=VOCAB, inFeatures=net.cfg.in_features,

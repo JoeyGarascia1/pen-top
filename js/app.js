@@ -23,7 +23,8 @@ const THEME_STORAGE_KEY = 'penTop_theme_v1';
 const API_HEADERS = { 'X-PenTop-Client': '1' };
 const TAKE_VIDEO_BPS = 4000000;
 const FT_PROMPT_STORAGE_KEY = 'penTop_ftPrompt_v1';
-const APP_VERSION = 'pentop-v5-stereo-2026-12-25';
+const FT_LETTER_STORAGE_KEY = 'penTop_ftLetterRow_v1';
+const APP_VERSION = 'pentop-v6-stereo-2026-12-26';
 
 // Curated 50-Prompt Personal Fine-Tuning Deck (40 Train + 10 Sealed Eval, 20-35 chars/line)
 // Lines 1-20 alternate train / sealed eval, so stopping after any even number of lines leaves a balanced set, and a
@@ -87,6 +88,37 @@ const PERSONAL_FT_PROMPTS = [
 const PERSONAL_FT_SEALED = new Set([1, 3, 5, 7, 9, 11, 13, 15, 17, 19].map((i) => PERSONAL_FT_PROMPTS[i]));
 const isSealedFtPrompt = (text) => PERSONAL_FT_SEALED.has(String(text || '').trim().toLowerCase().replace(/\s+/g, ' '));
 
+// Letter sheet: shuffled single letters, a-z ten times and 0-9 five times each, about 13-20 seconds a row. Saved with set: 'letters',
+// so that line tuning (ml/finetune_personal.py) leaves them out. The five test rows hold every letter twice and every digit once.
+const LETTER_SHEET_ROWS = [
+  's o t b u e k z d r q n p',
+  'x h m v a w g y i c f j l',
+  'w d e v g b l r k i z m u',
+  'a p q s j n y o t x c h f',
+  '5 9 1 2 6 4 0 7 3 8',
+  'j w i l h x f y m v a g c',
+  't p o r k u d z e q b n s',
+  'w j b c p e q v n y d u l',
+  'h x r s z o i t f m k g a',
+  '7 5 6 4 9 2 0 1 8 3',
+  'i f v t c s b a w j o r h',
+  'm n z u e p q y x l k d g',
+  'q u r g i v o c a h b l x',
+  's m t d p e k w y z j f n',
+  '5 3 0 8 4 1 9 6 7 2',
+  'u z q g n x l y p k m d e',
+  'f a j v b s t w i o c h r',
+  'o q i n a s z c p w r b l',
+  'm k y e t f d u x h j v g',
+  '6 2 4 0 3 9 7 8 1 5',
+  'x s w t g c o v k r l y i',
+  'n j p h u d b m f z a q e',
+  'd m i x w c k e t j u q h',
+  'z n p f o g b l v y r s a',
+  '0 4 7 6 1 8 5 9 3 2',
+];
+const LETTER_SHEET_TEST = new Set([1, 6, 11, 16, 24]);
+
 const $ = (id) => document.getElementById(id);
 
 class PenTopStudioApp {
@@ -143,7 +175,7 @@ class PenTopStudioApp {
     this.stereoCalib = {
       active: false,
       capturing: false,
-      step: 0, // 0=wave(6s), 1=pivot(2s), 2=horiz(2s), 3=vert(2s)
+      step: 0, // 0=wave(10s), 1=pivot(2s), 2=horiz(2s), 3=vert(2s)
       wave1: [],
       wave2: [],
       pivot1: [],
@@ -216,6 +248,7 @@ class PenTopStudioApp {
     this.lastLocalResult = null;
     this.lastAiResult = null;
     this.ftPromptIdx = 0;
+    this.ftSet = 'sentences'; // 'sentences' (the 50 prompts) | 'letters' (the letter sheet)
     this.simPendingWrite = false;
     this.simAutoDecoded = false;
 
@@ -956,6 +989,7 @@ class PenTopStudioApp {
 
     // Personal Fine-Tuning Deck
     $('btnFtNextPrompt')?.addEventListener('click', () => this.advanceFtPrompt());
+    $('selFtSet')?.addEventListener('change', (e) => this.chooseFtSet(e.target.value));
     $('btnFtSaveSample')?.addEventListener('click', () => this.savePersonalTrainingSample());
 
     // Trainer & Log
@@ -970,6 +1004,10 @@ class PenTopStudioApp {
     });
     $('chkDeepRead')?.addEventListener('change', (e) => {
       this.neuralRecognizer.deepRead = e.target.checked;
+    });
+    for (const id of ['chkFtSaveVideo', 'chkFtSaveSound']) $(id)?.addEventListener('change', () => {
+      $('chkFtSaveSound').disabled = !$('chkFtSaveVideo').checked;
+      if (!this.wantsSound() && !this.take?.sound) this.closeMic();
     });
     $('chkUseLexicon').addEventListener('change', (e) => {
       this.recognizer.useLexicon = e.target.checked;
@@ -1210,6 +1248,7 @@ class PenTopStudioApp {
       this.stream.getTracks().forEach((t) => t.stop());
       this.stream = null;
     }
+    this.closeMic();
     this.video.srcObject = null;
     this.clipVideo.pause();
     this.cameraEmptyOverlay.classList.remove('hidden');
@@ -1236,7 +1275,7 @@ class PenTopStudioApp {
         return;
       }
       sel.innerHTML = '';
-      for (const c of data.clips) {
+      for (const c of data.clips.filter((k) => !/-sound\.\w+$/.test(k.name))) {
         const opt = document.createElement('option');
         opt.value = c.url;
         const mb = (c.sizeBytes / (1024 * 1024)).toFixed(1);
@@ -1457,20 +1496,111 @@ class PenTopStudioApp {
     );
   }
 
+  /**
+   * Open the microphone for the takes. Its sound goes into a file of its own, so it can never delay, stop or shift a camera's film.
+   * Returns the stream, or null with the reason in this.micNote. Never throws, and nothing waits for it.
+   */
+  openMic() {
+    if (this.micStream?.getAudioTracks()[0]?.readyState === 'live') return Promise.resolve(this.micStream);
+    this.micOpening ??= (async () => {
+      try {
+        const get = (own) => navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, ...(own ? { deviceId: { ideal: own.deviceId } } : {}) } });
+        // This Mac's own microphone rather than the iPhone's or a headset's. The names show only once a microphone was allowed.
+        const ownMic = async () => (await navigator.mediaDevices.enumerateDevices()).find((d) => d.kind === 'audioinput' && /macbook|built-in/i.test(d.label));
+        let own = await ownMic();
+        this.micStream = await get(own);
+        if (!own && (own = await ownMic()) && this.micStream.getAudioTracks()[0].getSettings?.().deviceId !== own.deviceId) {
+          this.closeMic();
+          this.micStream = await get(own);
+        }
+        this.micNote = null;
+        return this.micStream;
+      } catch (err) {
+        this.micStream = null;
+        this.micNote = err?.name === 'NotAllowedError' ? 'microphone not allowed' : err?.name === 'NotFoundError' ? 'no microphone found' : `microphone failed: ${err?.message || err}`;
+        return null;
+      } finally {
+        this.micOpening = null;
+      }
+    })();
+    return this.micOpening;
+  }
+
+  closeMic() {
+    this.micStream?.getTracks().forEach((t) => t.stop());
+    this.micStream = null;
+  }
+
+  wantsSound() {
+    return Boolean($('chkFtSaveVideo')?.checked && $('chkFtSaveSound')?.checked);
+  }
+
+  /** Record sound beside a running take. Whatever goes wrong here is written down with the take and shown, and the take goes on. */
+  async recordTakeSound(take) {
+    const s = (take.sound = { rec: null, chunks: [], startCallMs: performance.now(), startMs: null, endMs: null, note: null, stopped: Promise.resolve() });
+    const show = (text) => { if (this.take === take && this.kinematics.recording) this.setStatus(`${this.stereoEnabled && this.stereoCalibModel ? 'Recording 3D' : 'Recording'} · ${text}`, 'recording'); };
+    const fail = (why) => {
+      s.note ??= why;
+      show(`no sound: ${s.note}`);
+    };
+    setTimeout(() => { if (!s.rec && !s.note) show('no sound yet: is the browser asking for the microphone?'); }, 700);
+    try {
+      const mic = await this.openMic();
+      if (take.stopMs !== null) return;
+      if (!mic) return fail(this.micNote);
+      const track = mic.getAudioTracks()[0];
+      const mimeType = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4'].find((m) => window.MediaRecorder?.isTypeSupported?.(m)) || '';
+      const rec = new MediaRecorder(new MediaStream([track]), { ...(mimeType ? { mimeType } : {}), audioBitsPerSecond: 128000 });
+      s.mimeType = (mimeType || 'audio/webm').split(';')[0];
+      s.label = track.label || null;
+      s.settings = track.getSettings?.() || null;
+      rec.ondataavailable = (e) => { if (e.data && e.data.size > 0) s.chunks.push(e.data); };
+      rec.onstart = () => { s.startMs = performance.now(); show('sound on'); };
+      rec.onerror = (e) => fail(`sound recorder: ${e.error?.message || 'error'}`);
+      s.stopped = new Promise((resolve) => {
+        rec.onstop = () => {
+          s.endMs ??= performance.now();
+          if (take.stopMs === null) fail('microphone lost during the take');
+          resolve();
+        };
+      });
+      s.startCallMs = performance.now();
+      rec.start(250);
+      s.rec = rec;
+    } catch (err) {
+      fail(`sound did not start: ${err?.message || err}`);
+    }
+  }
+
   async endTake(take) {
     if (this.take === take) this.take = null;
     take.stopMs ??= performance.now();
+    try { if (take.sound?.rec && take.sound.rec.state !== 'inactive') take.sound.rec.stop(); } catch { /* the films matter, not the sound */ }
+    if (take.sound && !take.sound.rec) take.sound.note ??= 'the microphone was not ready before the take ended';
     for (const c of Object.values(take.cams)) if (c.rec && c.rec.state !== 'inactive') c.rec.stop();
-    await Promise.all(Object.values(take.cams).map((c) => Promise.race([c.stopped, new Promise((r) => setTimeout(r, 4000))])));
+    await Promise.all([...Object.values(take.cams), ...(take.sound ? [take.sound] : [])].map((c) => Promise.race([c.stopped, new Promise((r) => setTimeout(r, c === take.sound ? 1500 : 4000))])));
     return take;
   }
 
   /** Upload a finished take's clips and return what has to be saved next to them. Clips already uploaded are not sent again. */
   async uploadTake(take, stem, withClips = true) {
-    const out = { startedAt: take.startedAt, stopMs: Number(take.stopMs.toFixed(2)), rowFormat: 't_ms,x_px,y_px,ux,uy,confidence', cams: {} };
+    const out = { startedAt: take.startedAt, stopMs: Number(take.stopMs.toFixed(2)), ...(take.missMm !== undefined ? { worstMissMm: Number(take.missMm.toFixed(2)), offTrack: Boolean(take.offTrack) } : {}), rowFormat: 't_ms,x_px,y_px,ux,uy,confidence', cams: {} };
     for (const [cam, c] of Object.entries(take.cams)) {
       if (withClips && !c.clip && c.chunks.length > 0) c.clip = (await this._uploadClipBlob(new Blob(c.chunks, { type: take.mimeType }), `${stem}-${cam}`))?.name || null;
       out.cams[cam] = { clip: c.clip || null, startCallMs: Number(c.startCallMs.toFixed(2)), startMs: c.startMs === null ? null : Number(c.startMs.toFixed(2)), rows: c.rows };
+    }
+    const s = take.sound;
+    if (s) {
+      if (withClips && !s.clip && s.chunks.length > 0) {
+        try {
+          s.clip = (await this._uploadClipBlob(new Blob(s.chunks, { type: s.mimeType }), `${stem}-sound`))?.name || null;
+          if (s.note?.startsWith('sound not saved')) s.note = null; // a second try worked
+        } catch (err) {
+          s.note ??= `sound not saved: ${err.message}`;
+        }
+      }
+      const ms = (v) => (v === null ? null : Number(v.toFixed(2)));
+      out.sound = { clip: s.clip || null, startCallMs: ms(s.startCallMs), startMs: ms(s.startMs), endMs: ms(s.endMs), note: s.note, label: s.label || null, settings: s.settings || null };
     }
     return out;
   }
@@ -1480,6 +1610,7 @@ class PenTopStudioApp {
     const wanted = Boolean($('chkFtSaveVideo')?.checked);
     const busy = this.mediaRecorder?.state === 'recording';
     const take = this.beginTake({ video: wanted && !busy });
+    if (this.wantsSound()) this.recordTakeSound(take); // not awaited: the cameras never wait for the microphone
     if (wanted && busy) take.problems.push('video: stop Save Clip first');
     if (take.problems.length > 0) this.showToast(`NOT filming this take: ${take.problems.join('; ')}`, 12000);
     else if (this.stereoEnabled && !this.stereoCalibModel) this.showToast('3D is not calibrated: this line will be saved without a 3D path', 8000);
@@ -1747,7 +1878,21 @@ class PenTopStudioApp {
     this.showFtPrompt(this.ftPromptIdx + 1);
   }
 
+  /** Switch between the sentences and the letter sheet. Each keeps its own place. */
+  chooseFtSet(set) {
+    this.ftSet = set === 'letters' ? 'letters' : 'sentences';
+    $('ftLettersHelp')?.classList.toggle('hidden', this.ftSet !== 'letters');
+    this.showFtPrompt(localStorage.getItem(this.ftSet === 'letters' ? FT_LETTER_STORAGE_KEY : FT_PROMPT_STORAGE_KEY));
+  }
+
   showFtPrompt(idx) {
+    if (this.ftSet === 'letters') {
+      this.ftPromptIdx = (Number(idx) || 0) % LETTER_SHEET_ROWS.length;
+      localStorage.setItem(FT_LETTER_STORAGE_KEY, String(this.ftPromptIdx));
+      if ($('inpFtPrompt')) $('inpFtPrompt').value = LETTER_SHEET_ROWS[this.ftPromptIdx];
+      if ($('ftPromptIndex')) $('ftPromptIndex').textContent = `Letter row ${this.ftPromptIdx + 1} / ${LETTER_SHEET_ROWS.length}${LETTER_SHEET_TEST.has(this.ftPromptIdx) ? ' · Test' : ' · Train'}`;
+      return;
+    }
     this.ftPromptIdx = (Number(idx) || 0) % PERSONAL_FT_PROMPTS.length;
     localStorage.setItem(FT_PROMPT_STORAGE_KEY, String(this.ftPromptIdx));
     if ($('inpFtPrompt')) $('inpFtPrompt').value = PERSONAL_FT_PROMPTS[this.ftPromptIdx];
@@ -1759,6 +1904,7 @@ class PenTopStudioApp {
 
   toggleRecording() {
     if (this.kinematics.recording) {
+      if (this.take?.offTrack) this.showToast(`This line is doubtful: the two cameras disagreed by ${this.take.missMm.toFixed(1)} mm (good is under 1). Press Clear (C), click the pen top in both pictures, calibrate again and write the line again.`, 15000);
       this.stopSampleVideoCapture(false);
       this.finalizeCurrentStereoSegment();
       this.kinematics.stopRecording();
@@ -2656,6 +2802,8 @@ class PenTopStudioApp {
       }
 
       const deckIdx = PERSONAL_FT_PROMPTS.indexOf(text);
+      // A letter row stays one when its text was corrected; a sentence of the deck never becomes one
+      const letterIdx = LETTER_SHEET_ROWS.indexOf(text) >= 0 ? LETTER_SHEET_ROWS.indexOf(text) : this.ftSet === 'letters' && deckIdx < 0 ? this.ftPromptIdx : -1;
       const cam1Track = this.stream?.getVideoTracks?.()[0];
       const cam2Track = this.stereoStream?.getVideoTracks?.()[0];
       const captureMeta = {
@@ -2701,6 +2849,7 @@ class PenTopStudioApp {
           sampleId,
           text,
           // From the text itself: the field can be edited, for example to repeat an earlier line
+          ...(letterIdx >= 0 ? { set: 'letters', letterRow: letterIdx + 1, letterSplit: LETTER_SHEET_TEST.has(letterIdx) ? 'test' : 'train' } : {}),
           ...(deckIdx >= 0 ? { promptIndex: deckIdx + 1, promptSplit: isSealedFtPrompt(text) ? 'eval' : 'train' } : {}),
           lines,
           rawLines,
@@ -2720,11 +2869,14 @@ class PenTopStudioApp {
       });
       const data = await res.json();
       if (!res.ok || !data.ok) throw new Error(data?.error || 'Save failed');
+      const sounds = savedTakes.map((k) => k.sound).filter(Boolean), mute = sounds.find((k) => k.note || !k.clip);
+      if (sounds.length > 0) this.setStatus(mute ? `Saved, sound ${mute.clip ? 'incomplete' : 'missing'}: ${mute.note || 'nothing was recorded'}` : 'Saved with sound', 'ready');
       $('ftSavedCount').textContent = `${data.count} personal sample${data.count === 1 ? '' : 's'} saved (aim for 20–50)`;
       const clipNote = clips.cam1 && clips.cam2 ? ' + Cam 1/2 videos' : clips.cam1 ? ' + Cam 1 video' : ' WITHOUT video';
       this.showToast(`Saved sample #${data.count}${clipNote} ("${text}")`);
       // Advance prompt & clear sheet cleanly (clearPassage preserves ftPromptIdx!)
-      if (deckIdx < 0 || deckIdx === this.ftPromptIdx) this.advanceFtPrompt();
+      const shownIdx = this.ftSet === 'letters' ? letterIdx : deckIdx;
+      if (shownIdx < 0 || shownIdx === this.ftPromptIdx) this.advanceFtPrompt();
       else this.showFtPrompt(this.ftPromptIdx); // a repeated line: go back to where the deck was
       this.clearPassage();
     } catch (err) {
@@ -2834,6 +2986,27 @@ class PenTopStudioApp {
       .replace(/</g, '&lt;')
       .replace(/>/g, '&gt;')
       .replace(/"/g, '&quot;');
+  }
+
+  /** One line before recording: ready, or what is still wrong. Checked once a second; never blocks anything. */
+  updateReadyLine(nowMs) {
+    const el = $('stereoReadyLine');
+    if (!el || nowMs - (this.readyMs || 0) < 1000 || this.stereoCalib.capturing) return;
+    this.readyMs = nowMs;
+    const bad = [], hint = [], cams = [['MacBook', this.directHd, this.video, this.measuredFps, 24], ['iPhone', this.stereoTracker, this.stereoVideo, this.stereoMeasuredFps, 40]];
+    for (const [name, tracker, video, fps, minFps] of cams) {
+      if (!tracker.active) { bad.push(`${name}: click the pen top`); continue; }
+      if (tracker.lost) bad.push(`${name}: pen lost`);
+      if ((video?.videoWidth || 0) < 1280) bad.push(`${name}: picture is only ${video?.videoWidth || 0} px wide`);
+      if (fps && fps < minFps) bad.push(`${name}: only ${fps} frames a second`);
+      if (tracker.marks < 4 && !(tracker.end?.C >= 20)) bad.push(`${name}: the pen top can hardly be told from what is behind it (more light, or a plain bright background)`);
+      else if (tracker.marks < 12) hint.push(name);
+    }
+    if (!this.stereoCalibModel) bad.push('3D is not calibrated');
+    else if (this.calibrationDoubts?.(this.stereoCalibModel).length) bad.push('3D calibration is weak');
+    if (this.missWatch?.bad) bad.push('tracking is off');
+    const text = (bad.length ? `NOT READY: ${bad.join('; ')}.` : 'READY to record.') + (hint.length ? ` Tip: a strip of light tape around the pen, 1 cm below its top, holds the tracking better (${hint.join(' and ')}).` : '');
+    if (el.textContent !== text) el.textContent = text;
   }
 
   showToast(message, ms = 2800) {
@@ -2965,6 +3138,8 @@ class PenTopStudioApp {
     $('btnStopStereoCam')?.classList.add('hidden');
     $('btnUnlockStereo')?.classList.add('hidden');
     $('stereoBumpBanner')?.classList.add('hidden');
+    $('stereoSlipBanner')?.classList.add('hidden');
+    this.missWatch = null;
     if ($('telStereoLock')) $('telStereoLock').textContent = 'STANDBY';
     if ($('telStereoFps')) $('telStereoFps').textContent = '—';
     if ($('telStereoMiss')) $('telStereoMiss').textContent = '—';
@@ -3101,6 +3276,7 @@ class PenTopStudioApp {
             if (s3d) {
               this.lastStereoMissMm = s3d.valid && Number.isFinite(s3d.missMm) ? s3d.missMm : null;
               this.kinematics.ingestStereoSample(s3d);
+              this.watchTracking(s3d);
               if (this.kinematics.recording) {
                 this.updateActionButtons();
                 const nowP = performance.now();
@@ -3126,13 +3302,14 @@ class PenTopStudioApp {
 
         if (nowUi - this.stereoLastTelMs >= 120) {
           this.stereoLastTelMs = nowUi;
+          this.updateReadyLine(nowUi);
           if (!this.stereoCalibModel) this.updateStereoTelemetry(track2, null);
           if (this.stereoCalib.capturing) {
             const k1 = ['wave1', 'pivot1', 'horiz1', 'vert1'][this.stereoCalib.step];
             const k2 = ['wave2', 'pivot2', 'horiz2', 'vert2'][this.stereoCalib.step];
             const c1 = this.stereoCalib[k1].filter((s) => s.valid).length;
             const c2 = this.stereoCalib[k2].filter((s) => s.valid).length;
-            if ($('stereoCalibCount')) $('stereoCalibCount').textContent = `Cam1 ${c1} · Cam2 ${c2} pts`;
+            if ($('stereoCalibCount')) $('stereoCalibCount').textContent = this.stereoCalib.step === 0 ? this.waveProgress().text : `Cam1 ${c1} · Cam2 ${c2} pts`;
           }
         }
       }
@@ -3141,6 +3318,27 @@ class PenTopStudioApp {
     } finally {
       this.scheduleStereoFrame(token);
     }
+  }
+
+  /**
+   * Is the tracking still where it was when the 3D was calibrated? A camera that moved, or a tracker that slid 8 px along the pen,
+   * makes the two cameras' sight lines miss each other by more than 3 mm; in good sessions the median stays near 0.4 mm.
+   */
+  watchTracking(s3d) {
+    const w = (this.missWatch ??= { ms: [], bad: false });
+    if (s3d.valid && !s3d.fallback && Number.isFinite(s3d.missMm)) w.ms.push([s3d.t, s3d.missMm]);
+    while (w.ms.length && s3d.t - w.ms[0][0] > 1000) w.ms.shift();
+    if (w.ms.length < 20) return;
+    const med = w.ms.map((m) => m[1]).sort((a, b) => a - b)[w.ms.length >> 1];
+    const bad = w.bad ? med > 2 : med > 2.5;
+    if (this.take && this.kinematics.recording) {
+      this.take.missMm = Math.max(this.take.missMm ?? 0, med);
+      if (bad) this.take.offTrack = true;
+    }
+    if (bad === w.bad) return;
+    w.bad = bad;
+    $('stereoSlipBanner')?.classList.toggle('hidden', !bad);
+    if (this.kinematics.recording) this.setStatus(bad ? 'STOP: tracking is off' : 'Recording 3D', 'recording');
   }
 
   updateStereoTelemetry(track2, s3d) {
@@ -3163,7 +3361,7 @@ class PenTopStudioApp {
       elMiss.className = s3d.missMm <= 2.0 ? 'tel-val ok' : s3d.missMm <= 3.5 ? 'tel-val active' : 'tel-val warn';
       elZ.textContent = s3d.zValid ? `${s3d.zMm.toFixed(1)} mm` : '1-CAM';
       elZ.className = s3d.zValid ? (s3d.penDown ? 'tel-val ok' : 'tel-val active') : 'tel-val warn';
-      $('stereoBumpBanner')?.classList.toggle('hidden', !s3d.bumpWarning);
+      $('stereoBumpBanner')?.classList.toggle('hidden', !s3d.bumpWarning || Boolean(this.missWatch?.bad)); // one banner at a time
     }
   }
 
@@ -3299,6 +3497,7 @@ class PenTopStudioApp {
     $('stereoCalibBox')?.classList.remove('hidden');
     $('stereoBumpBanner')?.classList.add('hidden');
     this.updateStereoWizardUI();
+    if (this.wantsSound()) this.openMic(); // so that the browser asks for the microphone now, not during the first line
   }
 
   cancelStereoCalibWizard() {
@@ -3313,12 +3512,25 @@ class PenTopStudioApp {
     this.stereoReconstructor.setCalibration(null);
     $('btnStereoCalibReset')?.classList.add('hidden');
     $('stereoBumpBanner')?.classList.add('hidden');
+    $('stereoSlipBanner')?.classList.add('hidden');
+    this.missWatch = null;
     const badge = $('stereoCalibBadge');
     if (badge) {
       badge.textContent = 'Uncalibrated';
       badge.className = 'meta-badge stereo-badge';
     }
     this.showToast('Stereo 3D calibration cleared');
+  }
+
+  /**
+   * Steps 2-4: both trackers must still sit where they sat in the wave, or the wave has to be done again.
+   * In 30 ray-traced sessions every one up to 5.2 px gave a good line, every one from 7.3 px a bad one.
+   */
+  checkStillLocked(stream1, stream2) {
+    const px = this.stereoCalibrator.checkAgreementPx(stream1, stream2);
+    if (px === null || px < 6) return;
+    this.stereoCalib.step = 0;
+    throw new Error(`the cameras disagree by ${px.toFixed(0)} px since the wave (good is under 5): the tracking slid along the pen, or a camera moved. Click the pen top again in both pictures and start again with the wave.`);
   }
 
   /** Keep the raw streams and the film of the calibration step that just ended, so that it can be solved again later. */
@@ -3341,8 +3553,8 @@ class PenTopStudioApp {
   updateStereoWizardUI() {
     const STEPS = [
       {
-        label: 'Step 1/4 · 3D Pen Wave (6s)',
-        prompt: 'Wave the locked pen cap in a ~20 cm 3D figure-8 strictly ABOVE both red lines (left/right, up/down, forward/back).',
+        label: 'Step 1/4 · 3D Pen Wave (10s)',
+        prompt: 'Wave the locked pen cap for 10 seconds in a big ~20 cm figure-8 strictly ABOVE both red lines: left/right, up/down AND toward/away from the MacBook. Brisk, but without losing the lock.',
       },
       {
         label: 'Step 2/4 · Nib-Pinned Pivot (2s)',
@@ -3370,6 +3582,29 @@ class PenTopStudioApp {
     }
   }
 
+  /** How long the wave is and how much of the space it has covered so far. The iPhone looks from the side, so its left-right is near-far. */
+  waveProgress() {
+    const { wave1, wave2 } = this.stereoCalib;
+    const range = (arr, k) => {
+      const v = arr.filter((s) => s.valid).map((s) => s[k]).sort((a, b) => a - b);
+      return v.length < 10 ? 0 : v[Math.floor(v.length * 0.97)] - v[Math.floor(v.length * 0.03)];
+    };
+    const w1 = (this.video?.videoWidth || 1280) / 1280, w2 = (this.stereoVideo?.videoWidth || 1280) / 1280;
+    const sec = wave1.length > 1 ? (wave1[wave1.length - 1].t - wave1[0].t) / 1000 : 0;
+    const parts = [['left-right', range(wave1, 'x') / w1, 230], ['up-down', range(wave1, 'y') / w1, 130], ['near-far', range(wave2, 'x') / w2, 230]];
+    const lost = Math.max(...[wave1, wave2].map((a) => (a.length ? a.filter((s) => !s.valid).length / a.length : 0)));
+    const missing = [...(sec < 10 ? [`${Math.ceil(10 - sec)} s more`] : []), ...parts.filter(([, px, need]) => px < need).map(([name]) => `more ${name}`), ...(lost > 0.15 ? ['pen lost too often: slower'] : [])];
+    return { ok: missing.length === 0, missing, text: missing.length ? `Keep waving: ${missing.join(', ')}` : 'Enough: press Finish' };
+  }
+
+  /** The finished calibration in plain words: null when good, else what is weak about it. */
+  calibrationDoubts(m) {
+    return [
+      (m.azimuthDeg < 35 || m.azimuthDeg > 110) && `the cameras are ${m.azimuthDeg.toFixed(0)}° apart: move the iPhone to 60-75°`,
+      m.sigmaZMm > 0.8 && `the two lines are not flat (${m.sigmaZMm.toFixed(1)} mm): keep the tip on the paper`,
+    ].filter(Boolean);
+  }
+
   advanceStereoCalibStep() {
     const sc = this.stereoCalib;
     if (!sc.active) return;
@@ -3385,6 +3620,14 @@ class PenTopStudioApp {
       return;
     }
 
+    if (sc.step === 0 && !sc.askedForMore) {
+      const wave = this.waveProgress();
+      if (!wave.ok) {
+        sc.askedForMore = true; // a second press finishes anyway
+        return this.showToast(`Keep waving: ${wave.missing.join(', ')}. (Press Finish again to stop here.)`, 5000);
+      }
+    }
+    sc.askedForMore = false;
     sc.capturing = false;
     const stepNo = sc.step;
     let result = 'ok';
@@ -3395,6 +3638,7 @@ class PenTopStudioApp {
         sc.step = 1;
         this.updateStereoWizardUI();
       } else if (sc.step === 1) {
+        this.checkStillLocked(sc.pivot1, sc.pivot2);
         const penMm = Math.max(90, Math.min(200, Number($('inpStereoPenMm')?.value) || 140));
         const ps = this.stereoCalibrator.solvePenLengthFromPivot(sc.pivot1, sc.pivot2, penMm);
         this.showToast(`Step 2 OK · Pivot RMS ${ps.pivotRmsMm.toFixed(2)} mm · Swirl ${ps.swingStdDeg.toFixed(0)}°`);
@@ -3404,14 +3648,18 @@ class PenTopStudioApp {
         if (sc.horiz1.filter((s) => s.valid).length < 10 || sc.horiz2.filter((s) => s.valid).length < 10) {
           throw new Error('Too few frames on horizontal stroke — draw slowly Left → Right while locked.');
         }
+        this.checkStillLocked(sc.horiz1, sc.horiz2);
         sc.step = 3;
         this.updateStereoWizardUI();
       } else {
+        this.checkStillLocked(sc.vert1, sc.vert2);
         const plane = this.stereoCalibrator.solvePaperPlaneFromL(sc.horiz1, sc.horiz2, sc.vert1, sc.vert2);
         const model = this.stereoCalibrator.getCalibrationModel();
         this.stereoCalibModel = model;
         this.calibRecord = this.calibPending;
         this.stereoReconstructor.setCalibration(model);
+        this.missWatch = null;
+        $('stereoSlipBanner')?.classList.add('hidden');
         sc.active = false;
         $('stereoCalibBox')?.classList.add('hidden');
         $('btnStereoCalibReset')?.classList.remove('hidden');
@@ -3422,11 +3670,16 @@ class PenTopStudioApp {
           badge.textContent = `3D Locked · ${model.azimuthDeg.toFixed(0)}° · ±${plane.sigmaZMm.toFixed(2)} mm · Δt ${model.dt0Ms.toFixed(0)} ms`;
           badge.className = 'meta-badge stereo-badge ok';
         }
-        this.showToast(`Stereo 3D Locked! Press Record (R) and write flat on your desk.`);
+        const doubts = this.calibrationDoubts(model);
+        if (doubts.length > 0 && badge) {
+          badge.textContent = '3D weak: calibrate again';
+          badge.className = 'meta-badge stereo-badge';
+        }
+        this.showToast(doubts.length > 0 ? `3D calibration is WEAK: ${doubts.join('; ')}. Better calibrate again before you record.` : 'Stereo 3D Locked: calibration is good. Press Record (R) and write flat on your desk.', doubts.length > 0 ? 15000 : 5000);
       }
     } catch (err) {
       result = err.message;
-      this.showToast(`Step ${sc.step + 1} retry: ${err.message}`, 8000);
+      this.showToast(`Step ${stepNo + 1} failed: ${err.message}`, 12000);
       this.updateStereoWizardUI();
     }
     this.keepCalibStep(result, stepNo);

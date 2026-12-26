@@ -51,9 +51,34 @@ def hand_path(x, y, down, h, mode, U):
     return _smooth_1d(xa.astype(np.float32), 3.0), _smooth_1d(ya.astype(np.float32), 3.0)
 
 
-def simulate_tracker(draw, rng, phi_deg=None, clean=False, angle_loss=None, noise=True, off=(), hand=None):
+def _retime(step, down, q, o):
+    """Slower writing, uneven speed, short stops where the pen lands or lifts."""
+    s = step * o.get("slow", 1.0)
+    if o.get("uneven"):
+        w = np.asarray(_smooth_1d(q.normal(0, 1, len(s)).astype(np.float32), 8.0), float)
+        g = np.exp(o["uneven"] * w / max(1e-6, w.std())); s = s * g * s.sum() / float((s * g).sum())
+    if o.get("dwell"):
+        k = np.nonzero(np.diff((down > 0.5).astype(int)))[0] + 1; s = s.copy(); s[k] += q.exponential(o["dwell"], len(k))
+    return s
+
+
+def _drift(q, n, dur, o):
+    """Slow tracker errors: (n, 3) px across, px along the barrel, degrees. drift = (sd across, sd along, sd degrees, seconds)."""
+    *sds, tau = o["drift"]
+    a, out = math.exp(-1 / max(1.0, tau * n / max(1e-3, dur))), np.empty((n, 3))
+    e, v = q.normal(0, 1, (n, 3)) * math.sqrt(1 - a * a), q.normal(0, 1, 3)
+    for i in range(n):
+        v = a * v + e[i]; out[i] = v
+    return out * np.array(sds)
+
+
+def simulate_tracker(draw, rng, phi_deg=None, clean=False, angle_loss=None, noise=True, off=(), hand=None, opt=None):
     """clean=True: fixed mid-range pose and no augmentation (for evaluation). off: effects to switch off
-    for ablation, from {"perspective", "shutter", "blur"}; the random stream is unchanged. Returns (samples, config, truth)."""
+    for ablation, from {"perspective", "shutter", "blur"}; the random stream is unchanged. opt: {} or None = as before;
+    slow, dwell, uneven, lean, drift widen the timing and tracker errors, motion = options of hand_motion.py.
+    Returns (samples, config, truth)."""
+    opt = opt or {}
+    q = np.random.default_rng(int(rng.bit_generator.state["state"]["state"] % (2 ** 32))) if opt else None   # own stream
     nib = strokes_to_3d_nib_trajectory(np.asarray(draw, np.float32), rng, augment=False)
     if nib is None:
         return None
@@ -74,6 +99,7 @@ def simulate_tracker(draw, rng, phi_deg=None, clean=False, angle_loss=None, nois
         sp = word_spans(x, down, h)
         for (_, b), (c, _) in zip(sp[:-1], sp[1:]):
             step[b:c] *= U(0.10, 0.30) / step[b:c].sum()
+    if opt: step = _retime(step, down, q, opt)
     t = np.cumsum(step) - step[0]
 
     # The hand carries the pen, the fingers turn it. rho = distance nib to still point / pen length. Measured 0.23-0.66
@@ -86,10 +112,16 @@ def simulate_tracker(draw, rng, phi_deg=None, clean=False, angle_loss=None, nois
         ry = rx * U(0.7, 1.4)
     xa, ya = hand_path(x, y, down, h, hand, U)
     lx, ly = (0.15 if clean else U(-0.32, 0.38)), U(0.30, 0.70)
+    if 'lean' in opt: ly = min(ly * opt['lean'], 0.88)
     lz = math.sqrt(max(0.15, 1 - lx * lx - ly * ly))
     v = np.stack([lx - (x - xa) / (rx * L), ly - (y - ya) / (ry * L), np.full(len(x), lz)], 1)
     v /= np.linalg.norm(v, axis=1, keepdims=True)
     N = np.stack([x, y, z], 1)
+    if "motion" in opt:
+        from hand_motion import hand_motion
+        M = hand_motion(draw, q, opt["motion"])
+        if M is None: return None
+        t, N, v, down, h, L = (M[k] for k in ("t", "N", "v", "down", "h", "L")); x, y, z = N.T
 
     if phi_deg is None:
         phi_deg = 45.0 if clean else (U(22, 68) if rng.random() < 0.6 else -U(12, 40))
@@ -129,7 +161,11 @@ def simulate_tracker(draw, rng, phi_deg=None, clean=False, angle_loss=None, nois
         T = T + rng.normal(0, 1, T.shape) * np.array([U(0.15, 0.9), U(0.1, 0.6)]) / 1280
         slow = np.stack([_smooth_1d(rng.normal(0, 1, n).astype(np.float32), 6.0) for _ in range(3)], 1) * 4.6
         T = T + slow[:, :2] * U(0.0, 1.2) / 1280
-    ang = np.arctan2(D[:, 0], D[:, 1]) + ((rng.normal(0, math.radians(U(0.1, 0.6)), n) + slow[:, 2] * math.radians(U(0.0, 0.4)) + math.radians(U(-8, 8))) if noise else 0.0)
+    dang = 0.0
+    if "drift" in opt:
+        e = _drift(q, n, t[-1], opt); w = D / np.maximum(1e-9, np.linalg.norm(D, axis=1, keepdims=True))
+        T = T + (np.stack([-w[:, 1], w[:, 0]], 1) * e[:, :1] + w * e[:, 1:2]) / 1280; dang = np.radians(e[:, 2])
+    ang = dang + np.arctan2(D[:, 0], D[:, 1]) + ((rng.normal(0, math.radians(U(0.1, 0.6)), n) + slow[:, 2] * math.radians(U(0.0, 0.4)) + math.radians(U(-8, 8))) if noise else 0.0)
 
     # Barrel-angle loss: the published tracker loses over 90% on real clips, the replacement 0-4%. Train for both.
     if angle_loss is None:

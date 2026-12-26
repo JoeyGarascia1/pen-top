@@ -137,8 +137,12 @@
           </div>
 
           <div id="stereoBumpBanner" class="stereo-alert hidden" role="alert">
-            <span>Camera moved or Center Stage active (high epipolar residual) — Re-calibrate (12s).</span>
+            <span>Camera moved or Center Stage active (high epipolar residual) — Re-calibrate (16s).</span>
             <button id="btnStereoRecalibQuick" class="btn btn-secondary btn-sm" type="button">Re-calibrate</button>
+          </div>
+
+          <div id="stereoSlipBanner" class="stereo-alert hidden" role="alert">
+            <span><strong>Stop: the tracking is off.</strong> The two cameras no longer agree: it slid along the pen, or a camera moved. Click the pen top in both pictures, then calibrate again.</span>
           </div>
 
           <div class="stereo-tel-grid">
@@ -160,20 +164,22 @@
             </div>
           </div>
 
+          <p id="stereoReadyLine" class="field-help" role="status"></p>
+
           <div class="sub-panel-row stereo-calib-controls">
             <label class="stereo-pen-len" for="inpStereoPenMm">
               <span>Pen mm</span>
               <input id="inpStereoPenMm" class="input mono" type="number" min="90" max="200" step="1" value="140" />
             </label>
             <div class="btn-row">
-              <button id="btnStereoCalibStart" class="btn btn-primary btn-sm" type="button">Calibrate 3D (12s)</button>
+              <button id="btnStereoCalibStart" class="btn btn-primary btn-sm" type="button">Calibrate 3D (16s)</button>
               <button id="btnStereoCalibReset" class="btn btn-secondary btn-sm hidden" type="button">Reset 3D</button>
             </div>
           </div>
 
           <div id="stereoCalibBox" class="stereo-wizard hidden">
             <div class="stereo-wizard-head">
-              <span id="stereoCalibStepLabel" class="sub-label">Step 1/4 · 3D Pen Wave (6s)</span>
+              <span id="stereoCalibStepLabel" class="sub-label">Step 1/4 · 3D Pen Wave (10s)</span>
               <span id="stereoCalibCount" class="status-mono">0 / 0 pts</span>
             </div>
             <p id="stereoCalibPrompt" class="field-help">
@@ -541,7 +547,7 @@ NEVER THE PAPER</textarea>
         <div class="drawer-group">
           <h3>Local Neural CTC (ONNX)</h3>
           <p class="drawer-desc">
-            Runs custom continuous-ink neural networks locally in a Web Worker with a scrubbed 35.1k-word + char 5-gram entropy-gated beam search — automatically switching between 19-ch single-camera (<code>PenTop v4</code>, 4.94M) and 18-ch dual-camera 3D (<code>PenTop v5-Stereo</code>, 6.14M SC-CTC + RoPE).
+            Runs custom continuous-ink neural networks locally in a Web Worker with a scrubbed 35.1k-word + char 5-gram entropy-gated beam search — automatically switching between 19-ch single-camera (<code>PenTop v4r</code>, 4.94M) and 18-ch dual-camera 3D (<code>PenTop v6-Stereo</code>, 6.14M SC-CTC + RoPE, retrained on realistic hand motion).
           </p>
           <label class="toggle-control">
             <input id="chkUseNeuralCtc" type="checkbox" checked />
@@ -561,6 +567,16 @@ NEVER THE PAPER</textarea>
           <p class="drawer-desc">
             Record 20–50 real sentences (single-cam or <strong>3D Dual-Cam ON</strong>) to adapt the neural model directly to your exact hand grip and camera setup.
           </p>
+          <div class="field">
+            <label for="selFtSet">What to write</label>
+            <select id="selFtSet" class="select">
+              <option value="sentences" selected>Sentences (50)</option>
+              <option value="letters">Letter sheet (25 rows)</option>
+            </select>
+          </div>
+          <p id="ftLettersHelp" class="field-help hidden">
+            Write each row on one line, left to right, with a clear gap between the letters. A mistake: correct the text below to what you really wrote. Letter rows are saved apart and are not used for line tuning.
+          </p>
           <div class="sub-panel">
             <span id="ftPromptIndex" class="meta-caption">Prompt 1 / 50 · Train</span>
             <input id="inpFtPrompt" class="input mono" type="text" value="we should meet at the coffee shop" />
@@ -568,6 +584,11 @@ NEVER THE PAPER</textarea>
               <input id="chkFtSaveVideo" type="checkbox" checked />
               <span class="toggle-track" aria-hidden="true"></span>
               <span>Save paired Cam 1 + Cam 2 video clips with each sample</span>
+            </label>
+            <label class="toggle-control">
+              <input id="chkFtSaveSound" type="checkbox" checked />
+              <span class="toggle-track" aria-hidden="true"></span>
+              <span>Record sound with the videos (the scratch of the pen, and anything said nearby; stays on this Mac)</span>
             </label>
             <div class="sub-panel-row">
               <button id="btnFtSaveSample" class="btn btn-primary btn-sm" type="button">Save Sample</button>

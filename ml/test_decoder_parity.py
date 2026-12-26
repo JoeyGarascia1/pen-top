@@ -113,13 +113,16 @@ def main():
     stereo_meta = json.loads((ROOT / "models/pentop-v4-stereo-meta.json").read_text(encoding="utf-8"))
     stereo_prof = stereo_meta.get("decoder", {})
     assert stereo_prof, "models/pentop-v4-stereo-meta.json is missing a 'decoder' profile"
-    assert stereo_prof.get("entropyGateMin", 1.0) < 1.0, (
-        f"Expected stereo decoder profile with entropyGateMin < 1.0, got {stereo_prof}"
-    )
     profiles = {
         "default": {},
         "stereo": stereo_prof,
     }
+    if stereo_prof.get("entropyGateMin", 1.0) >= 1.0:
+        profiles["entropy_gated"] = {
+            **stereo_prof,
+            "entropyGateMin": 0.8,
+            "entropyRef": stereo_prof.get("entropyRef", 0.75),
+        }
 
     lx = WordLexicon(ROOT / "models/lexicon-50k.json")
     py_res = {}

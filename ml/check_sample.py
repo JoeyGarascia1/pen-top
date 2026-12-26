@@ -95,6 +95,11 @@ def check(path, brief=False):
     n = len(text.replace(" ", ""))
     say("OK" if n else "BAD", f'text: "{text}" (prompt {S.get("promptIndex", "own text")}, {S.get("promptSplit", "no split given")})')
 
+    # --- did the two cameras still agree while this was written? (the red "tracking is off" alarm)
+    for i, k in enumerate(meta.get("takes") or [], 1):
+        if k.get("offTrack"):
+            say("BAD", f"take {i}: the tracking slipped, the cameras disagreed by {k.get('worstMissMm', float('nan')):.1f} mm (good is under 1.5). Record this line again; tuning leaves it out")
+
     # --- the line itself
     lines = S.get("lines") or []
     pts = [p for ln in lines for p in ln if not p.get("gap")]

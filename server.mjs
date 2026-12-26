@@ -481,6 +481,7 @@ const server = http.createServer(async (req, res) => {
           text,
           ...(Number.isInteger(body.promptIndex) ? { promptIndex: body.promptIndex } : {}),
           ...(body.promptSplit === 'train' || body.promptSplit === 'eval' ? { promptSplit: body.promptSplit } : {}),
+          ...(body.set === 'letters' ? { set: 'letters', letterRow: Number(body.letterRow) || null, letterSplit: body.letterSplit === 'test' ? 'test' : 'train' } : {}),
           lines,
           ...(Array.isArray(body.rawLines) ? { rawLines: body.rawLines } : {}),
           ...(Array.isArray(body.stereoRawLines) ? { stereoRawLines: body.stereoRawLines } : {}),

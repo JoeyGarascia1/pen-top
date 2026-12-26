@@ -27,6 +27,7 @@ import argparse
 import copy
 import json
 import math
+import os
 import pickle
 import shutil
 import subprocess
@@ -61,10 +62,21 @@ import sim_stereo_v5
 import evalkit
 from beam_search import WordLexicon, ctc_prefix_beam_search, compute_cer_wer, levenshtein
 
-try:                                              # training physics with the timing, hand and drift measured on real writing
+def _v4_steps():
+    """Input length of the one-camera model that is installed (its metadata says so)."""
+    try:
+        return int(json.loads((Path(__file__).resolve().parent.parent / "models" / "pentop-ctc-meta.json").read_text())["maxSteps"])
+    except (OSError, KeyError, ValueError):
+        return 448
+
+
+V4_STEPS = _v4_steps()
+os.environ.setdefault("PENTOP_V4_STEPS", str(V4_STEPS))
+try:                                              # training physics with slower writing, tracker drift and real hand motion
     import sim_stereo_v6 as REPLAY_STEREO
     import plug_v4r as REPLAY_MONO
-except ImportError:
+except ImportError as err:
+    print(f"WARNING: {err}. General lines are simulated with the OLD hand motion, so the tuned model will be worse.", flush=True)
     REPLAY_STEREO, REPLAY_MONO = sim_stereo_v5, plug_v4
 
 ROOT = Path(__file__).resolve().parent
@@ -363,18 +375,49 @@ def _raw_to_lever0_page(raw_pts, mirror_x=True, invert_y=False, y_gain=1.41, asp
     return xy, t_sec, sh, pd
 
 
-def load_personal_stereo_lines():
+def is_letter_sheet(obj):
+    """Rows of single letters from the letter sheet. They are not sentences: normal tuning and the held-out score leave them out."""
+    if str(obj.get("set") or "") == "letters":
+        return True
+    words = normalize_target_text(str(obj.get("text", ""))).split()      # also without the marker (older server, hand-made file)
+    return len(words) >= 5 and sum(len(w) == 1 for w in words) >= 0.8 * len(words)
+
+
+def slipped(obj):
+    """The app marks a take when the two cameras stopped agreeing. Its path is wrong, so tuning on it teaches errors."""
+    return any(bool(k.get("offTrack")) for k in (obj.get("captureMeta") or {}).get("takes") or [])
+
+
+def sample_day(obj, fname: str) -> str:
+    saved = str(obj.get("savedAt") or "")
+    if len(saved) >= 10 and saved[4:5] == "-" and saved[7:8] == "-":
+        return saved[:10]
+    import re as _re
+    m = _re.search(r"(\d{4}-\d{2}-\d{2})", str(fname))
+    return m.group(1) if m else "unknown"
+
+
+def sample_session(obj, fname: str) -> str:
+    if obj.get("session") or obj.get("sessionId"):
+        return str(obj.get("session") or obj.get("sessionId"))
+    cal_id = ((obj.get("captureMeta") or {}).get("calibration") or {}).get("id")
+    return str(cal_id) if cal_id else sample_day(obj, fname)
+
+
+def load_personal_stereo_lines(src_dir: Path = PERSONAL_DIR, meta_out: dict | None = None):
     """Load recorded dual-camera Stereo 3D metric lines:
     (xy_mm, z_mm, z_valid, t_sec, d_page_or_None, miss_mm_or_None, z_thresh, norm_text, fname).
     """
-    if not PERSONAL_DIR.exists():
+    if not src_dir.exists():
         return []
     out = []
-    for f in sorted(PERSONAL_DIR.glob("*.json")):
+    for f in sorted(src_dir.glob("*.json")):
         try:
             obj = json.loads(f.read_text(encoding="utf-8"))
-            if obj.get("source") != "stereo-3d":
+            if obj.get("source") != "stereo-3d" or is_letter_sheet(obj) or slipped(obj):
                 continue
+            if meta_out is not None:
+                meta_out[f.name] = {"day": sample_day(obj, f.name), "session": sample_session(obj, f.name), "holdout": bool(obj.get("holdout") or obj.get("split") == "holdout")}
             text_lines = [ln.strip() for ln in str(obj.get("text", "")).splitlines() if ln.strip()]
             rec_lines = obj.get("lines") or []
             if not text_lines or not rec_lines:
@@ -422,14 +465,18 @@ def load_personal_stereo_lines():
     return out
 
 
-def load_personal_lines(prefer_raw_lever0: bool = False):
+def load_personal_lines(prefer_raw_lever0: bool = False, src_dir: Path = PERSONAL_DIR, meta_out: dict | None = None):
     """Load monocular recorded (xy, t_sec, shaft_u, pd, norm_text, fname, y_gain, flat) line samples."""
-    if not PERSONAL_DIR.exists():
+    if not src_dir.exists():
         return []
     out = []
-    for f in sorted(PERSONAL_DIR.glob("*.json")):
+    for f in sorted(src_dir.glob("*.json")):
         try:
             obj = json.loads(f.read_text(encoding="utf-8"))
+            if is_letter_sheet(obj) or slipped(obj):
+                continue
+            if meta_out is not None:
+                meta_out[f.name] = {"day": sample_day(obj, f.name), "session": sample_session(obj, f.name), "holdout": bool(obj.get("holdout") or obj.get("split") == "holdout")}
             text_lines = [ln.strip() for ln in str(obj.get("text", "")).splitlines() if ln.strip()]
             two_cam = obj.get("source") == "stereo-3d"
             if two_cam and not prefer_raw_lever0:
@@ -486,15 +533,27 @@ def saved_eval_texts():
             obj = json.loads(f.read_text(encoding="utf-8"))
         except ValueError:
             continue
-        if obj.get("promptSplit") == "eval":
+        if obj.get("promptSplit") == "eval" and not is_letter_sheet(obj):
             out.add(normalize_target_text(str(obj.get("text", ""))))
     return out
 
 
-def chance_better(before, after, draws=4000):
-    """Share of line resamples in which the tuned model makes fewer character errors on the same held-out lines."""
+def chance_better(before, after, sessions=None, draws=4000):
+    """Share of resamples (session-grouped cluster bootstrap when >= 3 sessions, else line-level)
+    in which the tuned model makes fewer character errors on the same held-out lines."""
     b, a = np.asarray(before, float), np.asarray(after, float)
-    pick = np.random.default_rng(0).integers(len(b), size=(draws, len(b)))
+    rng = np.random.default_rng(0)
+    if sessions is not None and len(sessions) == len(b):
+        by_s = {}
+        for idx, s in enumerate(sessions):
+            by_s.setdefault(s, []).append(idx)
+        groups = list(by_s.values())
+        if len(groups) >= 3:
+            g_diff = np.array([(a[g] - b[g]).sum() for g in groups], dtype=float)
+            pick = rng.integers(len(g_diff), size=(draws, len(g_diff)))
+            d = g_diff[pick].sum(1)
+            return float((d < 0).mean() + 0.5 * (d == 0).mean())
+    pick = rng.integers(len(b), size=(draws, len(b)))
     d = (a - b)[pick].sum(1)
     return float((d < 0).mean() + 0.5 * (d == 0).mean())
 
@@ -671,7 +730,7 @@ class PersonalFineTuneDataset(Dataset):
                 shaft_u = (shaft_u / np.maximum(1e-6, np.linalg.norm(shaft_u, axis=1, keepdims=True))).astype(np.float32)
             xy += rng.normal(0.0, H * float(rng.uniform(0.0, 0.02)), size=xy.shape).astype(np.float32)
             if self.in_features >= 19:
-                feats = extract_v4(xy, t_sec, shaft_u, y_gain=y_gain, max_steps=448, flat=flat)
+                feats = extract_v4(xy, t_sec, shaft_u, y_gain=y_gain, max_steps=V4_STEPS, flat=flat)
             elif self.in_features >= 11:
                 feats, _ = extract_11ch_features(xy, t_sec, shaft_u, pen_down, step_ratio=0.19, max_steps=288)
             else:
@@ -763,16 +822,26 @@ def main():
     parser.add_argument("--base-ckpt", type=str, default="")
     parser.add_argument("--stereo", action="store_true", help="fine-tune the Dual-Camera Stereo 3D model (12-ch or 18-ch)")
     parser.add_argument("--mono", action="store_true", help="force monocular 19-ch model fine-tuning")
-    parser.add_argument("--refit-all", action="store_true", help="train on ALL personal clips (use only after validating on 40/10 split)")
+    parser.add_argument("--refit-all", action="store_true", help="train on ALL non-holdout personal clips (never trains on --holdout-day / --holdout-dir)")
+    parser.add_argument("--holdout-day", type=str, default="", help="second-day test set YYYY-MM-DD (or 'latest') strictly excluded from training even under --refit-all")
+    parser.add_argument("--holdout-dir", type=str, default="", help="optional directory of cross-day test samples never trained on (also auto-reads ml/data/personal_eval/ if present)")
     parser.add_argument("--force", action="store_true", help="install the model even if the acceptance gates did not pass")
     args = parser.parse_args()
 
-    stereo_items = load_personal_stereo_lines()
+    file_meta = {}
+    stereo_items = load_personal_stereo_lines(PERSONAL_DIR, file_meta)
     default_stereo_ckpt = next(
         (p for p in [CKPT_DIR / "pentop_v5_stereo_best.pt", CKPT_DIR / "pentop_v4_stereo_best.pt"] if p.exists()),
         CKPT_DIR / "pentop_v4_stereo_best.pt",
     )
     use_stereo = args.stereo or (not args.mono and len(stereo_items) >= 5 and default_stereo_ckpt.exists())
+
+    sheets = sum(is_letter_sheet(json.loads(f.read_text(encoding="utf-8"))) for f in PERSONAL_DIR.glob("*.json")) if PERSONAL_DIR.exists() else 0
+    if sheets:
+        print(f"Left out {sheets} letter-sheet recordings: they are not used for tuning or for the held-out score.")
+    off = sum(slipped(json.loads(f.read_text(encoding="utf-8"))) for f in PERSONAL_DIR.glob("*.json")) if PERSONAL_DIR.exists() else 0
+    if off:
+        print(f"Left out {off} recordings in which the tracking slipped (the two cameras disagreed). Record those lines again.")
 
     if use_stereo:
         base_path = Path(args.base_ckpt) if args.base_ckpt else default_stereo_ckpt
@@ -791,7 +860,7 @@ def main():
             print(f"Found only {len(items)} Stereo 3D personal samples in {PERSONAL_DIR}.")
             print("Record 20-50 dual-camera sentences in PenTop (3D Dual-Cam ON -> Personal Fine-Tuning Deck) first!")
             sys.exit(1)
-        text_idx = 7
+        text_idx, fname_idx = 7, 8
     else:
         base_path = Path(args.base_ckpt) if args.base_ckpt else next(
             (p for p in [
@@ -808,13 +877,42 @@ def main():
         in_features = int(cfg["in_features"] if isinstance(cfg, dict) else cfg.in_features) if is_v4 else int(ckpt.get("in_features", IN_FEATURES))
         hidden = int(cfg["hidden"] if isinstance(cfg, dict) else cfg.hidden) if is_v4 else int(ckpt.get("hidden", 224))
         num_blocks = int(cfg["blocks"] if isinstance(cfg, dict) else cfg.blocks) if is_v4 else int(ckpt.get("num_blocks", 10))
-        max_steps = 448 if is_v4 else 288
-        items = load_personal_lines(prefer_raw_lever0=is_v4)
+        max_steps = V4_STEPS if is_v4 else 288
+        items = load_personal_lines(prefer_raw_lever0=is_v4, src_dir=PERSONAL_DIR, meta_out=file_meta)
         if len(items) < 5:
             print(f"Found only {len(items)} personal samples in {PERSONAL_DIR}.")
             print("Record at least 10-50 real sentences in PenTop (Settings -> Decoding -> Personal Fine-Tuning Deck) first!")
             sys.exit(1)
-        text_idx = 4
+        text_idx, fname_idx = 4, 5
+
+    # Item 4: Strict second-day / external holdout set — NEVER trained on, even with --refit-all or --folds!
+    all_days = sorted({file_meta.get(it[fname_idx], {}).get("day", "unknown") for it in items} - {"unknown"})
+    holdout_day = ""
+    if args.holdout_day:
+        holdout_day = all_days[-1] if (args.holdout_day.lower() == "latest" and len(all_days) >= 2) else args.holdout_day
+    elif len(all_days) >= 2:
+        print(f"Note: found recordings across {len(all_days)} days ({', '.join(all_days)}). Pass --holdout-day latest to keep {all_days[-1]} as a strict cross-day test set.")
+
+    cross_day_items = []
+    kept_items = []
+    for it in items:
+        m = file_meta.get(it[fname_idx], {})
+        if m.get("holdout") or (holdout_day and m.get("day") == holdout_day):
+            cross_day_items.append(it)
+        else:
+            kept_items.append(it)
+    items = kept_items
+
+    ext_dir = Path(args.holdout_dir) if args.holdout_dir else (ROOT / "data" / "personal_eval")
+    if ext_dir.exists() and ext_dir.resolve() != PERSONAL_DIR.resolve():
+        ext_loaded = (
+            load_personal_stereo_lines(ext_dir, file_meta)
+            if use_stereo
+            else load_personal_lines(prefer_raw_lever0=is_v4, src_dir=ext_dir, meta_out=file_meta)
+        )
+        cross_day_items.extend(ext_loaded)
+    if cross_day_items:
+        print(f"Strict cross-day holdout: {len(cross_day_items)} lines (NEVER trained on, even with --refit-all / --folds).")
 
     # Split personal clips: prefer our 10 dedicated sealed eval prompts if present; else 20% unique prompt holdout
     if args.refit_all:
@@ -880,20 +978,20 @@ def main():
     dec_opts = (json.loads(meta_p.read_text()).get("decoder") or {}) if meta_p.exists() else {}
 
     @torch.no_grad()
-    def eval_personal(eval_net, lines=None, per_line=None):
+    def eval_personal(eval_net, lines=None, per_line=None, per_sess=None):
         eval_net.eval()
-        refs, hyps, bhyps = [], [], []
+        refs, hyps, bhyps, scored_sess = [], [], [], []
         for it in (val_items if lines is None else lines):
             if use_stereo:
-                xy, z, zv, t_sec, dp, mm, z_thresh, text, _ = it
+                xy, z, zv, t_sec, dp, mm, z_thresh, text, fname = it
                 if in_features >= F_STEREO_V5:
                     feats = extract_stereo_18ch(xy, z, t_sec, d_page=dp, miss_mm=mm, z_valid=zv, z_thresh_mm=z_thresh, max_steps=max_steps)
                 else:
                     feats = extract_stereo_12ch(xy, z, t_sec, z_valid=zv, z_thresh_mm=z_thresh, max_steps=max_steps)
             else:
-                xy, t_sec, shaft_u, pen_down, text, _, y_gain, flat = it
+                xy, t_sec, shaft_u, pen_down, text, fname, y_gain, flat = it
                 if is_v4:
-                    feats = extract_v4(xy, t_sec, shaft_u, y_gain=y_gain, max_steps=448, flat=flat)
+                    feats = extract_v4(xy, t_sec, shaft_u, y_gain=y_gain, max_steps=V4_STEPS, flat=flat)
                 elif in_features >= 11:
                     feats, _ = extract_11ch_features(xy, t_sec, shaft_u, pen_down, step_ratio=0.19, max_steps=288)
                 else:
@@ -909,11 +1007,14 @@ def main():
                 lp, _ = eval_net(x.to(device))
             lp_np = lp[0, : (len(feats) + 1) // 2].cpu().numpy()
             refs.append(text)
+            scored_sess.append(file_meta.get(fname, {}).get("session", "s0"))
             hyps.append(greedy_ctc_decode(lp_np))
             if lexicon:
                 bhyps.append(ctc_prefix_beam_search(lp_np, lexicon=lexicon, **dec_opts))
         if per_line is not None:
             per_line.extend((t, levenshtein(t, h.strip())) for t, h in zip(refs, bhyps or hyps))
+        if per_sess is not None:
+            per_sess.extend(scored_sess)
         g_cer, g_wer = compute_cer_wer(refs, hyps)
         b_cer, b_wer = compute_cer_wer(refs, bhyps) if bhyps else (g_cer, g_wer)
         return g_cer, g_wer, b_cer, b_wer
@@ -938,13 +1039,33 @@ def main():
         return cer
 
     if args.score_only:
-        rows = []
-        g, gw, b, bw = eval_personal(ema_model, items, rows)
+        score_set = items + cross_day_items
+        rows, sess_list = [], []
+        g, gw, b, bw = eval_personal(ema_model, score_set, rows, sess_list)
+        if not rows:
+            print(f"{base_path}: 0 valid personal lines to score.")
+            return
         e, L = np.array([x for _, x in rows], float), np.array([len(t) for t, _ in rows], float)
-        pick = np.random.default_rng(0).integers(len(e), size=(4000, len(e)))
-        lo, hi = np.percentile(100 * e[pick].sum(1) / L[pick].sum(1), [2.5, 97.5])
+        n_sess = len(set(sess_list))
+        rng = np.random.default_rng(0)
+        if n_sess >= 3:
+            by_s = {}
+            for idx, s in enumerate(sess_list):
+                by_s.setdefault(s, []).append(idx)
+            g_e = np.array([e[g_idx].sum() for g_idx in by_s.values()], float)
+            g_l = np.array([L[g_idx].sum() for g_idx in by_s.values()], float)
+            pick = rng.integers(len(g_e), size=(4000, len(g_e)))
+            lo, hi = np.percentile(100 * g_e[pick].sum(1) / np.maximum(1, g_l[pick].sum(1)), [2.5, 97.5])
+            ci_tag = f"{n_sess} sessions"
+        else:
+            pick = rng.integers(len(e), size=(4000, len(e)))
+            lo, hi = np.percentile(100 * e[pick].sum(1) / np.maximum(1, L[pick].sum(1)), [2.5, 97.5])
+            ci_tag = f"{n_sess} session; cross-session ~1.5-2x wider"
         base = eval_base_dev(ema_model)
-        print(f"{base_path}: {len(rows)} personal lines, beam CER {b:.1f}% [{lo:.0f}-{hi:.0f}] WER {bw:.1f}%, greedy CER {g:.1f}%" + (f" | general dev lines, greedy {base:.1f}%" if base is not None else ""))
+        print(f"{base_path}: {len(rows)} personal lines ({ci_tag}), beam CER {b:.1f}% [{lo:.0f}-{hi:.0f}] WER {bw:.1f}%, greedy CER {g:.1f}%" + (f" | general dev lines, greedy {base:.1f}%" if base is not None else ""))
+        if cross_day_items:
+            xg, _, xb, xbw = eval_personal(ema_model, cross_day_items)
+            print(f"  Cross-day holdout ({len(cross_day_items)} lines): beam CER {xb:.1f}% WER {xbw:.1f}%, greedy CER {xg:.1f}%")
         return
     pre_g, _, pre_b, _ = eval_personal(ema_model)
     pre_base = eval_base_dev(ema_model)
@@ -1045,18 +1166,18 @@ def main():
     if args.folds > 1:
         texts = sorted({it[text_idx] for it in items})
         np.random.default_rng(1).shuffle(texts)
-        before, after = [], []
+        before, after, cv_sess = [], [], []
         for k in range(min(args.folds, len(texts))):
             out = set(texts[k :: args.folds])
             held = [it for it in items if it[text_idx] in out]
             model.load_state_dict(ckpt["model_state"])
-            eval_personal(model, held, before)
+            eval_personal(model, held, before, cv_sess)
             fit([it for it in items if it[text_idx] not in out], verbose=False)
             eval_personal(ema_model, held, after)
             n = sum(len(t) for t, _ in before)
             print(f"Fold {k + 1}/{args.folds}: so far {len(before)} lines, beam CER {100 * sum(e for _, e in before) / n:.1f}% -> {100 * sum(e for _, e in after) / n:.1f}%", flush=True)
         n, eb, ea = sum(len(t) for t, _ in before), [e for _, e in before], [e for _, e in after]
-        cv_better = chance_better(eb, ea)
+        cv_better = chance_better(eb, ea, sessions=cv_sess if len(cv_sess) == len(eb) else None)
         pick = np.random.default_rng(0).integers(len(eb), size=(4000, len(eb)))
         L = np.array([len(t) for t, _ in before], float)
         band = lambda e: np.percentile(100 * np.asarray(e, float)[pick].sum(1) / L[pick].sum(1), [2.5, 97.5])
@@ -1064,17 +1185,22 @@ def main():
               f"[{band(eb)[0]:.0f}-{band(eb)[1]:.0f}] -> tuned {100 * sum(ea) / n:.1f}% [{band(ea)[0]:.0f}-{band(ea)[1]:.0f}], chance that tuning helps {100 * cv_better:.0f}%", flush=True)
     else:
         cv_better = None
-    val_before, val_after = [], []
+    val_before, val_after, val_sess = [], [], []
     model.load_state_dict(ckpt["model_state"])
-    eval_personal(model, None, val_before)
+    eval_personal(model, None, val_before, val_sess)
     fit(train_items)
     g_cer, g_wer, b_cer, b_wer = eval_personal(ema_model, None, val_after)
 
     post_base = eval_base_dev(ema_model)
     base_reg = (post_base - pre_base) if (post_base is not None and pre_base is not None) else 0.0
-    p_better = cv_better if cv_better is not None else chance_better([e for _, e in val_before], [e for _, e in val_after])
+    p_better = cv_better if cv_better is not None else chance_better([e for _, e in val_before], [e for _, e in val_after], sessions=val_sess)
     passed_personal = p_better >= 0.90 if (cv_better is not None or not args.refit_all) else True
     passed_base = post_base is not None and base_reg <= 1.5
+    if cross_day_items:
+        model.load_state_dict(ckpt["model_state"])
+        xd_pre_g, _, xd_pre_b, xd_pre_bw = eval_personal(model, cross_day_items)
+        xd_post_g, _, xd_post_b, xd_post_bw = eval_personal(ema_model, cross_day_items)
+        print(f"Cross-day holdout ({len(cross_day_items)} lines, NEVER trained on): greedy {xd_pre_g:.2f}% -> {xd_post_g:.2f}%, beam {xd_pre_b:.2f}% -> {xd_post_b:.2f}% (WER {xd_pre_bw:.1f}% -> {xd_post_bw:.1f}%)", flush=True)
 
     ckpt_prefix = ("pentop_v5_stereo_personal" if in_features >= F_STEREO_V5 else "pentop_v4_stereo_personal") if use_stereo else "pentop_ctc_personal"
     accepted = args.force or (passed_personal and passed_base)
@@ -1132,7 +1258,7 @@ def main():
             check=True,
         )
     elif is_v4:
-        subprocess.run([sys.executable, str(ROOT / "export_v4.py"), "--ckpt", str(out_ckpt), "--out", str(live), "--steps", "448"], check=True)
+        subprocess.run([sys.executable, str(ROOT / "export_v4.py"), "--ckpt", str(out_ckpt), "--out", str(live), "--steps", str(max_steps)], check=True)
     else:
         subprocess.run([sys.executable, str(ROOT / "export_onnx.py"), "--ckpt", str(out_ckpt)], check=True)
     print("Done! Hard-refresh http://localhost:4173 to use your personalized PenTop neural model.")

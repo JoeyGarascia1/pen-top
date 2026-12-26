@@ -728,6 +728,22 @@ export class StereoCalibrator {
     return pairs;
   }
 
+  /**
+   * How far apart the two cameras' sight lines pass at the pen top in a later step, in px (median), using the wave's solution.
+   * 1 to 5 px when both trackers still sit where they sat in the wave; it grows with every px that one of them has slid.
+   */
+  checkAgreementPx(stream1, stream2) {
+    if (!this.extrinsics) return null;
+    const { R, t, dt0Ms, du2Px, tRead1Ms = 0, tRead2Ms = 0 } = this.extrinsics;
+    const pairs = StereoCalibrator.buildSyncPairs(stream1, stream2, dt0Ms, 200, { cam1: this.cam1, cam2: this.cam2, tRead1Ms, tRead2Ms });
+    const miss = [];
+    for (const p of pairs) {
+      const tri = triangulateCapRays(this.cam1, this.cam2, R, t, p.x1, p.y1, p.x2, p.y2, du2Px, p.ux2, p.uy2);
+      if (tri.valid) miss.push((tri.dMiss * this.cam1.f) / Math.max(1e-6, tri.T[2]));
+    }
+    return miss.length >= 10 ? medianSorted(miss) : null;
+  }
+
   /** Robust IRLS 8-point Sampson median error for one candidate dt0Ms. */
   _evalTimeOffset(stream1, stream2, dt0Ms) {
     const pairs = StereoCalibrator.buildSyncPairs(stream1, stream2, dt0Ms, 140);
@@ -753,7 +769,7 @@ export class StereoCalibrator {
   }
 
   /**
-   * Step 1 — 3D Pen Wave Calibration (~6s, strictly above both blindfold horizons).
+   * Step 1 — 3D Pen Wave Calibration (~10s, strictly above both blindfold horizons).
    * Solves timestamp lag dt0Ms, (R, t_hat), and Cam-2 click-height offset du2Px via
    * dt0 grid sweep + Hartley 8-point RANSAC + 7-DOF Levenberg-Marquardt bundle adjustment.
    */
@@ -1058,7 +1074,7 @@ export class StereoCalibrator {
     // Stage 2: 7-DOF Joint BA (R, t, du2Px, dt0Ms) from Stage 1's clean pose lock
     const fit7 = runBA(fit5, { solveRS: false, maxIters: 35 });
     if (!Number.isFinite(fit7.dataCost) || fit7.validCount < 12) {
-      throw new Error('Stereo bundle adjustment failed to converge — keep pen cap visible in both cameras and re-wave.');
+      throw new Error('The two pictures do not fit together: the tracking slid along the pen or left it. Click the pen top again in both pictures (a strip of tape just below the top helps), then wave again.');
     }
 
     // Stage 3: 9-DOF RS probe (weak zero-centered ridge) to test whether wave contains genuine RS signal!

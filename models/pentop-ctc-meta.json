@@ -1,6 +1,8 @@
 {
   "modelFile": "models/pentop-ctc.onnx",
-  "version": "v4",
+  "version": "v4r",
+  "architecture": "12-Conv + 2-Attn",
+  "params": 4942623,
   "quantized": "FP16-WASM-FP32",
   "vocab": [
     "<blank>",
@@ -48,79 +50,112 @@
   "maxSteps": 448,
   "padSteps": 0,
   "sizeMB": 9.47,
-  "maxOnnxParityDiff": 0.0416,
-  "epoch": 11,
+  "maxOnnxParityDiff": 0.1407,
+  "epoch": 1,
   "dev": {
     "slide/new_phrases": [
-      26.93,
-      76.45
+      27.4,
+      72.44
     ],
     "slide/seen_phrases": [
-      6.14,
-      27.76
+      8.38,
+      33.33
     ],
     "slide/everyday_stitched": [
-      23.48,
-      69.57
+      28.67,
+      76.52
     ],
     "slide/penpal": [
-      12.19,
-      40.91
+      11.65,
+      42.86
     ],
     "planted/new_phrases": [
-      23.25,
-      71.74
+      25.32,
+      68.5
     ],
     "planted/seen_phrases": [
-      5.57,
-      26.48
+      9.12,
+      39.05
     ],
     "planted/everyday_stitched": [
-      20.3,
-      63.04
+      27.96,
+      80.87
     ],
     "planted/penpal": [
-      10.73,
-      32.19
-    ],
-    "slide-wild/new_phrases": [
-      44.55,
-      87.32
-    ],
-    "slide-wild/seen_phrases": [
-      26.7,
-      63.75
-    ],
-    "slide-wild/everyday_stitched": [
-      43.33,
-      87.39
-    ],
-    "slide-wild/penpal": [
-      26.79,
-      63.64
+      12.3,
+      41.52
     ],
     "planted-wild/new_phrases": [
-      41.23,
-      88.77
+      45.03,
+      83.46
     ],
     "planted-wild/seen_phrases": [
-      22.27,
-      63.5
+      26.18,
+      63.81
     ],
     "planted-wild/everyday_stitched": [
-      35.49,
-      85.65
+      48.93,
+      90.43
     ],
     "planted-wild/penpal": [
-      19.85,
-      50.49
+      20.23,
+      50.0
     ],
-    "slide/mean": 20.87,
-    "planted/mean": 18.09,
-    "slide-wild/mean": 38.22,
-    "planted-wild/mean": 32.19,
-    "score": 19.48
+    "user/new_phrases": [
+      30.29,
+      81.1
+    ],
+    "user/seen_phrases": [
+      14.26,
+      60.0
+    ],
+    "user/everyday_stitched": [
+      26.82,
+      75.65
+    ],
+    "user/penpal": [
+      19.34,
+      54.46
+    ],
+    "motion/new_phrases": [
+      66.19,
+      99.21
+    ],
+    "motion/seen_phrases": [
+      52.35,
+      105.71
+    ],
+    "motion/everyday_stitched": [
+      67.48,
+      101.74
+    ],
+    "motion/penpal": [
+      48.22,
+      88.39
+    ],
+    "motion-flat/new_phrases": [
+      49.84,
+      92.91
+    ],
+    "motion-flat/seen_phrases": [
+      35.0,
+      90.48
+    ],
+    "motion-flat/everyday_stitched": [
+      45.65,
+      96.52
+    ],
+    "motion-flat/penpal": [
+      25.4,
+      64.73
+    ],
+    "slide/mean": 22.57,
+    "planted/mean": 21.86,
+    "planted-wild/mean": 38.06,
+    "user/mean": 25.48,
+    "motion/mean": 60.63,
+    "motion-flat/mean": 40.3,
+    "score": 34.17
   },
-  "params": 4942623,
-  "architecture": "12-Conv + 2-Attention"
+  "minScorePerChar": -0.5
 }

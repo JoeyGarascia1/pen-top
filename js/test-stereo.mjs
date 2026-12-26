@@ -37,9 +37,12 @@ const DEG = Math.PI / 180;
 
 // Deterministic Gaussian PRNG (Box-Muller); pass `--seed=<N>` or `--multi-seed` (20 seeds) via CLI.
 const cliArgs = process.argv.slice(2);
-const multiSeedMode = cliArgs.includes('--multi-seed');
+const multiSeedMode = cliArgs.includes('--multi-seed') || cliArgs.some((a) => a.startsWith('--range='));
 const seedArg = cliArgs.find((a) => a.startsWith('--seed='));
-const SEEDS_TO_RUN = multiSeedMode
+const rangeArg = cliArgs.find((a) => a.startsWith('--range='))?.slice(8).split('-').map(Number); // --range=5001-5060
+const SEEDS_TO_RUN = rangeArg
+  ? Array.from({ length: rangeArg[1] - rangeArg[0] + 1 }, (_, i) => rangeArg[0] + i)
+  : multiSeedMode
   ? [20261224, 1, 2, 3, 4, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 42, 77, 99, 1234, 9999]
   : [seedArg ? Number(seedArg.slice('--seed='.length)) || 20261224 : 20261224];
 
@@ -130,7 +133,9 @@ function captureDualStreams(durSec, poseFn, { Rw2Override = Rw2, posNoise = 0.65
 function runSuiteForSeed(seed, quiet = false) {
   resetRng(seed);
 
-// ─── Step 1: 6-Second 3D Pen Wave Calibration ───────────────────────────────
+const WAVE_SEC = 10; // as the app asks for. With 6 s only 44 of 60 seeds passed: too little data for the time offset (see docs/STEREO_3D_PLAN.md)
+
+// ─── Step 1: 10-Second 3D Pen Wave Calibration ──────────────────────────────
 
 const wavePose = (t) => {
   // Rich 3D Lissajous/helix waving in a ~180 x 140 x 110 mm volume above desk
@@ -146,7 +151,7 @@ const wavePose = (t) => {
   return { T: [Tx, Ty, Tz], dDown };
 };
 
-const wave = captureDualStreams(6.0, wavePose);
+const wave = captureDualStreams(WAVE_SEC, wavePose);
 const calib = new StereoCalibrator({ cam1, cam2, penLengthMm: TRUE_L_MM });
 const t0 = performance.now();
 const ext = calib.solveExtrinsicsFromWave(wave.s1, wave.s2);
@@ -401,7 +406,7 @@ const wavePoseRS = (t) => ({
   dDown: normalize3([-0.20 + 0.35 * Math.sin(2.1 * t + 0.4), -0.30 + 0.25 * Math.cos(1.9 * t), -0.88]),
 });
 const calRS = new StereoCalibrator({ cam1, cam2, penLengthMm: TRUE_L_MM });
-const waveRS = captureDualRS(6.0, wavePoseRS);
+const waveRS = captureDualRS(WAVE_SEC, wavePoseRS);
 const extRS = calRS.solveExtrinsicsFromWave(waveRS.s1, waveRS.s2);
 const pivRS = captureDualRS(2.2, pivotPose);
 calRS.solvePenLengthFromPivot(pivRS.s1, pivRS.s2, TRUE_L_MM);

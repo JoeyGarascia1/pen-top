@@ -3,13 +3,16 @@
  * PenTop: score saved prompt-deck samples with the browser's own code (kinematics, features, ONNX WASM, beam search).
  *
  *   node score_samples.mjs [samplesDir] [--app <project root>] [--resolve] [--last] [--only <text part>]
+ *                          [--day YYYY-MM-DD] [--session <id>] [--compare prev.json] [--include-slipped]
  *                          [--decoder-mono '<json>'] [--decoder-stereo '<json>'] [--deep] [--json out.json] [--dump lp.json] [--quiet]
  *
- * samplesDir  default <app>/ml/data/personal      --app  default: the folder above this file that holds js/ and models/
- * --resolve   rebuild the two-camera path from the raw streams + saved calibration (use after a stereo-engine fix)
- * --last      if a sentence was saved more than once, score only the last take (default: score every take and say so)
- * Readings:  1cam = v4 on camera 1    2cam = v5 on both cameras    both = the sentence that fits 1cam and 2cam best together (not in the
- *            app; settings BOTH below, chosen on simulated dev lines).  "words" = beam search with word list, "raw" = greedy, no list.
+ * samplesDir       default <app>/ml/data/personal      --app  default: the folder above this file that holds js/ and models/
+ * --resolve        rebuild the two-camera path from the raw streams + saved calibration (use after a stereo-engine fix)
+ * --last           if a sentence was saved more than once, score only the last take (default: score every take and say so)
+ * --day / --session filter to one calendar day or calibration session (e.g. a second-day held-out test set)
+ * --compare        paired diff against a previous `--json` output on the exact same files (with session-grouped CIs)
+ * Readings:  1cam = v4r on camera 1    2cam = v6-stereo on both cameras    both = best joint fit of 1cam + 2cam.
+ *            Letter-sheet rows and slipped (offTrack) takes are skipped automatically (use ml/letter_test.py for letter sheets).
  * Reads files only: nothing is uploaded, changed or trained.
  */
 import fs from 'node:fs';
@@ -22,7 +25,8 @@ const opt = (n, d) => { const i = args.indexOf(n); if (i < 0) return d; const v 
 const findApp = () => { for (let d = import.meta.dirname; d !== path.dirname(d); d = path.dirname(d)) if (fs.existsSync(d + '/js/neural-worker.js')) return d; return path.join(import.meta.dirname, 'app'); };
 const APP = path.resolve(opt('--app', findApp()));
 const over = { mono: JSON.parse(opt('--decoder-mono', '{}')), stereo: JSON.parse(opt('--decoder-stereo', '{}')) };
-const RESOLVE = flag('--resolve'), LAST = flag('--last'), QUIET = flag('--quiet'), DEEP = flag('--deep'), only = opt('--only', ''), jsonOut = opt('--json', ''), dumpOut = opt('--dump', '');
+const RESOLVE = flag('--resolve'), LAST = flag('--last'), QUIET = flag('--quiet'), DEEP = flag('--deep'), INCLUDE_SLIPPED = flag('--include-slipped');
+const only = opt('--only', ''), filterDay = opt('--day', ''), filterSession = opt('--session', ''), comparePath = opt('--compare', ''), jsonOut = opt('--json', ''), dumpOut = opt('--dump', '');
 const DIR = path.resolve(args[0] || APP + '/ml/data/personal');
 const url = (p) => pathToFileURL(path.join(APP, p)).href;
 
@@ -112,22 +116,56 @@ function textLogProb({ lp, T }, text) {
   return add(a[S - 1], a[S - 2]);
 }
 let seed = 12345; const rnd = () => ((seed = (Math.imul(1664525, seed) + 1013904223) >>> 0) / 4294967296);
-/** 95% interval by resampling lines; widened by sqrt(n/(n-1)) because plain resampling is too narrow for few lines */
+/**
+ * 95% interval via session-grouped cluster bootstrap when >= 3 distinct sessions exist
+ * (lines in one session share calibration/lighting/grip, so line-level CIs are 1.5-2x too narrow).
+ * Falls back to line-level bootstrap with sqrt(n/(n-1)) widening when < 3 sessions.
+ */
 function boot(rows, f, B = 4000) {
-  const n = rows.length; if (n < 3) return [NaN, NaN]; const c = f(rows), v = [];
-  for (let b = 0; b < B; b++) v.push(c + (f(Array.from({ length: n }, () => rows[(rnd() * n) | 0])) - c) * Math.sqrt(n / (n - 1)));
+  const n = rows.length; if (n < 3) return [NaN, NaN];
+  const bySess = new Map();
+  for (const r of rows) { const k = r.session || 's0'; if (!bySess.has(k)) bySess.set(k, []); bySess.get(k).push(r); }
+  const groups = [...bySess.values()];
+  const useCluster = groups.length >= 3;
+  const c = f(rows), v = [];
+  if (useCluster) {
+    const G = groups.length;
+    for (let b = 0; b < B; b++) {
+      const draw = [];
+      for (let g = 0; g < G; g++) draw.push(...groups[(rnd() * G) | 0]);
+      v.push(c + (f(draw) - c) * Math.sqrt(G / (G - 1)));
+    }
+  } else {
+    for (let b = 0; b < B; b++) v.push(c + (f(Array.from({ length: n }, () => rows[(rnd() * n) | 0])) - c) * Math.sqrt(n / (n - 1)));
+  }
   v.sort((a, b) => a - b); return [v[Math.floor(0.025 * B)], v[Math.floor(0.975 * B)]];
 }
 const f1 = (x) => (Number.isFinite(x) ? x.toFixed(1) : '-'), pad = (s, n) => String(s).padEnd(n);
 const ci = (rows, f) => { const [a, b] = boot(rows, f); return `${f1(f(rows))} [${f1(a)}, ${f1(b)}]`; };
 
-// ── Read ──
-let S = fs.readdirSync(DIR).filter((f) => f.startsWith('sample-') && f.endsWith('.json')).map((f) => ({ f, d: JSON.parse(fs.readFileSync(path.join(DIR, f))) }))
-  .filter((s) => s.d.text && norm(s.d.text).includes(norm(only))).sort((a, b) => String(a.d.savedAt).localeCompare(String(b.d.savedAt)) || a.f.localeCompare(b.f));
+// ── Read (skip letter sheets & slipped offTrack takes; group by calibration session & day) ──
+const isLetterSheet = (d) => {
+  if (String(d.set || '') === 'letters') return true;
+  const w = norm(d.text || '').split(' ').filter(Boolean);
+  return w.length >= 5 && w.filter((t) => t.length === 1).length >= 0.8 * w.length;
+};
+const isSlipped = (d) => (d.captureMeta?.takes || []).some((k) => Boolean(k?.offTrack));
+const dayOf = (d, f) => (String(d.savedAt || '').match(/^\d{4}-\d{2}-\d{2}/)?.[0]) || (f.match(/(\d{4}-\d{2}-\d{2})/)?.[1]) || 'unknown';
+const sessionOf = (d, f) => String(d.session || d.sessionId || d.captureMeta?.calibration?.id || dayOf(d, f));
+
+const rawAll = fs.readdirSync(DIR).filter((f) => f.startsWith('sample-') && f.endsWith('.json'))
+  .map((f) => ({ f, d: JSON.parse(fs.readFileSync(path.join(DIR, f))) }));
+const skippedLetters = rawAll.filter((s) => isLetterSheet(s.d)).length;
+const skippedSlipped = INCLUDE_SLIPPED ? 0 : rawAll.filter((s) => !isLetterSheet(s.d) && isSlipped(s.d)).length;
+let S = rawAll
+  .filter((s) => !isLetterSheet(s.d) && (INCLUDE_SLIPPED || !isSlipped(s.d)))
+  .filter((s) => s.d.text && norm(s.d.text).includes(norm(only)))
+  .filter((s) => (!filterDay || dayOf(s.d, s.f) === filterDay) && (!filterSession || sessionOf(s.d, s.f) === filterSession))
+  .sort((a, b) => String(a.d.savedAt).localeCompare(String(b.d.savedAt)) || a.f.localeCompare(b.f));
 const seen = new Map(); for (const s of S) seen.set(norm(s.d.text), (seen.get(norm(s.d.text)) || 0) + 1);
 const dup = [...seen].filter(([, n]) => n > 1); if (LAST) S = S.filter((s, i) => !S.slice(i + 1).some((q) => norm(q.d.text) === norm(s.d.text)));
-if (!S.length) { console.log(`No samples in ${DIR}`); process.exit(1); }
-const rows = S.map((s) => ({ f: s.f, ref: norm(s.d.text), split: s.d.promptSplit || '-', note: [] }));
+if (!S.length) { console.log(`No matching sentence samples in ${DIR} (skipped ${skippedLetters} letter rows, ${skippedSlipped} slipped).`); process.exit(1); }
+const rows = S.map((s) => ({ f: s.f, ref: norm(s.d.text), split: s.d.promptSplit || '-', day: dayOf(s.d, s.f), session: sessionOf(s.d, s.f), note: [] }));
 const lpDump = [];
 for (const [key, build] of [['1cam', mono], ['2cam', stereo]]) {
   for (let i = 0; i < S.length; i++) {
@@ -162,15 +200,29 @@ for (const r of rows) {
 
 // ── Report ──
 const out = (s = '') => { if (!QUIET) console.log(s); };
-out(`${rows.length} samples from ${DIR}\n`);
+const allSessions = [...new Set(rows.map((r) => r.session))];
+const allDays = [...new Set(rows.map((r) => r.day))];
+out(`${rows.length} sentence samples from ${DIR} (${allSessions.length} session${allSessions.length === 1 ? '' : 's'}, ${allDays.length} day${allDays.length === 1 ? '' : 's'})`
+  + (skippedLetters ? ` | skipped ${skippedLetters} letter-sheet rows (use ml/letter_test.py)` : '')
+  + (skippedSlipped ? ` | skipped ${skippedSlipped} slipped takes` : '') + '\n');
+if (allSessions.length < 3) {
+  out(`Note: ${allSessions.length} session(s) — intervals below resample lines; real cross-session range is ~1.5-2x wider. Film on a 2nd day for cross-day CIs.\n`);
+}
 for (const [i, r] of rows.entries()) {
-  out(`${String(i + 1).padStart(2)} ${pad(r.split, 5)} wrote  ${r.ref}`);
+  out(`${String(i + 1).padStart(2)} ${pad(r.split, 5)} [${r.day}] wrote  ${r.ref}`);
   for (const k of ['1cam', '2cam']) if (r[k]) out(`         ${k}   ${pad(r[k].hyp, 38)} CER ${pad(f1((100 * r[k].words[0][0]) / r[k].words[0][1]), 6)} raw: ${pad(r[k].raw, 38)} conf ${r[k].conf}%  score ${r[k].score?.toFixed(2)}${r[k].low ? '  LOW' : ''}`);
   if (r.both) out(`         both   ${pad(r.both.hyp, 38)} CER ${f1((100 * r.both.words[0][0]) / r.both.words[0][1])}`);
   if (r.note.length) out('         note   ' + r.note.join('; '));
 }
-const digits = (r) => /\d/.test(r.ref), groups = [['all lines', () => true], ['test lines (sealed)', (r) => r.split === 'eval'], ['train lines', (r) => r.split === 'train'], ['without digits', (r) => !digits(r)], ['with digits', digits]];
-out('\nPercent wrong [95% range]      letters, words    letters, raw      words, words      words, raw');
+const digits = (r) => /\d/.test(r.ref);
+const groups = [['all lines', () => true], ['test lines (sealed)', (r) => r.split === 'eval'], ['train lines', (r) => r.split === 'train'], ['without digits', (r) => !digits(r)], ['with digits', digits]];
+if (allDays.length >= 2) {
+  for (const d of allDays) groups.push([`day ${d}`, (r) => r.day === d]);
+}
+if (allSessions.length >= 2 && allSessions.length <= 8) {
+  for (const sid of allSessions) groups.push([`sess ${sid.slice(0, 15)}`, (r) => r.session === sid]);
+}
+out(`\nPercent wrong [${allSessions.length >= 3 ? '95% session-grouped' : '95% line-level'}]  letters, words    letters, raw      words, words      words, raw`);
 for (const k of ['1cam', '2cam']) for (const [g, f] of groups) {
   const R = rows.filter((r) => r[k] && f(r)); if (!R.length) continue;
   out(`${k} ${pad(g, 20)} n=${pad(R.length, 3)} ` + [['words', 0], ['greedy', 0], ['words', 1], ['greedy', 1]].map(([m, c]) => pad(ci(R, (Q) => (100 * Q.reduce((a, r) => a + r[k][m][c][0], 0)) / Q.reduce((a, r) => a + r[k][m][c][1], 0)), 18)).join(''));
@@ -209,6 +261,24 @@ for (const k of ['1cam', '2cam']) {
   out(`\n${k} fit test: the right sentence is the best fit among the ${n} recorded ones for ${rank.filter((r) => r === 0).length} lines (guessing: 1), average place ${f1(1 + rank.reduce((a, b) => a + b) / n)} (guessing: ${f1((n + 1) / 2)}), chance of this by luck ${pv < 0.001 ? 'under 0.1%' : (100 * pv).toFixed(1) + '%'}`);
 }
 if (dup.length) out(`\nSaved more than once: ${dup.map(([t, n]) => `"${t}" x${n}`).join(', ')}${LAST ? ' (last take scored)' : ' (every take scored; --last keeps only the last)'}`);
+// Exact paired comparison against a saved baseline `--json` on the same files (grouped by session when >= 3 sessions!)
+if (comparePath) {
+  const prevRows = JSON.parse(fs.readFileSync(path.resolve(comparePath), 'utf8'));
+  const prevMap = new Map(prevRows.map((p) => [p.f, p]));
+  out(`\nPaired comparison vs ${comparePath} (new minus old; negative = better):`);
+  for (const k of ['1cam', '2cam', 'both']) {
+    const pairs = rows.filter((r) => r[k] && prevMap.get(r.f)?.[k]).map((r) => ({ cur: r[k], prev: prevMap.get(r.f)[k], session: r.session }));
+    if (pairs.length < 3) continue;
+    const diffFn = (c) => (Q) => {
+      const nErr = Q.reduce((a, p) => a + p.cur.words[c][0], 0), oErr = Q.reduce((a, p) => a + p.prev.words[c][0], 0);
+      const tot = Q.reduce((a, p) => a + p.cur.words[c][1], 0);
+      return (100 * (nErr - oErr)) / Math.max(1, tot);
+    };
+    const wins = pairs.filter((p) => p.cur.words[0][0] < p.prev.words[0][0]).length;
+    const losses = pairs.filter((p) => p.cur.words[0][0] > p.prev.words[0][0]).length;
+    out(`  ${pad(k, 5)} n=${pairs.length}  letters ${ci(pairs, diffFn(0))}  words ${ci(pairs, diffFn(1))}  (better ${wins}, worse ${losses}, tied ${pairs.length - wins - losses})`);
+  }
+}
 for (const r of rows) for (const k of ['1cam', '2cam']) if (r[k]) delete r[k].net;
 if (jsonOut) fs.writeFileSync(jsonOut, JSON.stringify(rows, null, 1));
 if (dumpOut) fs.writeFileSync(dumpOut, JSON.stringify(lpDump));

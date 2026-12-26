@@ -2,7 +2,7 @@
 
 The scripts in `ml/` prepare datasets, simulate realistic 3D camera + hand physics, train PenTop's local neural CTC models on Apple Silicon MPS (or CPU), and export FP16-storage ONNX weights for the browser.
 
-You don't need any of this to run the app — both trained models are already included: **PenTop v4** (`models/pentop-ctc.onnx`, `9.47 MB`, single-camera 19-ch) and **PenTop v5-Stereo** (`models/pentop-v4-stereo.onnx`, `12.14 MB`, dual-camera metric 3D 18-ch).
+You don't need any of this to run the app — both trained models are already included: **PenTop v4r** (`models/pentop-ctc.onnx`, `9.47 MB`, single-camera 19-ch) and **PenTop v6-Stereo** (`models/pentop-v4-stereo.onnx`, `12.14 MB`, dual-camera metric 3D 18-ch).
 
 ## Setup
 
@@ -55,20 +55,22 @@ Computed identically in Python and JavaScript (`max_abs_diff = 1.19e-13`) from r
 | 16–17 | Line polarity correlation `corr ∈ [-1, 1]` and `log₂(scale/H)/4` |
 | 18 | Page pose flag (`1.0` = flat desk / `invertY`, `0.0` = propped notebook) |
 
-## Model evolution (`v1` → `v5-Stereo`, Simulated Benchmarks)
+## Model evolution (`v1` → `v6-Stereo`, Simulated Benchmarks)
 
 > All figures below are **simulated** (tablet strokes passed through our 3D camera / stereo simulators). Real-world dual-camera footage has not been benchmarked yet.
 
-| Version | Architecture | Input | Params | ONNX Size | Dev CER (unseen) | Sealed-Test CER (unseen) |
-| :--- | :--- | :--- | ---: | ---: | :--- | :--- |
-| v1 | 10-Conv SE | 8 ch | 1.89M | — | — | — |
-| v2 | 12-Conv SE | 8 ch | 3.59M | 6.9 MB | — | — |
-| v3 | 12-Conv SE | 11 ch | 3.59M | 6.9 MB | — | 84.1% planted / 21.7% sliding *(legacy lex)* |
-| **v4 (mono, included)** | **12-Conv SE + 2-Attention** | **19 ch** | **4.94M** | **9.47 MB** | 14.8% planted | **8.4%** planted / **9.5%** sliding / **19.3%** wild *(current 35.1k lex)* |
-| v4-Stereo (3D) | 12-Conv SE + 2-Attention | 12 ch | 4.94M | 9.46 MB | — | 4.5% std / 7.0% wild (`97.5%` pen F1) |
-| **v5-Stereo (3D, included)** | **12-Conv + SC-CTC(4,8) + 3-RoPE-Attn + SwiGLU + LN** | **18 ch, T=640** | **6.14M** | **12.14 MB** | **5.4%** std / **9.1%** wild | **2.3%** std / **4.5%** wild (`97.7%` pen F1) |
+| Version | Architecture | Input | Params | ONNX Size | Dev CER (unseen) | Sealed-Test CER (unseen) | Unseen Realistic Hand Model (60 lines) |
+| :--- | :--- | :--- | ---: | ---: | :--- | :--- | :--- |
+| v1 | 10-Conv SE | 8 ch | 1.89M | — | — | — | — |
+| v2 | 12-Conv SE | 8 ch | 3.59M | 6.9 MB | — | — | — |
+| v3 | 12-Conv SE | 11 ch | 3.59M | 6.9 MB | — | 84.1% planted / 21.7% sliding *(legacy lex)* | — |
+| v4 (mono) | 12-Conv SE + 2-Attention | 19 ch | 4.94M | 9.47 MB | 14.8% planted | 8.4% planted / 9.5% sliding / 19.3% wild | 37.9% (42.2% w/ drift) |
+| **v4r (mono, included)** | **12-Conv SE + 2-Attention (realistic motion)** | **19 ch** | **4.94M** | **9.47 MB** | — | **10.4%** planted / **10.4%** sliding | **29.3%** (32.6% w/ drift) |
+| v4-Stereo (3D) | 12-Conv SE + 2-Attention | 12 ch | 4.94M | 9.46 MB | — | 4.5% std / 7.0% wild (`97.5%` pen F1) | — |
+| v5-Stereo (3D) | 12-Conv + SC-CTC(4,8) + 3-RoPE-Attn + SwiGLU + LN | 18 ch, T=640 | 6.14M | 12.14 MB | 5.4% std / 9.1% wild | 2.3% std / 4.5% wild (`97.7%` pen F1) | 16.4% (26.1% w/ drift) |
+| **v6-Stereo (3D, included)** | **12-Conv + SC-CTC(4,8) + 3-RoPE-Attn + SwiGLU + LN** | **18 ch, T=640** | **6.14M** | **12.14 MB** | **6.4%** std (`22.2%` WER) | **2.6%** std (`13.1%` WER) | **7.9%** (**13.4%** w/ drift) |
 
-*(Note: `v4` was trained on BRUSH + PenPal + PluColl prior to the `v5-Stereo` 469k data expansion; `v5-Stereo` is evaluated through the true 2-camera forward-projection simulator `ml/sim_stereo_v5.py` with `Lu` error, rolling-shutter barrel shear, bursty hand-shortened angle noise, and 1-cam occlusions. Under stricter simulated stress — still hand + calibration offsets + tracking dropouts + 2× noise — `v5-Stereo` reaches `27.2%` dev / `20.9%` test CER.)*
+*(Note: `v4r` and `v6-Stereo` retrain `v4` and `v5-Stereo` using `ml/hand_motion.py`, `ml/plug_v4r.py`, and `ml/sim_stereo_v6.py` — adding realistic slower/uneven writing cadence, inter-word reach-back, hand-coupled barrel motion, turning lifts, and slow tracker drift — cutting simulated errors roughly in half on an unseen realistic hand model. Wild and Stress rows were measured on `v5-Stereo` and not re-run on `v6-Stereo`.)*
 
 ### 18 metric Stereo 3D input features (`features_stereo.py` / `js/features-stereo.js`)
 
@@ -97,22 +99,34 @@ python3 ml/loader_v4.py --prepare
 python3 ml/build_lexicon.py
 python3 ml/build_lm.py
 
-# 3. Train, export & dev-tune PenTop v5-Stereo in one command (180 min on 8 GB Apple Silicon MPS)
-MINUTES=180 bash ml/train_v5_stereo.sh
+# 3. Retrain PenTop v6-Stereo & v4r on realistic hand motion (checkpointed every 3 min, writes to models/candidates/)
+bash ml/retrain_real_motion.sh both
 ```
 
-## Personal fine-tuning (Mono & Stereo 3D)
+## Recording checks, letter test & personal fine-tuning (Mono & Stereo 3D)
 
-Fine-tuning adapts either `PenTop v4` (single-camera) or `PenTop v5-Stereo` (dual-camera 3D) directly to your exact hand grip, pen, and desk setup in ~2–4 minutes on Apple Silicon MPS:
+Fine-tuning adapts either `PenTop v4r` (single-camera) or `PenTop v6-Stereo` (dual-camera 3D) directly to your exact hand grip, pen, and desk setup in ~2–9 minutes on Apple Silicon MPS:
 
-1. Start the app (`node server.mjs`) and open **Settings → Decoding → Personal Fine-Tuning Deck** (50 curated coverage prompts: 40 Train + 10 Sealed Eval covering all `a–z`, `0–9`, contractions, double letters, and confusion pairs).
-2. Record 40–50 prompted sentences (single-camera or with **3D Dual-Cam ON**). Metric stereo `(xMm, yMm, zMm, dxPage, dyPage, dzPage, missMm, zValid)` and raw camera trajectories are saved to `ml/data/personal/` (git-ignored).
-3. Run:
+1. Start the app (`node server.mjs`) and open **Settings → Decoding → Personal Fine-Tuning Deck**:
+   - **Sentences (50):** Prompts 1–20 alternate Train / Sealed Eval (covering all `a–z`, `0–9`, contractions, and 5 out-of-lexicon names); record at least 30 lines (20 train + 10 sealed eval) and optionally 5–10 lines on a **second day** for cross-day evaluation.
+   - **Letter sheet (25 rows):** `a–z` × 10 and `0–9` × 5 (`set: "letters"`), automatically skipped during sentence tuning and used for the independent shape test below.
+2. After Line 1 (and after all lines), verify capture health, run the independent geometric letter test, and score baseline accuracy with session-grouped confidence intervals:
 
    ```bash
-   python3 ml/finetune_personal.py              # auto-detects stereo vs mono samples
-   python3 ml/finetune_personal.py --stereo     # explicitly fine-tune Stereo 3D model
-   python3 ml/finetune_personal.py --stereo --refit-all  # final refit on all 50 clips after validation
+   python3 ml/check_sample.py                  # verify newest sample (clips, clocks, calibration, tracking slip)
+   python3 ml/check_sample.py --all            # verify all saved samples
+   python3 ml/letter_test.py --mode both       # independent 1-NN DTW shape test (separates tracking vs. reader errors!)
+   node ml/score_samples.mjs --json base.json  # score 1-cam, 2-cam & combined (session-grouped CIs)
+   python3 ml/board_focal.py cam1.webm cam2.webm  # optional: measure true focal lengths from a 10x7 checkerboard clip
    ```
 
-The script loads `ml/checkpoints/pentop_v5_stereo_best.pt` (or `pentop_v4_stereo_best.pt` / `pentop_ctc_v4_best.pt`), uses **CTC forced-aligned personal word slicing & sentence remixing** (`25%` full clips + `25%` remixed personal words + `50%` full multi-writer `loader_v4` replay), discriminative LRs + L2-SP anchor + EMA (`0.992`), dual-gate validation (must improve your 10 sealed eval prompts AND regress base dev `< +1.5%`), backs up `*.base.onnx`, and auto-exports the updated ONNX model.
+3. Fine-tune (holding out any second-day recordings strictly from training even under `--refit-all` / `--folds`):
+
+   ```bash
+   python3 ml/finetune_personal.py --stereo --score-only
+   python3 ml/finetune_personal.py --stereo --folds 5 --holdout-day latest
+   python3 ml/finetune_personal.py --mono --folds 5 --holdout-day latest
+   node ml/score_samples.mjs --compare base.json  # exact paired diff on the same lines & sessions!
+   ```
+
+The script loads `ml/checkpoints/pentop_v5_stereo_best.pt` (holding `v6-Stereo` weights) or `pentop_ctc_v4_best.pt` (`v4r`), skips letter-sheet rows and slipped (`offTrack`) takes automatically, uses realistic hand-motion replay (`sim_stereo_v6` / `plug_v4r`), discriminative LRs + L2-SP anchor + EMA (`0.992`), dual-gate validation (`>= 90%` paired resampling probability of improvement AND general dev regression `<= +1.5%` CER), preserves tuned decoder settings on export, and backs up `*.base.onnx` / `*.base-meta.json`.

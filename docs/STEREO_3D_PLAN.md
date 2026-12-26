@@ -1,6 +1,6 @@
 # PenTop Dual-Camera Stereo 3D Implementation Plan (MacBook + iPhone)
 
-> **Status:** **Phases S1, S2 & `v5-Stereo` COMPLETE & VERIFIED (Simulated)** — 11/11 synthetic 3D ground-truth gates passed across 20/20 random seeds (`0.55–0.81 mm` XY / `0.20–0.35 mm` Z / `95.7–100%` 2 mm pen-up F1 / 9-DOF RS de-skew / epipolar 1D re-lock `0.34 px` / dropped-frame BA resilience / lifted-ends L-stroke plane fit), 100/100 12-ch & 18-ch feature parity passed (`1.5e-14`), and dedicated **`PenTop v5-Stereo`** (`6.14M` params, `18-ch`, `T=640`, `SC-CTC + 3-RoPE-Attn + SwiGLU + LN`, `12.14 MB` FP16 ONNX, trained on 469k drawings with `CR-CTC`) benchmarked on **simulated** trajectories: **`2.28%` sealed test / `5.42%` dev unseen mean Beam CER** (`11.43%` / `20.1%` WER), **`4.53%` test / `9.12%` dev wild CER**, and **`97.7%` simulated pen-down F1**. Real-world dual-camera footage has not been scored yet; ready for live dual-camera capture and `--stereo` personal fine-tuning.
+> **Status:** **Phases S1, S2 & `v6-Stereo` COMPLETE & VERIFIED (Simulated)** — 11 synthetic 3D ground-truth gates (`node js/test-stereo.mjs --range=9001-9060`): **172 of 180 fresh seeds pass all 11** with the 10 s wave (5001-5060, 7001-7060, 9001-9060). The earlier "20/20" held only for the 20 built-in seeds, which had been used for tuning: with the 6 s wave, fresh seeds passed 88 of 120. The 20 built-in seeds now give 18 of 20, and the default seed fails: both misses are the 10-frame one-camera gap (one camera alone cannot always tell depth from tilt; with the 6 s wave 3 of 60 fresh seeds failed there too) (typical values: `0.55–0.81 mm` XY / `0.20–0.35 mm` Z / `95.7–100%` 2 mm pen-up F1 / 9-DOF RS de-skew / epipolar 1D re-lock `0.34 px` / dropped-frame BA resilience / lifted-ends L-stroke plane fit), 100/100 12-ch & 18-ch feature parity passed (`1.5e-14`), and dedicated **`PenTop v6-Stereo`** (`6.14M` params, `18-ch`, `T=640`, `SC-CTC + 3-RoPE-Attn + SwiGLU + LN`, `12.14 MB` FP16 ONNX, retrained on realistic hand motion over 469k drawings) benchmarked on **simulated** trajectories: **`7.9%` CER on 60 new sentences with an unseen realistic hand model** (`13.4%` with tracker drift, roughly half of `v5-Stereo`'s `16.4%` / `26.1%`), and **`2.63%` sealed test / `6.36%` dev** (`13.1%` / `22.2%` WER) on the legacy clean simulator (`v5-Stereo` scored `2.28%` std / `4.53%` wild / `97.7%` pen-down F1). Real-world dual-camera footage has not been scored yet; ready for live dual-camera capture, `ml/letter_test.py`, and `--stereo` personal fine-tuning.
 
 ---
 
@@ -68,15 +68,16 @@ Point-only triangulation of a second barrel point fails because a plain cylinder
   - The surviving camera still defines a 3D cap ray $O_i + \lambda \mathbf{v}_i$ and 3D barrel plane $\Pi_{\text{barrel},i}$.
   - Hold the slow-varying out-of-plane lean component $\hat{\mathbf{d}}_{\text{prev}}$ projected onto $\Pi_{\text{barrel},i}$ (re-normalized) and intersect the constrained nib ray with the calibrated paper plane $\Pi_{\text{paper}}$ (`z_mm = 0`, `zValid = false`, `fallback = true`) → maintains `~1.0–1.5 mm` continuity without stroke gaps!
 - **Bump / Center Stage Watchdog:**
-  - If both trackers report `confidence >= 80%` yet `d_miss > 4.0 mm` for `15+` consecutive frames, display a non-blocking banner: *"Camera moved or Center Stage active — Re-calibrate (12s)"*.
+  - If both trackers report `confidence >= 80%` yet `d_miss > 4.0 mm` for `15+` consecutive frames, display a non-blocking banner: *"Camera moved or Center Stage active — Re-calibrate (16s)"*.
 
 ---
 
-## 4. Zero-Checkerboard 12-Second Stereo Calibration (`StereoCalibrator`)
+## 4. Zero-Checkerboard 16-Second Stereo Calibration (`StereoCalibrator`)
 
-> **Persistence Rule:** Never silently reuse yesterday's stereo extrinsics `(R, t)` (moving a laptop lid by `2°` invalidates them). On startup, either pass a 10-frame live epipolar check (`median d_miss < 2.0 mm`) against the session calibration or prompt the 12-second 3-step wizard.
+> **Persistence Rule:** Never silently reuse yesterday's stereo extrinsics `(R, t)` (moving a laptop lid by `2°` invalidates them). On startup, either pass a 10-frame live epipolar check (`median d_miss < 2.0 mm`) against the session calibration or prompt the 16-second 4-step wizard.
 
-1. **Step 1 — 3D Pen Wave (6 s, strictly above both blindfold horizons):**
+1. **Step 1 — 3D Pen Wave (10 s, strictly above both blindfold horizons):**
+   - Why 10 s: with 6 s the time offset is known only to about 0.8 ms (median; 0.26 ms with 10 s) and 44 of 60 fresh seeds pass; with 10 s, 172 of 180. Giving the time offset exactly changes nothing (44 of 60) and the fit never ended in a wrong valley (0 of 40), so more starting points do not help: it is a matter of data.
    - User waves the locked pen cap in a ~20 cm 3D figure-8 / helix (left-right, up-down, toward-away).
    - Sweep $\Delta t_0 \in [-120, +120]\text{ ms}$ (2 ms grid + parabolic refinement) minimizing Sampson epipolar error → solves $\Delta t_0^*$ to `±1 ms`.
    - Hartley-normalized 8-point + RANSAC (500 iters) → Essential Matrix $E$ → SVD to $(R, \hat{\mathbf{t}})$ + 4-solution cheirality check.
@@ -111,7 +112,7 @@ Point-only triangulation of a second barrel point fails because a plain cylinder
    - Add opt-in **`+ 2nd Camera (3D)`** toggle + `#selStereoCamera` dropdown + secondary `<video id="stereoVideo">` and `<canvas id="stereoCanvas">` (side-by-side when active, hidden when single-cam) with independent draggable blindfold horizon (`stereoBlindfoldRatio`, `0` paper pixels on both feeds).
    - Pin both cameras explicitly via `{ deviceId: { exact }, width: { ideal: 1280, max: 1280 }, height: { ideal: 720, max: 720 }, frameRate: { ideal: 60 } }`.
    - **Safari Dual-Cam Guard:** listen for `track1.onended` / `track1.onmute` right after opening Cam 2; if triggered, surface a clear prompt recommending Chrome on macOS for wired Continuity Camera dual-stream support.
-   - Add the 12-second 3-step Stereo Calibration HUD right in the camera panel + live `d_miss` watchdog pill.
+   - Add the 16-second 4-step Stereo Calibration HUD right in the camera panel + live `d_miss` watchdog pill.
    - **Zero-Retrain Decoding:**
      - Gemini 4 Neon reads the crisp metric stereo passage PNG immediately.
      - Local Neural CTC receives metric stereo `(x, y)` with `shaft_u = None` (single pass, no lever sweep) until Phase S2's dedicated stereo model is trained.
@@ -152,4 +153,4 @@ Point-only triangulation of a second barrel point fails because a plain cylinder
 2. **Feature Parity Test (`ml/test_stereo_parity.py`):**
    - Verify `ml/features_stereo.py` and `js/features-stereo.js` match within `< 1e-4` across 100 random & edge-case stereo lines.
 3. **Live Hardware Smoke Test (MacBook + iPhone USB-C in Chrome):**
-   - Confirm `0` console errors, `0` paper pixels on both feeds, dual `rVFC` steady at `30 fps + 60 fps`, 12 s calibration `< 1.0 mm` residual, and clean mode switching without RAM growth.
+   - Confirm `0` console errors, `0` paper pixels on both feeds, dual `rVFC` steady at `30 fps + 60 fps`, 16 s calibration `< 1.0 mm` residual, and clean mode switching without RAM growth.
