@@ -9,6 +9,8 @@
  *  - CTC prefix beam search with one language model for every character (mirrors ml/beam_search.py exactly;
  *    ml/test_decoder_parity.py checks it). Settings come from models/charlm.json
  *  - Uncalibrated clips: every lever length is read, and the readings are combined into one text per line
+ *  - Two-camera lines: the one-camera model reads camera 1 as well, and the text that fits both readings best wins.
+ *    Anything missing (its file, camera 1 frames, memory) only costs that second reading, never the line
  */
 
 import { extractV4 } from './features-v4.js';
@@ -26,6 +28,7 @@ let ort = null;
 let session = null;
 let meta = null;
 let activeMode = null;
+let partnerLoading = null; // promise of { session, meta }: the one-camera model, kept beside the two-camera one while both read a line
 let vocab = null;
 let languageModel = null;
 let lexLoaded = false;
@@ -716,6 +719,42 @@ function readPassage(lines, lm, over = {}) {
   return { texts, weights: w.map((x) => x / total), lineScores, gamma: o.gamma };
 }
 
+// How the two models are read together (chosen on simulated dev lines). "both" in models/pentop-v4-stereo-meta.json overrides it; false turns it off.
+const BOTH_DEFAULTS = {
+  alpha: 0.5, beta: 0, gamma: 1.8, temperature: 1, wordShare: 0.5, floor: 0.75, entropyGateMin: 1, entropyRef: 0.75,
+  nbest: 12, sharpness: 2, minScorePerChar: -0.3,
+};
+
+/** Log-probabilities at a higher temperature, normalised again. */
+function tempered({ lpData, T, C }, temperature) {
+  const out = new Float64Array(T * C);
+  for (let t = 0; t < T; t++) {
+    const off = t * C;
+    let z = 0;
+    for (let c = 0; c < C; c++) z += Math.exp(lpData[off + c] / temperature);
+    z = Math.log(z);
+    for (let c = 0; c < C; c++) out[off + c] = lpData[off + c] / temperature - z;
+  }
+  return { lpData: out, T, C };
+}
+
+/**
+ * One line read more than once (by two models, or offline from two takes). Each reading proposes its best sentences; each sentence is
+ * scored by the language model plus how well it fits all readings. A reading that went badly (low beam score per character) gets less
+ * say: equal shares made lines worse whenever one of the models could not follow the writer's hand.
+ */
+function combineReadings(list, lm, over = {}) {
+  const o = { ...BOTH_DEFAULTS, ...over };
+  const nbests = list.map((r) => beamNBest(r.lpData, r.T, r.C, lm, o));
+  const quality = nbests.map((nb) => nb[0].score / Math.max(1, nb[0].text.length));
+  const top = Math.max(...quality);
+  let weights = quality.map((q) => Math.exp(o.sharpness * (q - top)));
+  const total = weights.reduce((a, b) => a + b, 0);
+  weights = weights.map((w) => (w / total) * (o.totalWeight ?? 1));
+  const best = combineNBestWithScore(list.map((r) => tempered(r, o.temperature)), nbests, weights, lm, o);
+  return { ...best, weights };
+}
+
 async function ensureLexiconLoaded() {
   if (lexLoaded) return;
   lexLoaded = true;
@@ -724,6 +763,37 @@ async function ensureLexiconLoaded() {
     fetch(CHAR_LM_URL).catch(() => null),
   ]);
   if (lexRes?.ok && lmRes?.ok) languageModel = new LineLanguageModel(await lexRes.json(), await lmRes.json());
+}
+
+async function createSession(m) {
+  return ort.InferenceSession.create(`/${m.modelFile.replace(/^\/+/, '')}`, {
+    executionProviders: ['wasm'],
+    graphOptimizationLevel: 'all',
+  });
+}
+
+async function releaseSession(s) {
+  try {
+    await s?.release();
+  } catch {
+    // Ignore release errors on older ORT builds
+  }
+}
+
+/** The one-camera model, loaded once beside the two-camera model. Gives null when that is not possible. */
+function loadPartner() {
+  partnerLoading ||= (async () => {
+    try {
+      const res = await fetch(META_URLS.mono);
+      const m = res.ok ? await res.json() : null;
+      if (!m || m.inFeatures < 19 || m.vocab.join() !== vocab.join()) return null;
+      return { meta: m, session: await createSession(m) };
+    } catch (err) {
+      console.warn('One-camera model not loaded, reading with the two-camera model alone:', err?.message || err);
+      return null;
+    }
+  })();
+  return partnerLoading;
 }
 
 async function initEngine({ loadLexicon = false, mode = 'mono' } = {}) {
@@ -761,22 +831,16 @@ async function initEngine({ loadLexicon = false, mode = 'mono' } = {}) {
       ort.env.wasm.numThreads = self.crossOriginIsolated ? Math.min(4, Math.max(2, Math.floor(hc / 2))) : 1;
     }
 
-    // Release previous ONNX session BEFORE loading the next one so 8 GB laptops never double WASM RAM!
-    if (session) {
-      try {
-        await session.release();
-      } catch {
-        // Ignore release errors on older ORT builds
-      }
-      session = null;
-      activeMode = null;
+    // Release the previous ONNX session BEFORE loading the next one, so that 8 GB laptops never hold a model they do not need
+    await releaseSession(session);
+    session = null;
+    activeMode = null;
+    if (partnerLoading) {
+      await releaseSession((await partnerLoading)?.session);
+      partnerLoading = null;
     }
 
-    const modelUrl = `/${nextMeta.modelFile.replace(/^\/+/, '')}`;
-    session = await ort.InferenceSession.create(modelUrl, {
-      executionProviders: ['wasm'],
-      graphOptimizationLevel: 'all',
-    });
+    session = await createSession(nextMeta);
     meta = nextMeta;
     vocab = meta.vocab;
     activeMode = targetMode;
@@ -797,7 +861,7 @@ async function initEngine({ loadLexicon = false, mode = 'mono' } = {}) {
 async function runSingleCandidate(packed, stepRatio, maxSteps, inFeatures, padSteps, opts = {}) {
   const isStereoFeat =
     opts.stereoMode ||
-    ((inFeatures === 12 || inFeatures === 18) && String(meta?.version || '').includes('stereo'));
+    ((inFeatures === 12 || inFeatures === 18) && !opts.session && String(meta?.version || '').includes('stereo'));
   const featObj = isStereoFeat
     ? extractStereoFromPacked(
         packed,
@@ -816,7 +880,7 @@ async function runSingleCandidate(packed, stepRatio, maxSteps, inFeatures, padSt
   const inputTensor = new ort.Tensor('float32', featObj.data, [1, featObj.tensorSteps, featObj.inFeatures]);
   let outputs = null;
   try {
-    outputs = await session.run({ features: inputTensor }, ['log_probs']);
+    outputs = await (opts.session || session).run({ features: inputTensor }, ['log_probs']);
   } finally {
     inputTensor.dispose();
   }
@@ -844,43 +908,96 @@ async function decodeLines({ lineCandidates, useLexicon, yGain = 1.41, flat = fa
   // Read every line with every candidate configuration (levers for v3, or dual pose for v4 Deep Read).
   // readPassage() then judges each candidate on the whole passage and fuses N-best hypotheses.
   const readings = [];
+  let mainError = null;
   for (const job of lineCandidates) {
     const row = [];
     for (const cand of job.candidates) {
-      row.push(
-        await runSingleCandidate(cand.packed, stepRatio, maxSteps, inFeatures, padSteps, {
-          yGain: cand.yGain ?? yGain,
-          flat: cand.flat !== undefined ? Boolean(cand.flat) : Boolean(flat),
-          zThreshMm: cand.zThreshMm ?? zThreshMm,
-          stereoMode: isStereo,
-        })
-      );
+      try {
+        row.push(
+          await runSingleCandidate(cand.packed, stepRatio, maxSteps, inFeatures, padSteps, {
+            yGain: cand.yGain ?? yGain,
+            flat: cand.flat !== undefined ? Boolean(cand.flat) : Boolean(flat),
+            zThreshMm: cand.zThreshMm ?? zThreshMm,
+            stereoMode: isStereo,
+          })
+        );
+      } catch (err) {
+        if (!job.cam1) throw err;
+        mainError = err; // camera 1 alone may still read the line
+        row.push(null);
+      }
     }
     readings.push(row);
   }
+  // Two-camera lines: the one-camera model reads camera 1 too
+  const second = lineCandidates.map(() => null);
+  let partnerVersion = null;
+  const both = { ...BOTH_DEFAULTS, ...(meta?.both || {}) };
+  if (isStereo && useLexicon && languageModel && meta?.both !== false && lineCandidates.some((job) => job.cam1)) {
+    const helper = await loadPartner();
+    partnerVersion = helper?.meta.version;
+    for (let i = 0; helper && i < lineCandidates.length; i++) {
+      const c = lineCandidates[i].cam1;
+      if (!c) continue;
+      try {
+        const m = helper.meta;
+        second[i] = await runSingleCandidate(c.packed, m.stepRatio ?? 0.19, m.maxSteps ?? 448, m.inFeatures, 0, {
+          yGain: c.yGain, flat: Boolean(c.flat), session: helper.session,
+        });
+      } catch (err) {
+        console.warn('Camera 1 reading failed, using the two-camera reading alone:', err?.message || err);
+      }
+    }
+  }
+  if (mainError && readings.some((row, i) => !row.some(Boolean) && !second[i])) throw mainError;
   const levers = (lineCandidates[0]?.candidates || []).map((c) => c.leverPx);
   let weights = levers.map(() => 1 / levers.length);
   let texts = null;
   let lineScores = null;
   const decoderOver = meta?.decoder || {};
   if (useLexicon && languageModel) {
-    ({ texts, weights, lineScores } = readPassage(readings, languageModel, decoderOver));
+    // With one lever, lines that both models read are decided below; with several, the levers are judged on the whole passage first
+    const alone = readings.map((_, i) => i).filter((i) => readings[i].some(Boolean) && (levers.length > 1 || !second[i]));
+    texts = [];
+    lineScores = [];
+    if (alone.length) {
+      const r = readPassage(alone.map((i) => readings[i]), languageModel, decoderOver);
+      weights = r.weights;
+      alone.forEach((i, k) => { texts[i] = r.texts[k]; lineScores[i] = r.lineScores[k]; });
+    }
   } else if (levers.length > 1) {
     // Greedy mode has no beam score: use the network's own confidence, summed over the passage
     const conf = levers.map((_, k) => readings.reduce((x, row) => x + (row[k] ? ctcConfidenceScore(row[k].lpData, row[k].T, row[k].C) : -10), 0));
     weights = conf.map((c) => (c === Math.max(...conf) ? 1 : 0));
   }
   const bestLever = weights.indexOf(Math.max(...weights));
+  const shares = lineCandidates.map(() => null); // [two-camera model, one-camera model]
+  for (let i = 0; i < lineCandidates.length; i++) {
+    const main = readings[i][bestLever] || readings[i].find(Boolean);
+    if (!second[i]) continue;
+    if (!main) {
+      readings[i][bestLever] = second[i]; // the two-camera reading failed: camera 1 alone
+      const nb = beamNBest(second[i].lpData, second[i].T, second[i].C, languageModel, both)[0];
+      texts[i] = nb.text; lineScores[i] = nb.text ? nb.score / nb.text.length : null; shares[i] = [0, 1];
+      continue;
+    }
+    const r = combineReadings([main, second[i]], languageModel, both);
+    if (!r.text) continue;
+    texts[i] = r.text; lineScores[i] = r.score / r.text.length; shares[i] = r.weights;
+  }
 
   const lineResults = [];
   let confSum = 0;
   let confLines = 0;
+  const aloneLimit = Number.isFinite(meta?.minScorePerChar) ? meta.minScorePerChar : -0.4;
+  let limitWeightedSum = 0;
   let scoreWeightedSum = 0;
   let scoreCharTotal = 0;
 
   for (let i = 0; i < lineCandidates.length; i++) {
-    const out = readings[i][bestLever] || readings[i].find(Boolean);
+    let out = readings[i][bestLever] || readings[i].find(Boolean);
     if (!out) continue;
+    if (shares[i] && shares[i][1] > 0.5) out = second[i]; // "raw" and confidence come from the reading with more say
     const greedy = greedyDecode(out.lpData, out.T, out.C);
     const textOut = ((texts && texts[i]) || greedy.text).toUpperCase();
     const rawOut = greedy.text.toUpperCase();
@@ -893,11 +1010,13 @@ async function decodeLines({ lineCandidates, useLexicon, yGain = 1.41, flat = fa
         rawText: rawOut,
         confidence: greedy.confidence,
         beamScorePerChar: bScore,
+        ...(shares[i] ? { modelShares: { stereo: Number(shares[i][0].toFixed(3)), mono: Number(shares[i][1].toFixed(3)) } } : {}),
       });
       confSum += greedy.confidence;
       confLines++;
       if (bScore !== null) {
         scoreWeightedSum += bScore * textOut.length;
+        limitWeightedSum += (shares[i] ? both.minScorePerChar : aloneLimit) * textOut.length;
         scoreCharTotal += textOut.length;
       }
     }
@@ -912,13 +1031,16 @@ async function decodeLines({ lineCandidates, useLexicon, yGain = 1.41, flat = fa
   // Warn when the beam score per character is under the model's limit. Measured on simulated dev lines of real words (1,050 v4,
   // 1,200 v5): -0.4 warns on 63% / 56% of lines with over 20% wrong letters and 95-96% of those with over 40%, and on 6% / 4% of good
   // ones. The scale depends on the decoder settings, so measure again after changing them. Greedy mode has no beam score.
-  const minScore = Number.isFinite(meta?.minScorePerChar) ? meta.minScorePerChar : -0.4;
+  // Lines read with both models are scored on another scale and have their own limit.
+  const usedBoth = shares.some(Boolean);
+  const minScore = scoreCharTotal > 0 ? limitWeightedSum / scoreCharTotal : -Infinity;
   const lowConfidence = !fullText || meanConf < 55 || (beamScorePerChar !== null && beamScorePerChar < minScore);
 
   return {
     engine: 'neural-ctc',
     modelMode: activeMode || 'mono',
-    modelVersion: meta?.version || null,
+    modelVersion: usedBoth ? `${meta?.version} + ${partnerVersion}` : meta?.version || null,
+    bothModels: usedBoth,
     workerOffloaded: true,
     threads: ort?.env?.wasm?.numThreads || 1,
     text: fullText,
@@ -941,6 +1063,7 @@ self.addEventListener('message', async (ev) => {
     if (type === 'init') {
       const info = await initEngine(payload || {});
       self.postMessage({ id, ok: true, result: info });
+      if (payload?.both && activeMode === 'stereo' && languageModel && meta?.both !== false) loadPartner(); // so that the first line does not wait for it
     } else if (type === 'decode') {
       const res = await decodeLines(payload);
       self.postMessage({ id, ok: true, result: res });

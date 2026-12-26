@@ -161,9 +161,15 @@ def check(path, brief=False):
             if len(tt) > 5:
                 lost = ~np.isfinite(xy[:, 0])
                 dt = np.diff(tt)
+                med_dt = max(1.0, med(dt))
                 run = max((len(r) for r in "".join("1" if v else "0" for v in lost).split("0")), default=0)
                 share = 100 * lost.mean()
-                say("OK" if share < 3 else "WARN" if share < 15 else "BAD", f"{name} track: {len(tt)} frames, {1000 / med(dt):.0f} fps, pen lost {share:.1f}% (longest {run * med(dt):.0f} ms), {int((dt > 1.6 * med(dt)).sum())} gaps, longest {dt.max():.0f} ms")
+                gaps = int((dt > 1.6 * med_dt).sum())
+                missed_est = int(np.sum(np.where(dt > 1.6 * med_dt, np.maximum(1, np.round(dt / med_dt) - 1), 0)))
+                drop_pct = 100.0 * missed_est / max(1, len(tt) + missed_est)
+                fps_est = 1000.0 / med_dt
+                tag = "BAD" if (share >= 15 or drop_pct >= 15 or fps_est < 20) else ("WARN" if (share >= 3 or drop_pct >= 8 or fps_est < 24) else "OK")
+                say(tag, f"{name} track: {len(tt)} frames, {fps_est:.0f} fps, est. drop {drop_pct:.1f}% ({gaps} gaps, longest {dt.max():.0f} ms), pen lost {share:.1f}% (longest {run * med_dt:.0f} ms)")
             elif clip or two:
                 say("BAD", f"{name}: no raw track saved")
             if not f or not f.is_file():

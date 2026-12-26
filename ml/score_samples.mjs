@@ -2,16 +2,17 @@
 /**
  * PenTop: score saved prompt-deck samples with the browser's own code (kinematics, features, ONNX WASM, beam search).
  *
- *   node score_samples.mjs [samplesDir] [--app <project root>] [--resolve] [--last] [--only <text part>]
+ *   node score_samples.mjs [samplesDir] [--app <project root>] [--resolve] [--last] [--takes] [--only <text part>]
  *                          [--day YYYY-MM-DD] [--session <id>] [--compare prev.json] [--include-slipped]
  *                          [--decoder-mono '<json>'] [--decoder-stereo '<json>'] [--deep] [--json out.json] [--dump lp.json] [--quiet]
  *
  * samplesDir       default <app>/ml/data/personal      --app  default: the folder above this file that holds js/ and models/
  * --resolve        rebuild the two-camera path from the raw streams + saved calibration (use after a stereo-engine fix)
  * --last           if a sentence was saved more than once, score only the last take (default: score every take and say so)
+ * --takes          also read all takes of the same sentence TOGETHER: one text that fits every take best
  * --day / --session filter to one calendar day or calibration session (e.g. a second-day held-out test set)
  * --compare        paired diff against a previous `--json` output on the exact same files (with session-grouped CIs)
- * Readings:  1cam = v4r on camera 1    2cam = v6-stereo on both cameras    both = best joint fit of 1cam + 2cam.
+ * Readings:  1cam = v4r on camera 1    2cam = v6-stereo on both cameras    both = both models together, as the app reads a two-camera line.
  *            Letter-sheet rows and slipped (offTrack) takes are skipped automatically (use ml/letter_test.py for letter sheets).
  * Reads files only: nothing is uploaded, changed or trained.
  */
@@ -25,7 +26,7 @@ const opt = (n, d) => { const i = args.indexOf(n); if (i < 0) return d; const v 
 const findApp = () => { for (let d = import.meta.dirname; d !== path.dirname(d); d = path.dirname(d)) if (fs.existsSync(d + '/js/neural-worker.js')) return d; return path.join(import.meta.dirname, 'app'); };
 const APP = path.resolve(opt('--app', findApp()));
 const over = { mono: JSON.parse(opt('--decoder-mono', '{}')), stereo: JSON.parse(opt('--decoder-stereo', '{}')) };
-const RESOLVE = flag('--resolve'), LAST = flag('--last'), QUIET = flag('--quiet'), DEEP = flag('--deep'), INCLUDE_SLIPPED = flag('--include-slipped');
+const RESOLVE = flag('--resolve'), LAST = flag('--last'), TAKES = flag('--takes'), QUIET = flag('--quiet'), DEEP = flag('--deep'), INCLUDE_SLIPPED = flag('--include-slipped');
 const only = opt('--only', ''), filterDay = opt('--day', ''), filterSession = opt('--session', ''), comparePath = opt('--compare', ''), jsonOut = opt('--json', ''), dumpOut = opt('--dump', '');
 const DIR = path.resolve(args[0] || APP + '/ml/data/personal');
 const url = (p) => pathToFileURL(path.join(APP, p)).href;
@@ -46,17 +47,18 @@ const src = fs.readFileSync(APP + '/js/neural-worker.js', 'utf8')
   .replace(/'\/vendor\/ort\/'/, `'${url('vendor/ort/')}/'`)
   .replace('return { lpData: lpSlice, T: validT, C };', 'globalThis.__penTopReadings.push({ T: validT, steps: featObj.tensorSteps, lp: lpSlice }); return { lpData: lpSlice, T: validT, C };');
 if (!src.includes('__penTopReadings')) throw new Error('js/neural-worker.js changed: update the hook in this script');
+const srcWithHook = src + '\nglobalThis.__penTopCombine = (list, o) => combineReadings(list, languageModel, { ...(meta?.both || {}), ...o });\n';
 const om = await import(url('vendor/ort/ort.wasm.min.mjs'));
 const wasmDir = APP + '/vendor/ort/';
 (om.default || om).env.wasm.wasmBinary = fs.readFileSync(wasmDir + fs.readdirSync(wasmDir).find((f) => f.endsWith('.wasm')));
 let toWorker = null, toPage = null;
 globalThis.self = { crossOriginIsolated: false, addEventListener: (_, f) => (toWorker = f), postMessage: (d) => toPage({ data: d }) };
-const worker = await import('data:text/javascript;base64,' + Buffer.from(src + '\nexport { beamNBest as beam }; export const lm = () => languageModel;').toString('base64'));
+const worker = await import('data:text/javascript;base64,' + Buffer.from(srcWithHook).toString('base64'));
 globalThis.Worker = class { addEventListener(t, f) { if (t === 'message') toPage = f; } postMessage(d) { toWorker({ data: d }); } terminate() {} };
 const { NeuralPassageRecognizer } = await import(url('js/neural-recognizer.js'));
 const { PassageKinematicsRecorder } = await import(url('js/kinematics.js'));
 const { StereoReconstructor } = await import(url('js/stereo-engine.js'));
-const net = new NeuralPassageRecognizer(); net.deepRead = DEEP;
+const net = new NeuralPassageRecognizer(); net.deepRead = DEEP; net.useBothModels = false;
 
 // ── Samples -> the kinematics lines the browser had ──
 const norm = (s) => String(s).toLowerCase().replace(/[’`]/g, "'").replace(/[^a-z0-9' ]+/g, ' ').replace(/\s+/g, ' ').trim();
@@ -82,11 +84,12 @@ const mono = (d) => {
   const aspect = d.captureMeta?.cam1?.width ? d.captureMeta.cam1.height / d.captureMeta.cam1.width : 0.5625;
   return (d.rawLines || []).map((l) => l.map((s) => (s.gap ? gap(s.t) : { ...s, angleValid: s.av !== false, rawPenDown: true, liftPx: 0, gap: false, aspect })));
 };
+/** saved camera rows -> the rows the tracker gave */
+const back = (a) => a.map((s) => ({ t: s.t, x: s.x, y: s.y, ux: s.ux, uy: s.uy, valid: Boolean(s.v), confidence: s.c, ...(s.av === 0 ? { angleValid: false } : {}) }));
 const num = (v) => (Number.isFinite(v) ? v : NaN);
 const stereo = (d) => {
   if (!d.lines.some((l) => l.some((p) => Number.isFinite(p.xMm)))) return null;
   if (RESOLVE && d.stereoRawLines?.length && d.stereoCalib) return d.stereoRawLines.map((l) => {
-    const back = (a) => a.map((s) => ({ t: s.t, x: s.x, y: s.y, ux: s.ux, uy: s.uy, valid: Boolean(s.v), confidence: s.c }));
     return new StereoReconstructor(d.stereoCalib).reconstructSeries(back(l.cam1), back(l.cam2)).filter((q) => q?.valid)
       .map((q) => ({ xMm: q.xMm, yMm: q.yMm, zMm: q.zMm ?? 0, zValid: Boolean(q.zValid), missMm: q.missMm ?? 0, dxPage: num(q.dPage?.[0]), dyPage: num(q.dPage?.[1]), dzPage: num(q.dPage?.[2]), t: q.t, rawPenDown: Boolean(q.penDown), gap: false }));
   });
@@ -186,16 +189,25 @@ for (const [key, build] of [['1cam', mono], ['2cam', stereo]]) {
   }
 }
 
-// ── Both models together: candidates from each, scored by the language model plus the mean fit to both readings ──
-const BOTH = { v4: { alpha: 0.6, beta: 0, gamma: 1.2, temperature: 1.25, wordShare: 0.7, floor: 0.35, entropyGateMin: 1, entropyRef: 0.75 }, pick: { alpha: 0.6, beta: 0, gamma: 1.2, temperature: 1.25, wordShare: 0.7, floor: 0.35, entropyGateMin: 1, entropyRef: 0.75 } };
-const tempered = ({ lp, T }, C, temp) => { const o = new Float64Array(T * C); for (let t = 0; t < T; t++) { let z = 0; for (let c = 0; c < C; c++) z += Math.exp(lp[t * C + c] / temp); z = Math.log(z); for (let c = 0; c < C; c++) o[t * C + c] = lp[t * C + c] / temp - z; } return { lp: o, T }; };
-for (const r of rows) {
-  const a = r['1cam']?.net, b = r['2cam']?.net, lm = worker.lm(); if (!a || !b || !lm) continue;
-  const C = net.meta.vocab.length, P = BOTH.pick, cands = new Set();
-  for (const [q, o] of [[a, BOTH.v4], [b, P]]) for (const c of worker.beam(q.lp, q.T, C, lm, { ...o, nbest: 12 }).slice(0, 12)) if (c.text) cands.add(c.text);
-  lm.setMix(P.wordShare, P.floor); const ta = tempered(a, C, P.temperature), tb = tempered(b, C, P.temperature); let best = -Infinity, text = '';
-  for (const t of cands) { const v = P.alpha * lm.textLogProb(t) + P.beta * t.split(' ').length + P.gamma * t.length + 0.5 * textLogProb(ta, t) + 0.5 * textLogProb(tb, t); if (v > best) { best = v; text = t; } }
-  const hyp = norm(text), e = err(r.ref, hyp); r.both = { hyp, words: [[e[0], e[1]], [e[2], e[3]]] };
+// ── Both models together, exactly as the app reads a two-camera line ──
+net.useBothModels = true;
+for (let i = 0; i < S.length; i++) {
+  const d = S[i].d, r = rows[i]; if (!r['1cam'] || !r['2cam'] || !d.stereoRawLines?.length) continue;
+  const lines = stereo(d), k = recorder(d, 'stereo', lines); k.lines.forEach((l, q) => (l._stereoSegments = [{ cam1: back(d.stereoRawLines[q]?.cam1 || []), cam2: [] }]));
+  k.lines = k.lines.filter((l) => l.samples.filter((p) => !p.gap).length >= 4);
+  const b = await net.decodeKinematics(k, { zThreshMm: d.stereoCalib?.zThreshMm ?? 1.0, cam1Size: d.captureMeta?.cam1?.width ? d.captureMeta.cam1 : undefined });
+  if (!b?.bothModels) { r.note.push('both: camera 1 could not be read beside the two-camera model'); continue; }
+  const hyp = norm(b.text), e = err(r.ref, hyp);
+  r.both = { hyp, words: [[e[0], e[1]], [e[2], e[3]]], score: b.beamScorePerChar, low: b.lowConfidence, shares: b.lineResults.map((l) => l.modelShares), ms: b.elapsedMs };
+}
+
+// ── All takes of one sentence together: more takes are more evidence, so their total weight grows with their number ──
+const together = [];
+if (TAKES) for (const [text] of dup) {
+  const R = rows.filter((r) => r.ref === text && (r['1cam']?.net || r['2cam']?.net)); if (R.length < 2) continue;
+  const list = R.flatMap((r) => ['2cam', '1cam'].map((k) => r[k]?.net).filter(Boolean)).map((q) => ({ lpData: q.lp, T: q.T, C: net.meta.vocab.length }));
+  const hyp = norm(globalThis.__penTopCombine(list, { totalWeight: Number(process.env.PENTOP_TAKES_WEIGHT) || 1 + 0.5 * (R.length - 1) }).text), e = err(text, hyp), single = R.map((r) => (r.both || r['2cam'] || r['1cam']).words[0]);
+  together.push({ ref: text, n: R.length, hyp, words: [[e[0], e[1]], [e[2], e[3]]], single });
 }
 
 // ── Report ──
@@ -211,7 +223,7 @@ if (allSessions.length < 3) {
 for (const [i, r] of rows.entries()) {
   out(`${String(i + 1).padStart(2)} ${pad(r.split, 5)} [${r.day}] wrote  ${r.ref}`);
   for (const k of ['1cam', '2cam']) if (r[k]) out(`         ${k}   ${pad(r[k].hyp, 38)} CER ${pad(f1((100 * r[k].words[0][0]) / r[k].words[0][1]), 6)} raw: ${pad(r[k].raw, 38)} conf ${r[k].conf}%  score ${r[k].score?.toFixed(2)}${r[k].low ? '  LOW' : ''}`);
-  if (r.both) out(`         both   ${pad(r.both.hyp, 38)} CER ${f1((100 * r.both.words[0][0]) / r.both.words[0][1])}`);
+  if (r.both) out(`         both   ${pad(r.both.hyp, 38)} CER ${pad(f1((100 * r.both.words[0][0]) / r.both.words[0][1]), 6)} score ${r.both.score?.toFixed(2)}${r.both.low ? '  LOW' : ''}  share of 1cam ${r.both.shares.map((q) => (q ? q.mono.toFixed(2) : '-')).join(' ')}`);
   if (r.note.length) out('         note   ' + r.note.join('; '));
 }
 const digits = (r) => /\d/.test(r.ref);
@@ -261,6 +273,13 @@ for (const k of ['1cam', '2cam']) {
   out(`\n${k} fit test: the right sentence is the best fit among the ${n} recorded ones for ${rank.filter((r) => r === 0).length} lines (guessing: 1), average place ${f1(1 + rank.reduce((a, b) => a + b) / n)} (guessing: ${f1((n + 1) / 2)}), chance of this by luck ${pv < 0.001 ? 'under 0.1%' : (100 * pv).toFixed(1) + '%'}`);
 }
 if (dup.length) out(`\nSaved more than once: ${dup.map(([t, n]) => `"${t}" x${n}`).join(', ')}${LAST ? ' (last take scored)' : ' (every take scored; --last keeps only the last)'}`);
+if (together.length) {
+  out('\nTakes read together:');
+  for (const g of together) out(`  ${g.n} takes  wrote ${pad(g.ref, 38)} read ${pad(g.hyp, 38)} CER ${pad(f1((100 * g.words[0][0]) / g.words[0][1]), 6)} takes alone ${g.single.map((q) => f1((100 * q[0]) / q[1])).join(' / ')}`);
+  const J = (Q) => (100 * Q.reduce((a, g) => a + g.words[0][0], 0)) / Q.reduce((a, g) => a + g.words[0][1], 0);
+  const A = (Q) => (100 * Q.reduce((a, g) => a + g.single.reduce((x, q) => x + q[0], 0) / g.n, 0)) / Q.reduce((a, g) => a + g.words[0][1], 0);
+  out(`  letters wrong, ${together.length} sentences: together ${ci(together, J)}, one take on average ${ci(together, A)}, difference ${ci(together, (Q) => J(Q) - A(Q))}`);
+}
 // Exact paired comparison against a saved baseline `--json` on the same files (grouped by session when >= 3 sessions!)
 if (comparePath) {
   const prevRows = JSON.parse(fs.readFileSync(path.resolve(comparePath), 'utf8'));

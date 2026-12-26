@@ -191,14 +191,34 @@
             </div>
           </div>
 
-          <details class="stereo-preflight">
-            <summary>Pre-Flight Setup Spec (MacBook + iPhone USB-C)</summary>
-            <ul>
-              <li><strong>Browser:</strong> Chrome on macOS (USB-C Continuity Camera, iPhone screen locked in landscape).</li>
-              <li><strong>Angle:</strong> Place iPhone <strong>60°–75° front-left</strong> (front-right if left-handed), <strong>35–45 cm</strong> away (&gt;25 cm avoids Macro switch), tilted <strong>20°–35°</strong> above desk.</li>
-              <li><strong>Video Effects:</strong> Turn <strong>Center Stage OFF</strong> and <strong>Portrait Mode OFF</strong> in the macOS menu-bar green camera icon.</li>
-              <li><strong>Zero Paper Px:</strong> Drag both red exclusion lines above your notebook, then click the pen cap on both feeds.</li>
-            </ul>
+          <details class="stereo-preflight" id="filmingChecklistDetails">
+            <summary>Pre-Flight &amp; Filming Checklist (<span id="filmingChecklistProgress">0/5</span>)</summary>
+            <div class="filming-checklist">
+              <label class="filming-check-item">
+                <input type="checkbox" data-film-check="tape" />
+                <span><strong>Pen &amp; sleeve:</strong> 1 light tape band (~8 mm wide, 8 mm below cap; never 3 bands) + contrasting sleeve &amp; quiet room.</span>
+              </label>
+              <label class="filming-check-item">
+                <input type="checkbox" data-film-check="rig" />
+                <span><strong>Rig &amp; effects:</strong> Chrome USB-C Continuity Cam, iPhone <strong>60°–75° front-left</strong> (35–45 cm), <strong>Center Stage / Portrait / Mac Voice Isolation OFF</strong>.</span>
+              </label>
+              <label class="filming-check-item">
+                <input type="checkbox" data-film-check="line1" />
+                <span><strong>Line 1 gate:</strong> Film 1 line, run <code>python3 ml/check_sample.py --all</code>, confirm 0 BAD (and steady Cam 2 FPS) before filming 30+.</span>
+              </label>
+              <label class="filming-check-item">
+                <input type="checkbox" data-film-check="sync" />
+                <span><strong>Per take:</strong> Print (don't join letters); do <strong>3 pen taps + 2 lamp flicks</strong> before &amp; after writing (double-take demo lines).</span>
+              </label>
+              <label class="filming-check-item">
+                <input type="checkbox" data-film-check="after" />
+                <span><strong>After session:</strong> Photograph every page flat with a ruler; film <strong>5–10 lines + letter set on Day 2</strong> (held out from training).</span>
+              </label>
+              <div class="filming-check-foot">
+                <span class="meta-caption">Zero paper px: drag both red lines above your notebook &amp; click pen cap on both feeds.</span>
+                <button id="btnResetFilmChecklist" class="btn btn-ghost btn-sm" type="button">Reset</button>
+              </div>
+            </div>
           </details>
         </div>
 
@@ -559,6 +579,11 @@ NEVER THE PAPER</textarea>
             <span class="toggle-track" aria-hidden="true"></span>
             <span>Deep Read (dual-pose N-best voting)</span>
           </label>
+          <label class="toggle-control">
+            <input id="chkUseBothModels" type="checkbox" checked />
+            <span class="toggle-track" aria-hidden="true"></span>
+            <span>Combine 2-cam + 1-cam models (v6-Stereo + v4r)</span>
+          </label>
           <span id="neuralStatusNote" class="meta-caption">Standby · Loads on demand (9.5 MB FP16)</span>
         </div>
 
@@ -590,6 +615,9 @@ NEVER THE PAPER</textarea>
               <span class="toggle-track" aria-hidden="true"></span>
               <span>Record sound with the videos (the scratch of the pen, and anything said nearby; stays on this Mac)</span>
             </label>
+            <p class="sync-reminder">
+              <strong>Sync reminder:</strong> Print clearly (don't join) · <strong>3 pen taps + 2 lamp flicks</strong> before &amp; after take · photo page with ruler.
+            </p>
             <div class="sub-panel-row">
               <button id="btnFtSaveSample" class="btn btn-primary btn-sm" type="button">Save Sample</button>
               <button id="btnFtNextPrompt" class="btn btn-secondary btn-sm" type="button">Next Prompt</button>

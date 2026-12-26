@@ -158,6 +158,10 @@ class PenTopStudioApp {
     this.stereoDraggingHorizon = false;
     this.stereoFpsTimestamps = [];
     this.stereoMeasuredFps = 0;
+    this.stereoPrevFrameMs = null;
+    this.stereoFrameIntervals = [];
+    this.stereoDropPct = 0;
+    this.stereoTargetFps = 60;
     this.stereoLastTelMs = 0;
     this.stereoLastTrack = null;
     this.lastStereoCam1Sample = null;
@@ -430,7 +434,45 @@ class PenTopStudioApp {
     }
     this.refreshPersonalSampleCount();
     this.showFtPrompt(localStorage.getItem(FT_PROMPT_STORAGE_KEY)); // carry on where the last session stopped
+    this.initFilmingChecklist();
     this.updateCalibrationStatusUI();
+  }
+
+  initFilmingChecklist() {
+    const STORAGE_KEY = 'pentop_filming_checklist_v1';
+    const boxes = [...document.querySelectorAll('[data-film-check]')];
+    if (!boxes.length) return;
+    let saved = {};
+    try {
+      saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}') || {};
+    } catch {
+      saved = {};
+    }
+    const updateCount = () => {
+      const done = boxes.filter((b) => b.checked).length;
+      const el = $('filmingChecklistProgress');
+      if (el) el.textContent = `${done}/${boxes.length}`;
+    };
+    const persist = () => {
+      const next = {};
+      for (const b of boxes) next[b.dataset.filmCheck] = b.checked;
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        // Ignore storage quota errors
+      }
+      updateCount();
+    };
+    for (const b of boxes) {
+      b.checked = Boolean(saved[b.dataset.filmCheck]);
+      b.addEventListener('change', persist);
+    }
+    $('btnResetFilmChecklist')?.addEventListener('click', () => {
+      for (const b of boxes) b.checked = false;
+      persist();
+      this.showToast('Filming checklist reset');
+    });
+    updateCount();
   }
 
   /** Switch to the local reader when Gemini can't be used on this computer. */
@@ -451,11 +493,11 @@ class PenTopStudioApp {
         : 'greedy';
       const featTag =
         m.inFeatures === 18 && String(m.version || '').includes('stereo')
-          ? '18ch stereo v5'
+          ? `18ch ${m.version}`
           : m.inFeatures === 12 && String(m.version || '').includes('stereo')
-            ? '12ch stereo v4'
+            ? `12ch ${m.version}`
             : m.inFeatures >= 19
-              ? '19ch live v4'
+              ? `19ch ${m.version || 'v4r'}`
               : m.inFeatures >= 11
                 ? '11ch shaft'
                 : '8ch';
@@ -1004,6 +1046,9 @@ class PenTopStudioApp {
     });
     $('chkDeepRead')?.addEventListener('change', (e) => {
       this.neuralRecognizer.deepRead = e.target.checked;
+    });
+    $('chkUseBothModels')?.addEventListener('change', (e) => {
+      this.neuralRecognizer.useBothModels = e.target.checked;
     });
     for (const id of ['chkFtSaveVideo', 'chkFtSaveSound']) $(id)?.addEventListener('change', () => {
       $('chkFtSaveSound').disabled = !$('chkFtSaveVideo').checked;
@@ -2474,7 +2519,8 @@ class PenTopStudioApp {
       const hasStereo = this.kinematics.lines.some((l) => l.mode === 'stereo' && l.samples?.length >= 4);
       await this.ensureNeuralReady(hasStereo ? 'stereo' : 'mono');
       const zThreshMm = this.stereoCalibModel?.zThreshMm ?? 1.0;
-      const neuralRes = await this.neuralRecognizer.decodeKinematics(this.kinematics, { zThreshMm });
+      const cam1Size = this.video?.videoWidth ? { width: this.video.videoWidth, height: this.video.videoHeight } : undefined;
+      const neuralRes = await this.neuralRecognizer.decodeKinematics(this.kinematics, { zThreshMm, cam1Size });
       this.updateNeuralStatusNote();
       if (neuralRes) return neuralRes;
     }
@@ -2999,6 +3045,9 @@ class PenTopStudioApp {
       if (tracker.lost) bad.push(`${name}: pen lost`);
       if ((video?.videoWidth || 0) < 1280) bad.push(`${name}: picture is only ${video?.videoWidth || 0} px wide`);
       if (fps && fps < minFps) bad.push(`${name}: only ${fps} frames a second`);
+      if (name === 'iPhone' && this.stereoDropPct >= 10) {
+        bad.push(`iPhone: dropping ~${Math.round(this.stereoDropPct)}% of frames (check USB-C cable / close heavy apps)`);
+      }
       if (tracker.marks < 4 && !(tracker.end?.C >= 20)) bad.push(`${name}: the pen top can hardly be told from what is behind it (more light, or a plain bright background)`);
       else if (tracker.marks < 12) hint.push(name);
     }
@@ -3080,6 +3129,10 @@ class PenTopStudioApp {
         return;
       }
       this.stereoStream = stream2;
+      this.stereoTargetFps = Math.round(stream2.getVideoTracks?.()[0]?.getSettings?.()?.frameRate || 60);
+      this.stereoPrevFrameMs = null;
+      this.stereoFrameIntervals = [];
+      this.stereoDropPct = 0;
       this.stereoVideo.srcObject = stream2;
       await this.stereoVideo.play();
       if (myToken !== this.stereoStartToken) {
@@ -3125,6 +3178,9 @@ class PenTopStudioApp {
     this.stereoReconstructor.resetState();
     this.stereoFpsTimestamps = [];
     this.stereoMeasuredFps = 0;
+    this.stereoPrevFrameMs = null;
+    this.stereoFrameIntervals = [];
+    this.stereoDropPct = 0;
     this.stereoLastTrack = null;
     this.lastStereoCam1Sample = null;
     this.lastStereoCam2Sample = null;
@@ -3299,6 +3355,28 @@ class PenTopStudioApp {
           this.stereoFpsTimestamps.shift();
         }
         this.stereoMeasuredFps = this.stereoFpsTimestamps.length;
+        if (this.stereoPrevFrameMs !== null) {
+          const dtFrame = sharedMs - this.stereoPrevFrameMs;
+          if (dtFrame > 2 && dtFrame < 1000) {
+            this.stereoFrameIntervals.push({ t: nowUi, dt: dtFrame });
+          }
+        }
+        this.stereoPrevFrameMs = sharedMs;
+        const dropCutoff = nowUi - 2000;
+        while (this.stereoFrameIntervals.length > 0 && this.stereoFrameIntervals[0].t < dropCutoff) {
+          this.stereoFrameIntervals.shift();
+        }
+        if (this.stereoFrameIntervals.length >= 12) {
+          const dts = this.stereoFrameIntervals.map((x) => x.dt).sort((a, b) => a - b);
+          const medDt = Math.max(8, dts[dts.length >> 1]);
+          let missed = 0;
+          for (const x of this.stereoFrameIntervals) {
+            if (x.dt > 1.6 * medDt) missed += Math.max(1, Math.round(x.dt / medDt) - 1);
+          }
+          this.stereoDropPct = (100 * missed) / Math.max(1, this.stereoFrameIntervals.length + missed);
+        } else {
+          this.stereoDropPct = 0;
+        }
 
         if (nowUi - this.stereoLastTelMs >= 120) {
           this.stereoLastTelMs = nowUi;
@@ -3346,7 +3424,21 @@ class PenTopStudioApp {
     const elZ = $('telStereoZ');
     const elLock = $('telStereoLock');
     const elFps = $('telStereoFps');
-    if (elFps) elFps.textContent = this.stereoMeasuredFps >= 5 ? `${this.stereoMeasuredFps} fps` : '—';
+    if (elFps) {
+      if (this.stereoMeasuredFps >= 5) {
+        const drop = Math.round(this.stereoDropPct || 0);
+        elFps.textContent = drop >= 5 ? `${this.stereoMeasuredFps} fps · ${drop}% drop` : `${this.stereoMeasuredFps} fps`;
+        elFps.className =
+          this.stereoMeasuredFps < 24 || drop >= 15
+            ? 'tel-val warn'
+            : this.stereoMeasuredFps < 40 || drop >= 5
+              ? 'tel-val active'
+              : 'tel-val ok';
+      } else {
+        elFps.textContent = '—';
+        elFps.className = 'tel-val';
+      }
+    }
     if (elLock) {
       if (track2?.detected) {
         elLock.textContent = `${track2.confidence}%`;

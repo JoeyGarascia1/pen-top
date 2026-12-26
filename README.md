@@ -46,7 +46,7 @@ A 60 fps camera and a notebook tilted 45–60° give the best single-camera trac
 
 ## The models
 
-PenTop ships with two local continuous-ink neural CTC models (the Web Worker loads only one at a time and calls `session.release()` before switching so browser RAM never doubles):
+PenTop ships with two local continuous-ink neural CTC models (in Stereo 3D mode, PenTop can run quality-weighted dual-model fusion combining `v6-Stereo` with `v4r` on Camera 1, toggleable in Settings, and also supports `--takes` double-take fusion in `ml/score_samples.mjs`):
 
 - **Single-camera (`PenTop v4r`, `models/pentop-ctc.onnx`, `4.94M` params, `9.47 MB` FP16, `19` features):** `12-Conv SE + 2-Attention` (`maxSteps=448`), retrained on realistic hand motion (`ml/hand_motion.py`, `ml/plug_v4r.py`) over BRUSH, PenPal, and PluColl. Reads raw lever-0 pen-top trajectories, adaptive planted-wrist finger-pivot reconstruction, unit 2D barrel tilt and angular velocity, timing dwell, polarity correlation, and page pose (propped 45° vs. flat desk). Runs locally in `4.6–11.3 ms` per line in 4-thread CPU ORT.
 - **Dual-camera Stereo 3D (`PenTop v6-Stereo`, `models/pentop-v4-stereo.onnx`, `6.14M` params, `12.14 MB` FP16, `18` features):** `12-Conv SE + SC-CTC(4,8) + 3-RoPE-Attention + SwiGLU + LayerNorm` (`maxSteps=640`, retrained on realistic hand motion via `ml/hand_motion.py` + `ml/sim_stereo_v6.py`). Built on **469,454 drawings (98.56M points)** across deduplicated BRUSH, 50k PenPal, PluColl (real recorded in-air strokes), UNIPEN `train_r01_v07` (804 writers with real `.PEN_UP` air strokes), MathWriting 2024 digits/symbols, and UJIpenchars2 (60 writers). Automatically activates when **+ 2nd Cam (3D)** is calibrated (MacBook webcam + iPhone Continuity Camera over USB-C in Chrome, 10 s 3D wave + live slip warning). Consumes triangulated metric `(x_mm, y_mm, z_mm)` nib trajectories, median-centered 3D barrel orientation & angular velocity, soft geometric pen-down height, and continuous triangulation quality directly (`7.9–23.6 ms` per line in 4-thread CPU ORT), roughly halving errors on unseen realistic hand motion (`16.4% → 7.9%` CER) vs. `v5-Stereo`.
@@ -62,15 +62,15 @@ Results below use the app's unified 35.1k-word + 5-gram entropy-gated beam searc
 | :--- | :--- | ---: | ---: |
 | **Dual-Cam Stereo 3D — New sentences, unseen realistic hand model (60 lines)** | **`v6-Stereo`** | — | **7.9% CER** *(vs. 16.4% v5)* |
 | &nbsp;&nbsp;↳ Same unseen hand model + tracker drift (60 lines) | **`v6-Stereo`** | — | **13.4% CER** *(vs. 26.1% v5)* |
-| **Dual-Cam Stereo 3D (65° MacBook + iPhone, legacy clean sim) — Mean** | **`v6-Stereo`** | 6.4% / 22.2% | **2.6% / 13.1%** |
+| **Dual-Cam Stereo 3D (65° MacBook + iPhone, legacy clean sim) — Mean** | **`v6-Stereo`** | 6.0% / 20.8% | **2.6% / 13.1%** |
+| &nbsp;&nbsp;↳ Wild (38°–88°, RS shear, `Lu` err, 1-cam occlusions) | **`v6-Stereo`** | 11.1% / 32.5% | **5.1% / 19.6%** |
+| &nbsp;&nbsp;↳ Stress (still hand + 3% `Lu` + 4 ms sync + 1° plane) | **`v6-Stereo`** | 6.3% / 22.5% | **3.5% / 16.9%** *(vs. 4.3% v5)* |
+| &nbsp;&nbsp;↳ Severe Stress (above + tracking dropouts + 2× noise) | **`v6-Stereo`** | 23.6% / 55.6% | **19.2% / 50.3%** *(vs. 20.9% v5)* |
 | **Dual-Cam Stereo 3D (legacy clean sim, previous model) — Mean** | `v5-Stereo` | 5.4% / 20.1% | 2.3% / 11.4% |
-| &nbsp;&nbsp;↳ Wild (38°–88°, RS shear, `Lu` err, 1-cam occlusions) *(v5, not re-run on v6)* | `v5-Stereo` | 9.1% / 29.4% | 4.5% / 18.1% |
-| &nbsp;&nbsp;↳ Stress (still hand + 3% `Lu` + 4 ms sync + 1° plane) *(v5, not re-run on v6)* | `v5-Stereo` | 8.9% / 30.9% | 4.3% / 19.6% |
-| &nbsp;&nbsp;↳ Severe Stress (above + tracking dropouts + 2× noise) *(v5, not re-run on v6)* | `v5-Stereo` | 27.2% / 67.2% | 20.9% / 61.1% |
 | **Single-Cam — New sentences, unseen realistic hand model (60 lines)** | **`v4r`** | — | **29.3% CER** *(vs. 37.9% v4)* |
 | **Single-Cam Planted-wrist (45° camera, legacy sim) — Mean** | **`v4r`** | — | **10.4% / 32.7%** *(vs. 8.4% v4)* |
 | **Single-Cam Sliding-wrist (45° camera, legacy sim) — Mean** | **`v4r`** | — | **10.4% / 34.1%** *(vs. 9.5% v4)* |
-| **Single-Cam Planted-wrist Wild** *(v4, not re-run on v4r)* | `v4` | — | 19.3% / 42.3% |
+| **Single-Cam Planted-wrist Wild** | **`v4r`** | 32.1% / 61.7% | **22.7% / 49.5%** *(vs. 19.3% v4)* |
 
 *Notes on benchmark realism:* "Everyday English" lines in the legacy suite stitch 2–4 words drawn from the top 2,500 words in the lexicon (removing those words from the lexicon raises test CER from `1.7%` to `7.0%`), and "Unseen phrases" contains many out-of-vocabulary / gibberish strings. Real-world accuracy depends strongly on limiting barrel sliding (one light ~8 mm tape band 8 mm below the pen top), turning **Center Stage OFF**, checking samples with `python3 ml/check_sample.py`, and running the independent shape check `python3 ml/letter_test.py` before fine-tuning (`ml/finetune_personal.py`). On flat desks viewed from a single low-angle laptop webcam (~15–20°), vertical strokes heavily foreshorten into depth; tilting the notebook to 45–60° or enabling **+ 2nd Cam (3D)** with an iPhone over USB-C (see [Dual-Camera Stereo 3D Guide](docs/STEREO_3D_PLAN.md)) addresses that geometric limit.
 

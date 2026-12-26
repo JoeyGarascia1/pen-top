@@ -65,12 +65,12 @@ Computed identically in Python and JavaScript (`max_abs_diff = 1.19e-13`) from r
 | v2 | 12-Conv SE | 8 ch | 3.59M | 6.9 MB | — | — | — |
 | v3 | 12-Conv SE | 11 ch | 3.59M | 6.9 MB | — | 84.1% planted / 21.7% sliding *(legacy lex)* | — |
 | v4 (mono) | 12-Conv SE + 2-Attention | 19 ch | 4.94M | 9.47 MB | 14.8% planted | 8.4% planted / 9.5% sliding / 19.3% wild | 37.9% (42.2% w/ drift) |
-| **v4r (mono, included)** | **12-Conv SE + 2-Attention (realistic motion)** | **19 ch** | **4.94M** | **9.47 MB** | — | **10.4%** planted / **10.4%** sliding | **29.3%** (32.6% w/ drift) |
+| **v4r (mono, included)** | **12-Conv SE + 2-Attention (realistic motion)** | **19 ch** | **4.94M** | **9.47 MB** | 32.1% wild | **10.4%** planted / **10.4%** sliding / **22.7%** wild | **29.3%** (32.6% w/ drift) |
 | v4-Stereo (3D) | 12-Conv SE + 2-Attention | 12 ch | 4.94M | 9.46 MB | — | 4.5% std / 7.0% wild (`97.5%` pen F1) | — |
 | v5-Stereo (3D) | 12-Conv + SC-CTC(4,8) + 3-RoPE-Attn + SwiGLU + LN | 18 ch, T=640 | 6.14M | 12.14 MB | 5.4% std / 9.1% wild | 2.3% std / 4.5% wild (`97.7%` pen F1) | 16.4% (26.1% w/ drift) |
-| **v6-Stereo (3D, included)** | **12-Conv + SC-CTC(4,8) + 3-RoPE-Attn + SwiGLU + LN** | **18 ch, T=640** | **6.14M** | **12.14 MB** | **6.4%** std (`22.2%` WER) | **2.6%** std (`13.1%` WER) | **7.9%** (**13.4%** w/ drift) |
+| **v6-Stereo (3D, included)** | **12-Conv + SC-CTC(4,8) + 3-RoPE-Attn + SwiGLU + LN** | **18 ch, T=640** | **6.14M** | **12.14 MB** | **6.0%** std / **11.1%** wild / **6.3%** stress | **2.6%** std / **5.1%** wild / **3.5%** stress / **19.2%** severe | **7.9%** (**13.4%** w/ drift) |
 
-*(Note: `v4r` and `v6-Stereo` retrain `v4` and `v5-Stereo` using `ml/hand_motion.py`, `ml/plug_v4r.py`, and `ml/sim_stereo_v6.py` — adding realistic slower/uneven writing cadence, inter-word reach-back, hand-coupled barrel motion, turning lifts, and slow tracker drift — cutting simulated errors roughly in half on an unseen realistic hand model. Wild and Stress rows were measured on `v5-Stereo` and not re-run on `v6-Stereo`.)*
+*(Note: `v4r` and `v6-Stereo` retrain `v4` and `v5-Stereo` using `ml/hand_motion.py`, `ml/plug_v4r.py`, and `ml/sim_stereo_v6.py` — adding realistic slower/uneven writing cadence, inter-word reach-back, hand-coupled barrel motion, turning lifts, and slow tracker drift — cutting simulated errors roughly in half on an unseen realistic hand model and beating `v5-Stereo` on both Stress (`4.3% → 3.5%` test, `8.9% → 6.3%` dev) and Severe Stress (`20.9% → 19.2%` test, `27.2% → 23.6%` dev).)*
 
 ### 18 metric Stereo 3D input features (`features_stereo.py` / `js/features-stereo.js`)
 

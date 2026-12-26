@@ -310,6 +310,30 @@ function packStereoLinePoints(pts, stride = 5) {
   return buf;
 }
 
+/**
+ * What camera 1 alone saw of a two-camera line, in the form ingestTracking() stores, so that the one-camera model can read it.
+ * Null when the raw frames are missing or do not cover the line (for example while it is still being written).
+ */
+export function cam1LineOf(line, { width = 1280, height = 720 } = {}) {
+  const rows = (line._stereoSegments || []).flatMap((s) => [...(s.cam1 || []), null]);
+  const seen = rows.filter((r) => r?.valid);
+  const kept = line.samples.filter((s) => !s.gap);
+  if (seen.length < 12 || kept.length < 4) return null;
+  if (seen[0].t > kept[0].t + 700 || seen[seen.length - 1].t < kept[kept.length - 1].t - 700) return null;
+  const samples = [];
+  for (const r of rows) {
+    if (r?.valid) {
+      samples.push({
+        tx: r.x / width, ty: r.y / width, ux: r.ux, uy: r.uy, angleValid: r.angleValid !== false, t: r.t,
+        rawPenDown: true, liftPx: 0, gap: false, aspect: height / width,
+      });
+    } else if (samples.length && !samples[samples.length - 1].gap) {
+      samples.push({ tx: 0, ty: 0, ux: 0, uy: 1, angleValid: false, t: r ? r.t : samples[samples.length - 1].t, rawPenDown: false, liftPx: 0, gap: true });
+    }
+  }
+  return { number: line.number, mode: 'mono', samples };
+}
+
 export class NeuralPassageRecognizer {
   constructor() {
     this.worker = null;
@@ -323,6 +347,7 @@ export class NeuralPassageRecognizer {
     this.bigramSize = 0;
     this.useLexicon = true;
     this.deepRead = false;
+    this.useBothModels = true; // two-camera lines: let the one-camera model read camera 1 as well
     this.ready = false;
     this.loadingPromise = null;
     this.loadError = null;
@@ -392,7 +417,7 @@ export class NeuralPassageRecognizer {
 
     this.loadingPromise = (async () => {
       try {
-        const info = await this._callWorker('init', { loadLexicon, mode: reqMode }, [], 30000);
+        const info = await this._callWorker('init', { loadLexicon, mode: reqMode, both: this.useBothModels }, [], 30000);
         this.meta = info.meta;
         this.activeMode = info.mode || 'mono';
         this.threads = info.threads || 1;
@@ -419,10 +444,11 @@ export class NeuralPassageRecognizer {
    * Prepare packed zero-copy Float32Array line points
    * and offload the network and the beam search to the Web Worker.
    * Automatically swaps to the dedicated 12-ch Stereo 3D model when stereo lines are present
-   * (releasing the mono ONNX session first so browser RAM never doubles!), and falls back
-   * cleanly to the virtual-45° mono bridge if the stereo ONNX file is absent.
+   * and falls back cleanly to the virtual-45° mono bridge if the stereo ONNX file is absent.
+   * Two-camera lines also carry camera 1's own frames, which the one-camera model reads (useBothModels).
+   * cam1Size: { width, height } of the camera 1 picture; only its shape matters.
    */
-  async decodeKinematics(kinematics, { zThreshMm = 1.0 } = {}) {
+  async decodeKinematics(kinematics, { zThreshMm = 1.0, cam1Size } = {}) {
     const hasStereoLines = kinematics.lines.some((l) => l.mode === 'stereo' && l.samples?.length >= 4);
     const desiredMode = hasStereoLines ? 'stereo' : 'mono';
     if (!this.ready || this.activeMode !== desiredMode) {
@@ -502,6 +528,16 @@ export class NeuralPassageRecognizer {
           });
         }
       }
+      if (useNativeStereo && this.useBothModels && this.useLexicon) {
+        if (kinematics.config.leverLengthPx !== 0) kinematics.setConfig({ leverLengthPx: 0 });
+        for (const job of lineCandidates) {
+          const line = job.line.mode === 'stereo' ? cam1LineOf(job.line, cam1Size) : null;
+          if (!line) continue;
+          const packed = packLinePoints(kinematics.getProcessedLinePoints(line, 'projected', { forNeural: true, ignoreCalibration: true }));
+          transfers.push(packed.buffer);
+          job.cam1 = { packed, yGain: Number(kinematics.config.yGain) || 1.41, flat: savedInvertY };
+        }
+      }
       for (const job of lineCandidates) delete job.line;
     } finally {
       if (kinematics.config.leverLengthPx !== savedLever || Boolean(kinematics.config.invertY) !== savedInvertY) {
@@ -520,7 +556,8 @@ export class NeuralPassageRecognizer {
         zThreshMm,
         mode: useNativeStereo ? 'stereo' : 'mono',
       },
-      transfers
+      transfers,
+      lineCandidates.some((job) => job.cam1) ? 30000 : 15000 // the second model may have to load first
     );
   }
 }

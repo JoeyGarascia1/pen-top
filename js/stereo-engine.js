@@ -1164,6 +1164,7 @@ export class StereoCalibrator {
       inlierRatio: bestInliers.length / pairs.length,
       volumeRatio,
     };
+    this._steps = { wave: [stream1, stream2] };
     return this.extrinsics;
   }
 
@@ -1237,7 +1238,94 @@ export class StereoCalibrator {
 
     this.penLengthMm = penLengthMm;
     this.penScale = { Lu, scaleMm, pivotRmsMm, swingStdDeg };
+    this._steps = { ...this._steps, pivot: [stream1, stream2] };
     return this.penScale;
+  }
+
+  /**
+   * After Step 4 — fit all four steps together. The wave alone leaves the time offset, the click height and the camera turn free
+   * to trade against each other; that the nib stood still in the pivot and stayed on one plane in both strokes ties them down.
+   * Starts from the step-by-step solution and changes nothing unless the common error becomes smaller.
+   */
+  refineWithAllSteps(wave, pivot, horiz, vert) {
+    const x0 = this.extrinsics, B0 = this.penScale.scaleMm, L = this.penLengthMm;
+    const useRS = Math.abs(x0.tRead1Ms) > 1e-6 || Math.abs(x0.tRead2Ms) > 1e-6;
+    const [e1, e2] = tangentBasis(x0.t);
+    const pick = (s, n, cut = 0) => {
+      const a = s.slice(Math.floor(s.length * cut), Math.ceil(s.length * (1 - cut))).filter((q) => q.valid);
+      const step = a.length / Math.min(n, a.length);
+      return Array.from({ length: Math.min(n, a.length) }, (_, i) => a[Math.floor(i * step)]);
+    };
+    const parts = [[wave, pick(wave[1], 150, 0.02)], [pivot, pick(pivot[1], 70, 0.03)], [horiz, pick(horiz[1], 40, 0.16)], [vert, pick(vert[1], 40, 0.16)]];
+    const huber = (r, d) => (Math.abs(r) <= d ? r : Math.sign(r) * Math.sqrt(2 * d * Math.abs(r) - d * d));
+    // p = turn (3), direction (2), click height px, time offset ms, readout 1 and 2 ms, log scale
+    const unpack = (p) => ({
+      R: mul3x3(rodrigues([p[0], p[1], p[2]]), x0.R),
+      t: normalize3(add3(x0.t, add3(scale3(e1, p[3]), scale3(e2, p[4])))),
+      du2Px: x0.du2Px + p[5], dt0Ms: x0.dt0Ms + p[6], tRead1Ms: useRS ? p[7] : 0, tRead2Ms: useRS ? p[8] : 0, B: B0 * Math.exp(p[9]),
+    });
+    const residuals = (p) => {
+      const q = unpack(p), out = [], nibs = [];
+      const rs1 = useRS ? { tReadMs: q.tRead1Ms, imgH: this.cam1.h } : null, rs2 = useRS ? { tReadMs: q.tRead2Ms, imgH: this.cam2.h } : null;
+      parts.forEach(([streams, sub], k) => {
+        const N = [];
+        for (const s2 of sub) {
+          const tc = useRS ? rowCapTimestamp(s2.t, s2.y, this.cam2.h, q.tRead2Ms) : s2.t;
+          const b = (useRS && resampleStreamAt(streams[1], tc, 120, rs2)) || s2, a = resampleStreamAt(streams[0], tc - q.dt0Ms, 120, rs1);
+          let miss = 0, nib = null;
+          if (a) {
+            const tri = triangulateCapRays(this.cam1, this.cam2, q.R, q.t, a.x, a.y, b.x, b.y, q.du2Px, b.ux, b.uy);
+            const h1 = tri.valid ? projectPoint(this.cam1, tri.T) : null, h2 = h1 ? projectPoint(this.cam2, add3(mul3x3Vec(q.R, tri.T), q.t)) : null;
+            if (!h2) miss = 8;
+            else {
+              const dx = h1[0] - a.x, dy = h1[1] - a.y;
+              miss = huber((Math.sign(dx + dy || 1) * Math.hypot(dx, dy, h2[0] - b.x - q.du2Px * b.ux, h2[1] - b.y - q.du2Px * b.uy)) / 0.65, 3);
+              if (k > 0) {
+                const bar = intersectBarrelPlanes(this.cam1, this.cam2, q.R, a.x, a.y, a.ux, a.uy, b.x, b.y, b.ux, b.uy, q.du2Px);
+                if (bar) nib = add3(scale3(tri.T, q.B), scale3(bar.d, L));
+              }
+            }
+          }
+          out.push(miss);
+          if (k > 0) N.push(nib);
+        }
+        nibs.push(N);
+      });
+      // Pivot: the nib stands still. Strokes: both lie in one plane, and so does the pivot dot.
+      const ok = nibs[1].filter(Boolean), c = [0, 1, 2].map((k) => { const a = ok.map((n) => n[k]).sort((u, v) => u - v), m = a.slice(Math.floor(a.length * 0.2), Math.ceil(a.length * 0.8)); return m.reduce((u, v) => u + v, 0) / Math.max(1, m.length); });
+      for (const n of nibs[1]) for (let k = 0; k < 3; k++) out.push(n ? huber((n[k] - c[k]) / 1.2, 2.5) : 0);
+      const S = [...nibs[2], ...nibs[3]], G = S.filter(Boolean);
+      const m = [0, 1, 2].map((k) => G.reduce((u, n) => u + n[k], 0) / Math.max(1, G.length)), cov = [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
+      for (const n of G) { const d = sub3(n, m); for (let a = 0; a < 3; a++) for (let b = 0; b < 3; b++) cov[a][b] += d[a] * d[b]; }
+      const np = jacobiEigenSymmetric(cov, 40).vectors[2];
+      for (const n of S) out.push(n ? huber(dot3(sub3(n, m), np) / 0.9, 2) : 0);
+      out.push(huber(dot3(sub3(c, m), np) / 0.6, 2), q.du2Px / 8, useRS ? (p[7] - this.defaultTRead1Ms) / 5 : 0, useRS ? (p[8] - this.defaultTRead2Ms) / 3 : 0);
+      return out;
+    };
+    const sq = (r) => r.reduce((a, v) => a + v * v, 0), act = useRS ? [0, 1, 2, 3, 4, 5, 6, 7, 8, 9] : [0, 1, 2, 3, 4, 5, 6, 9];
+    const eps = [1e-4, 1e-4, 1e-4, 1e-4, 1e-4, 0.05, 0.05, 0.2, 0.2, 2e-4];
+    let p = [0, 0, 0, 0, 0, 0, 0, x0.tRead1Ms, x0.tRead2Ms, 0], r = residuals(p), cost = sq(r), lam = 1e-2;
+    const cost0 = cost;
+    for (let it = 0; it < 25; it++) {
+      const J = act.map((k) => { const q = [...p]; q[k] += eps[k]; return residuals(q).map((v, i) => (v - r[i]) / eps[k]); });
+      const A = J.map((a) => J.map((b) => a.reduce((u, v, i) => u + v * b[i], 0))), g = J.map((a) => -a.reduce((u, v, i) => u + v * r[i], 0));
+      let gain = 0;
+      for (let tries = 0; tries < 6 && !gain; tries++) {
+        const d = solveLinear(A.map((row, i) => Float64Array.from(row, (v, j) => (i === j ? v + lam * (v + 1e-9) : v))), Float64Array.from(g));
+        if (d) {
+          const q = [...p]; act.forEach((k, i) => { q[k] += d[i]; });
+          const rq = residuals(q), cq = sq(rq);
+          if (cq < cost) { gain = (cost - cq) / cost; p = q; r = rq; cost = cq; lam = Math.max(1e-7, lam * 0.3); break; }
+        }
+        lam *= 5;
+      }
+      if (gain < 1e-6) break;
+    }
+    if (!(cost < cost0)) return false;
+    const q = unpack(p);
+    this.extrinsics = { ...x0, R: q.R, t: q.t, dt0Ms: q.dt0Ms, du2Px: q.du2Px, tRead1Ms: clampTReadMs(q.tRead1Ms), tRead2Ms: clampTReadMs(q.tRead2Ms), jointCost: [cost0, cost] };
+    this.penScale = { ...this.penScale, Lu: L / q.B, scaleMm: q.B };
+    return true;
   }
 
   /** Helper: reconstruct 3D nib points for a calibration stroke on the hidden paper. */
@@ -1407,6 +1495,16 @@ export class StereoCalibrator {
     const zThreshMm = Math.max(0.95, Math.min(2.2, 2.4 * sigmaZMm));
 
     this.plane = { p0, ex, ey, np, sigmaZMm, zThreshMm };
+    if (this._steps?.pivot && !this._steps.joint) {
+      this._steps.joint = true;
+      const before = [this.extrinsics, this.penScale, this.plane];
+      try {
+        if (this.refineWithAllSteps(this._steps.wave, this._steps.pivot, [horiz1, horiz2], [vert1, vert2])) this.solvePaperPlaneFromL(horiz1, horiz2, vert1, vert2);
+      } catch {
+        [this.extrinsics, this.penScale, this.plane] = before;
+      }
+      this._steps.joint = false;
+    }
     return this.plane;
   }
 

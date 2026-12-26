@@ -1497,6 +1497,55 @@ kbd {
   line-height: 1.45;
 }
 
+.filming-checklist {
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.filming-check-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: var(--text-xs);
+  line-height: 1.4;
+  color: var(--ink-secondary);
+  cursor: pointer;
+}
+
+.filming-check-item input[type='checkbox'] {
+  margin-top: 2px;
+  accent-color: var(--primary);
+  flex-shrink: 0;
+}
+
+.filming-check-item input:checked + span {
+  opacity: 0.62;
+  text-decoration: line-through;
+}
+
+.filming-check-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 2px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--border);
+}
+
+.sync-reminder {
+  margin: 4px 0 6px;
+  padding: 6px 8px;
+  border-radius: var(--radius-xs);
+  background: var(--surface-raised);
+  border: 1px solid color-mix(in oklch, var(--primary) 35%, var(--border));
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--ink-secondary);
+}
+
 #btnToggleStereo.active {
   background: var(--primary-soft);
   color: var(--primary);
