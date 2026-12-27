@@ -60,12 +60,13 @@ Results below use the app's unified 35.1k-word + 5-gram entropy-gated beam searc
 
 | Condition (Simulated, Unseen Writers) | Model | Dev CER / WER | **Test CER / WER** |
 | :--- | :--- | ---: | ---: |
-| **Dual-Cam Stereo 3D — New sentences, unseen realistic hand model (60 lines)** | **`v6-Stereo`** | — | **7.9% CER** *(vs. 16.4% v5)* |
-| &nbsp;&nbsp;↳ Same unseen hand model + tracker drift (60 lines) | **`v6-Stereo`** | — | **13.4% CER** *(vs. 26.1% v5)* |
-| **Dual-Cam Stereo 3D (65° MacBook + iPhone, legacy clean sim) — Mean** | **`v6-Stereo`** | 6.0% / 20.8% | **2.6% / 13.1%** |
-| &nbsp;&nbsp;↳ Wild (38°–88°, RS shear, `Lu` err, 1-cam occlusions) | **`v6-Stereo`** | 11.1% / 32.5% | **5.1% / 19.6%** |
-| &nbsp;&nbsp;↳ Stress (still hand + 3% `Lu` + 4 ms sync + 1° plane) | **`v6-Stereo`** | 6.3% / 22.5% | **3.5% / 16.9%** *(vs. 4.3% v5)* |
-| &nbsp;&nbsp;↳ Severe Stress (above + tracking dropouts + 2× noise) | **`v6-Stereo`** | 23.6% / 55.6% | **19.2% / 50.3%** *(vs. 20.9% v5)* |
+| **Dual-Cam Stereo 3D — New sentences, unseen realistic hand model (60 lines)** *(57m v6)* | **`v6-Stereo`** | — | **7.9% CER** *(vs. 16.4% v5)* |
+| &nbsp;&nbsp;↳ Same unseen hand model + tracker drift (60 lines) *(57m v6)* | **`v6-Stereo`** | — | **13.4% CER** *(vs. 26.1% v5)* |
+| **Dual-Cam Stereo 3D (65° MacBook + iPhone, legacy clean sim) — Mean** *(4h retrain)* | **`v6-Stereo`** | **5.0% / 18.8%** | **2.3% / 11.6%** |
+| &nbsp;&nbsp;↳ Wild (38°–88°, RS shear, `Lu` err, 1-cam occlusions) | **`v6-Stereo`** | **9.2% / 28.0%** | **4.5% / 18.8%** |
+| &nbsp;&nbsp;↳ Stress (still hand + 3% `Lu` + 4 ms sync + 1° plane) | **`v6-Stereo`** | **4.9% / 18.6%** | **2.9% / 14.3%** *(vs. 4.3% v5)* |
+| &nbsp;&nbsp;↳ Severe Stress (above + tracking dropouts + 2× noise) | **`v6-Stereo`** | **20.2% / 49.8%** | **15.1% / 42.2%** *(vs. 20.9% v5)* |
+| &nbsp;&nbsp;↳ Realistic hand motion + tracker drift (`sim_stereo_v6` `motion` view) | **`v6-Stereo`** | **7.0% / 23.1%** | **3.7% / 17.3%** |
 | **Dual-Cam Stereo 3D (legacy clean sim, previous model) — Mean** | `v5-Stereo` | 5.4% / 20.1% | 2.3% / 11.4% |
 | **Single-Cam — New sentences, unseen realistic hand model (60 lines)** | **`v4r`** | — | **29.3% CER** *(vs. 37.9% v4)* |
 | **Single-Cam Planted-wrist (45° camera, legacy sim) — Mean** | **`v4r`** | — | **10.4% / 32.7%** *(vs. 8.4% v4)* |

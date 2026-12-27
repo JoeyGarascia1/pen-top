@@ -50,78 +50,78 @@
   "maxSteps": 640,
   "padSteps": 0,
   "sizeMB": 12.14,
-  "maxOnnxParityDiff": 0.0107,
-  "epoch": 1,
+  "maxOnnxParityDiff": 0.1006,
+  "epoch": 8,
   "dev": {
     "std/new_phrases": [
-      10.74,
-      42.52
+      7.87,
+      31.88
     ],
     "std/seen_phrases": [
-      3.24,
-      18.1
+      2.82,
+      18.52
     ],
     "std/everyday_stitched": [
-      11.13,
-      48.7
+      9.71,
+      37.91
     ],
     "std/penpal": [
-      3.24,
-      15.18
+      4.78,
+      16.3
     ],
     "wild/new_phrases": [
-      17.47,
-      55.12
+      14.95,
+      53.26
     ],
     "wild/seen_phrases": [
-      8.09,
-      34.29
+      5.76,
+      25.19
     ],
     "wild/everyday_stitched": [
-      18.4,
-      62.61
+      16.89,
+      54.25
     ],
     "wild/penpal": [
-      5.18,
-      22.32
+      5.38,
+      18.86
     ],
     "user/new_phrases": [
-      9.78,
-      45.67
+      7.15,
+      34.06
     ],
     "user/seen_phrases": [
-      3.24,
-      20.95
+      2.57,
+      17.41
     ],
     "user/everyday_stitched": [
-      10.27,
-      45.22
+      6.22,
+      29.41
     ],
     "user/penpal": [
-      6.23,
-      22.32
+      6.14,
+      21.43
     ],
     "motion/new_phrases": [
-      14.58,
-      52.76
+      12.92,
+      49.28
     ],
     "motion/seen_phrases": [
-      6.62,
-      33.33
+      4.41,
+      24.07
     ],
     "motion/everyday_stitched": [
-      12.84,
-      48.7
+      11.53,
+      44.44
     ],
     "motion/penpal": [
-      8.01,
-      27.23
+      6.76,
+      21.79
     ],
-    "std/mean": 8.37,
-    "wild/mean": 13.68,
-    "user/mean": 8.76,
-    "motion/mean": 11.81,
-    "score": 9.65
+    "std/mean": 7.45,
+    "wild/mean": 12.41,
+    "user/mean": 6.5,
+    "motion/mean": 10.4,
+    "score": 8.12
   },
   "decoder": {
     "temperature": 1.0,
