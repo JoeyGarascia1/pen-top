@@ -2,14 +2,19 @@
 """
 PenTop Independent Letter Test (Item 5)
 
-Cuts recorded Letter Sheet rows (`set: "letters"`, 25 rows of a-z x10 and 0-9 x5)
-at pen lifts and matches isolated letters purely by geometric shape (1-NN Sakoe-Chiba
-DTW + Euclidean + Nearest-Centroid, ZERO neural model!).
+Cuts recorded Letter Sheet rows (`set: "letters"`, 25 rows of a-z x10 and 0-9 x5) into letters
+and matches them purely by geometric shape (nearest neighbour, DTW + Euclidean). The match uses no neural model.
 
-Why this test matters:
-  - Chance on a-z is 3.8% (1/26); HW-Spy's simple shape matcher reached ~73-77% on print.
-  - Well above chance (>= 55%): tracking captures real letter shapes -> focus on reader/training.
-  - Near chance (< 25%): tracking/calibration drift destroys shapes -> fix tracking first.
+Where to cut (two cameras): the two-camera reader knows the text of the row and says roughly WHERE each letter is; the cut
+is then put on the rightward jump between two letters. Cutting at pen lifts alone (`--cut lifts`) fails with ordinary height
+noise: on simulated sheets whose sentences were read well it gave 8-12% and blamed the tracking.
+
+What the a-z number means with all 25 rows (simulated two-camera sheets, 8 writers; chance is 3.8%):
+  - 40% or more: the tracking keeps the letter shapes. If sentences are still read badly, the reader is at fault: tune it.
+  - 30-40%: usual with some tracker noise. Look at the sentence scores as well.
+  - under 30%: barrel wobble, sliding along the pen or a moved camera spoils the shapes: fix the tracking first.
+Fewer rows give lower numbers, so the limits move down (22 and 32 with the first 9 rows). Nine rows, about 4 minutes of
+writing, put good and bad tracking in the right order 91% of the time, all 25 rows 97%: film the first 9 before the sentences.
 
 Usage:
   python3 ml/letter_test.py                        # score all letter rows in ml/data/personal/
@@ -23,6 +28,7 @@ import json
 import math
 import re
 import sys
+from datetime import datetime
 from pathlib import Path
 
 import numpy as np
@@ -51,8 +57,10 @@ def is_slipped_obj(obj: dict) -> bool:
 
 def sample_day(obj: dict, fname: str) -> str:
     saved = str(obj.get("savedAt") or "")
-    if len(saved) >= 10 and re.match(r"^\d{4}-\d{2}-\d{2}", saved):
-        return saved[:10]
+    try:                                          # savedAt is UTC: an evening in New York is already the next day there, so use this Mac's own calendar day
+        return datetime.fromisoformat(saved.replace("Z", "+00:00")).astimezone().strftime("%Y-%m-%d")
+    except ValueError:
+        pass
     m = re.search(r"(\d{4}-\d{2}-\d{2})", fname)
     return m.group(1) if m else "unknown"
 
@@ -324,6 +332,104 @@ def normalize_letter_shape(x, y, down, n_pts: int = RESAMPLE_N):
     return np.stack([rx, ry, 0.5 * dx / dn, 0.5 * dy / dn], axis=1).astype(np.float32), (w_span, h_span)
 
 
+_READER = None
+
+
+def _reader():
+    """The installed two-camera model, only used to find where each letter of a row is. None if it cannot be loaded."""
+    global _READER
+    if _READER is None:
+        try:
+            import onnxruntime as ort
+            from features_stereo import extract_stereo_18ch
+            from model import encode_text
+            opts = ort.SessionOptions()
+            opts.intra_op_num_threads = 3
+            net = ort.InferenceSession(str(ROOT.parent / "models" / "pentop-v4-stereo.onnx"), opts, providers=["CPUExecutionProvider"])
+            _READER = (net, extract_stereo_18ch, encode_text) if net.get_inputs()[0].shape[2] == 18 else False
+        except Exception as err:
+            print(f"Note: letters are cut at the pen lifts, because the reader could not be loaded ({err}). Do not trust a low score.")
+            _READER = False
+    return _READER or None
+
+
+def _align(lp: np.ndarray, ids: list) -> list:
+    """Middle output frame of every character of a known text (CTC Viterbi), or [] if the text does not fit."""
+    n_t, n_s = len(lp), 2 * len(ids) + 1
+    if n_t < len(ids) + 1:
+        return []
+    ext = np.zeros(n_s, dtype=int)
+    ext[1::2] = ids
+    emit = lp[:, ext]
+    skip = np.zeros(n_s, dtype=bool)
+    skip[3::2] = ext[3::2] != ext[1:-2:2]
+    dp = np.full(n_s, -1e18)
+    dp[0], dp[1] = emit[0, 0], emit[0, 1]
+    back = np.zeros((n_t, n_s), dtype=np.int8)
+    for t in range(1, n_t):
+        moves = np.stack([dp, np.r_[-1e18, dp[:-1]], np.where(skip, np.r_[-1e18, -1e18, dp[:-2]], -1e18)])
+        back[t] = moves.argmax(0)
+        dp = moves[back[t], np.arange(n_s)] + emit[t]
+    s = n_s - 1 if dp[-1] >= dp[-2] else n_s - 2
+    path = np.zeros(n_t, dtype=int)
+    for t in range(n_t - 1, -1, -1):
+        path[t] = s
+        s -= back[t, s]
+    hits = [np.nonzero(path == 2 * i + 1)[0] for i in range(len(ids))]
+    return [float(h[0] + h[-1]) / 2 for h in hits] if all(len(h) for h in hits) else []
+
+
+def _smooth(a: np.ndarray, k: int = 3) -> np.ndarray:
+    w = np.hanning(k + 2)[1:-1]
+    return np.convolve(np.pad(a, k // 2, mode="edge"), w / w.sum(), mode="valid")[: len(a)]
+
+
+def segment_row_with_reader(obj: dict, chars: list, x, y, z, t):
+    """[(start, end)] of every letter: the reader finds the letters, the cut goes to the rightward jump between two of them."""
+    reader = _reader()
+    if reader is None:
+        return None
+    net, extract, encode = reader
+    pts = [p for ln in (obj.get("lines") or []) for p in ln if not p.get("gap") and np.isfinite(p.get("xMm", np.nan))]
+    val = lambda key, d: np.asarray([float(p[key]) if p.get(key) is not None else d for p in pts], dtype=np.float64)
+    text = " ".join(chars)
+    feats, cum, grid = extract(
+        np.stack([x, y], axis=1), z, t, d_page=np.stack([val("dxPage", 0.0), val("dyPage", 0.0), val("dzPage", -1.0)], axis=1),
+        miss_mm=val("missMm", 0.5), z_valid=np.asarray([1.0 if p.get("zValid", True) else 0.0 for p in pts]),
+        z_thresh_mm=float((obj.get("stereoCalib") or {}).get("zThreshMm", 1.0)), max_steps=640, return_clock=True)
+    if feats is None:
+        return None
+    lp = net.run(["log_probs"], {"features": feats[None].astype(np.float32)})[0][0, : (len(feats) + 1) // 2]
+    mids = _align(lp, encode(text))
+    if len(mids) != len(text):
+        return None
+    n = len(x)
+    at = [int(np.clip(np.searchsorted(cum, grid[int(np.clip(2 * m, 0, len(grid) - 1))]), 0, n - 1)) for m in mids]
+    k = len(chars)
+    centre = at[::2]                                            # every second character is a space
+    xs, zs = _smooth(x), _smooth(z)
+    char_w = max(1e-3, float(np.percentile(xs, 98) - np.percentile(xs, 2)) / k)
+    dt = np.maximum(1e-3, np.diff(t))
+    gain = np.diff(xs) / char_w - 2.0 * dt + 0.6 * dt * np.clip(zs[1:] - 1.0, -1.0, 2.0)
+    cuts = []
+    for i in range(k - 1):                                      # stretch with the most rightward travel between two letter centres
+        a, b = centre[i], max(centre[i] + 3, centre[i + 1])
+        best, run, s = (-1e9, a, b), 0.0, a
+        for j in range(a, min(b, len(gain))):
+            if run <= 0:
+                run, s = 0.0, j
+            run += gain[j]
+            if run > best[0]:
+                best = (run, s, j + 1)
+        cuts.append(best[1:])
+    spans = []
+    for i in range(k):
+        a = cuts[i - 1][1] if i else max(0, centre[0] - (centre[1] - centre[0]) // 2)
+        b = cuts[i][0] + 1 if i < k - 1 else min(n, centre[-1] + (centre[-1] - centre[-2]) // 2 + 1)
+        spans.append((a, max(a + 4, b)) if a + 4 <= n else (max(0, n - 4), n))
+    return spans, {"method": "reader", "n_runs": k, "med_lift_mm": float("nan")}
+
+
 def dtw_distance(a: np.ndarray, b: np.ndarray, band: int = DTW_BAND) -> float:
     """Fast Sakoe-Chiba banded DTW between two (N, D) templates."""
     n = len(a)
@@ -347,13 +453,21 @@ def compute_distance_matrix(templates: list, metric: str = "dtw") -> np.ndarray:
         sq = np.sum(flat * flat, axis=1, keepdims=True)
         d2 = np.maximum(0.0, sq + sq.T - 2.0 * (flat @ flat.T))
         return np.sqrt(d2) / math.sqrt(len(templates[0]))
+    # dtw_distance() for all pairs at once (same recurrence, about 30 times faster)
+    P = np.stack(templates).astype(np.float32)
+    L = P.shape[1]
+    I, J = np.triu_indices(n, 1)
     D = np.zeros((n, n), dtype=np.float64)
-    for i in range(n):
-        ti = templates[i]
-        for j in range(i + 1, n):
-            d = dtw_distance(ti, templates[j])
-            D[i, j] = D[j, i] = d
-    return D
+    for s in range(0, len(I), 20000):
+        a, b = P[I[s : s + 20000]], P[J[s : s + 20000]]
+        dp = np.full((L + 1, L + 1, len(a)), np.inf, dtype=np.float32)
+        dp[0, 0] = 0.0
+        for i in range(1, L + 1):
+            for j in range(max(1, i - DTW_BAND), min(L, i + DTW_BAND) + 1):
+                cost = np.sqrt(((a[:, i - 1] - b[:, j - 1]) ** 2).sum(axis=1))
+                dp[i, j] = cost + np.minimum(np.minimum(dp[i - 1, j], dp[i, j - 1]), dp[i - 1, j - 1])
+        D[I[s : s + 20000], J[s : s + 20000]] = dp[L, L] / L
+    return D + D.T
 
 
 def eval_subset(items: list, D: np.ndarray, train_mask: np.ndarray, test_mask: np.ndarray):
@@ -441,7 +555,8 @@ def run_mode(files: list, mode: str, args):
             continue
         x, y, z, down, t, z_thresh, is_metric = series
         down_fracs.append(float(down.mean()))
-        spans, info = segment_row_into_k(x, y, z, down, t, len(chars), is_metric)
+        cut = segment_row_with_reader(obj, chars, x, y, z, t) if is_metric and args.cut == "reader" and len(chars) >= 3 else None
+        spans, info = cut or segment_row_into_k(x, y, z, down, t, len(chars), is_metric)
         seg_methods[info["method"]] += 1
         if np.isfinite(info["med_lift_mm"]):
             lifts.append(info["med_lift_mm"])
@@ -449,7 +564,8 @@ def run_mode(files: list, mode: str, args):
         sess = sample_session(obj, f.name)
         row_split = str(obj.get("letterSplit") or "train")
         for ch, (s0, s1) in zip(chars, spans):
-            normed = normalize_letter_shape(x[s0:s1], y[s0:s1], down[s0:s1])
+            # height noise breaks up `down`; between reader cuts every point belongs to the letter
+            normed = normalize_letter_shape(x[s0:s1], y[s0:s1], np.ones(s1 - s0, dtype=bool) if cut else down[s0:s1])
             if normed is None:
                 continue
             tpl, (w_sp, h_sp) = normed
@@ -538,12 +654,19 @@ def run_mode(files: list, mode: str, args):
             print("Top confusions: " + ", ".join(f"{c['true']}->{c['pred']} ({c['count']})" for c in ref["confusions"][:8]))
 
         acc = ref["top1_pct"]
-        if acc >= 55.0:
-            verdict = "STRONG SHAPE SIGNAL (>=55% vs ~4% chance) -> Tracking captures distinct letters; focus on reader/training."
-        elif acc >= 25.0:
-            verdict = "MODERATE SHAPE SIGNAL (25-55%) -> Partial distortion or light lifts; compare worst letters with page photo."
+        each = ref["n_test"] / max(1, ref["n_classes"])         # copies of each letter
+        low, high = (30, 40) if each >= 8 else (25, 35) if each >= 5.5 else (22, 32)
+        if not seg_methods.get("reader"):
+            verdict = (f"NONE ({acc:.0f}%). " + ("One camera sees the pen top, not the tip, so its path is not letter-shaped." if mode == "mono" else "Cut at pen lifts, which fails with ordinary height noise.")
+                       + " A low number here says nothing about the tracking.")
+        elif each < 3:
+            verdict = f"TOO FEW LETTERS ({each:.0f} of each). Film at least the first 9 rows of the letter sheet."
+        elif acc >= high:
+            verdict = f"TRACKING KEEPS THE LETTER SHAPES ({acc:.0f}%, {high} or more). If sentences are still read badly, tune the reader (ml/finetune_personal.py)."
+        elif acc >= low:
+            verdict = f"USABLE, WITH SOME TRACKER NOISE ({acc:.0f}%, {low}-{high}). Go by the sentence scores (ml/score_samples.mjs). Tuning is still worth trying."
         else:
-            verdict = "WEAK / NEAR-CHANCE SIGNAL (<25%) -> Tracking or calibration drift is destroying shapes; fix tracking BEFORE retraining."
+            verdict = f"TRACKING SPOILS THE LETTER SHAPES ({acc:.0f}%, under {low}). Look for sliding along the pen, a wobbling angle or a moved camera (ml/check_sample.py --all) before filming more."
         print(f"\nVERDICT [{mode.upper()}]: {verdict}")
 
     return {
@@ -563,6 +686,7 @@ def main():
     ap = argparse.ArgumentParser(description="Independent geometric shape matcher on PenTop Letter Sheet recordings.")
     ap.add_argument("paths", nargs="*", help="Sample JSON files or directory (default: ml/data/personal/)")
     ap.add_argument("--mode", choices=["auto", "stereo", "mono", "both"], default="auto")
+    ap.add_argument("--cut", choices=["reader", "lifts"], default="reader", help="two cameras: where to cut the row (default: the reader finds the letters)")
     ap.add_argument("--day", default="", help="Only inspect letter rows recorded on YYYY-MM-DD")
     ap.add_argument("--train-day", default="", help="Cross-day train day YYYY-MM-DD")
     ap.add_argument("--test-day", default="", help="Cross-day test day YYYY-MM-DD")

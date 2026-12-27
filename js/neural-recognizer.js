@@ -347,7 +347,7 @@ export class NeuralPassageRecognizer {
     this.bigramSize = 0;
     this.useLexicon = true;
     this.deepRead = false;
-    this.useBothModels = true; // two-camera lines: let the one-camera model read camera 1 as well
+    this.useBothModels = false; // two-camera lines: let the one-camera model read camera 1 as well (0.6 more letters in 100 wrong with the 4-hour two-camera model)
     this.ready = false;
     this.loadingPromise = null;
     this.loadError = null;

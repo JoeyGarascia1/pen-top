@@ -53,15 +53,20 @@ const PERSONAL_FT_PROMPTS = [
   "it's hard to read messy scribbles",
   'jazz rhythm moves quickly',
   'six quick foxes jumped the fence',
-  // 21-50: later sessions (all train): everyday lines, then letters that look alike, double letters, digits, rare letters
+  // 21-50: all train. 21-30 alternate everyday lines with digits and rare letters, so that a 30-line session trains on every digit and on x, j, q, z
   'the weather is really nice today',
-  'please send me the updated notes',
+  'room 402 opens at 8 30 am sharp',
   'their plan worked better than ours',
-  'everything looks clear on the page',
+  'sixty hazy jokes vex lazy judges',
   'could you check the main schedule',
-  'another bright idea came through',
+  'order 3849 cost 25 dollars total',
   'she finished writing the summary',
+  'just pick five boxes',
   "don't forget to lock the front door",
+  'call 867 5309 before 12 45 pm',
+  'please send me the updated notes',
+  'everything looks clear on the page',
+  'another bright idea came through',
   "it's already past seven o'clock",
   'warm morning light hit the barn',
   'clean dark clouds drift past cold',
@@ -71,17 +76,12 @@ const PERSONAL_FT_PROMPTS = [
   'gray fog clings to rocky peaks',
   'quick purple flags snap boldly',
   'both knobs turn back smoothly',
-  'sixty hazy jokes vex lazy judges',
   'coffee cups clutter wooden tables',
   'running errands takes full effort',
   'sweet apples dropped off the tree',
   'hammer nails into sturdy boards',
   'soccer balls bounced across grass',
-  'room 402 opens at 8 30 am sharp',
-  'order 3849 cost 25 dollars total',
-  'call 867 5309 before 12 45 pm',
   'version 2026 fixed 14 small bugs',
-  'just pick five boxes',
   'zero extra quiz questions',
   'fix the broken valve next',
 ];
@@ -158,10 +158,9 @@ class PenTopStudioApp {
     this.stereoDraggingHorizon = false;
     this.stereoFpsTimestamps = [];
     this.stereoMeasuredFps = 0;
-    this.stereoPrevFrameMs = null;
-    this.stereoFrameIntervals = [];
+    this.stereoFrames = []; // [page time, frames the browser has got from Cam 2 so far] of the last 2 s
     this.stereoDropPct = 0;
-    this.stereoTargetFps = 60;
+    this.stereoCameraFps = 0;
     this.stereoLastTelMs = 0;
     this.stereoLastTrack = null;
     this.lastStereoCam1Sample = null;
@@ -641,11 +640,10 @@ class PenTopStudioApp {
           return;
         }
         if (yNorm < this.stereoBlindfoldRatio - 0.02) {
-          const locked = this.stereoTracker.lockAt(xNorm, yNorm, this.stereoBlindfoldRatio, (req) =>
-            this.sampleStereoHdPatch(req)
-          );
+          const locked = this.lockPen(this.stereoTracker, xNorm, yNorm, this.stereoBlindfoldRatio, (req) => this.sampleStereoHdPatch(req));
           if (locked) {
-            this.cam2LockInfo = {
+            if (locked.sameSpot && this.cam2LockInfo) this.cam2LockInfo.clickedAgainAt = new Date().toISOString(); // the picture of the first click stays: it is the spot in use
+            else this.cam2LockInfo = {
               normX: Number(xNorm.toFixed(4)),
               normY: Number(yNorm.toFixed(4)),
               blindfoldRatio: Number(this.stereoBlindfoldRatio.toFixed(4)),
@@ -653,9 +651,10 @@ class PenTopStudioApp {
               hdH: this.stereoVideo?.videoHeight || null,
               angleDeg: Number((locked.angleDeg ?? 0).toFixed(2)),
               lockedAt: new Date().toISOString(),
+              view: this.lockPicture(this.stereoVideo, xNorm, yNorm, this.stereoBlindfoldRatio),
             };
             $('btnUnlockStereo')?.classList.remove('hidden');
-            this.showToast(`Cam 2 pen locked (${Math.round(locked.angleDeg)}°)`);
+            this.showToast(this.lockMessage('Cam 2 locked', locked), 6000);
           } else {
             this.showToast('Click directly on the top of your pen barrel in Cam 2.');
           }
@@ -815,9 +814,10 @@ class PenTopStudioApp {
       const normY = (e.clientY - rect.top) / rect.height;
       if (normY < this.vision.config.blindfoldRatio - 0.01) {
         const hdSampler = this.getActiveHdSampler();
-        const directLock = this.directHd.lockAt(normX, normY, this.vision.config.blindfoldRatio, hdSampler);
+        const directLock = this.lockPen(this.directHd, normX, normY, this.vision.config.blindfoldRatio, hdSampler);
         if (directLock) {
-          this.cam1LockInfo = {
+          if (directLock.sameSpot && this.cam1LockInfo) this.cam1LockInfo.clickedAgainAt = new Date().toISOString();
+          else this.cam1LockInfo = {
             normX: Number(normX.toFixed(4)),
             normY: Number(normY.toFixed(4)),
             blindfoldRatio: Number(this.vision.config.blindfoldRatio.toFixed(4)),
@@ -825,11 +825,12 @@ class PenTopStudioApp {
             hdH: this.video?.videoHeight || this.clipVideo?.videoHeight || null,
             angleDeg: Number((directLock.angleDeg ?? 0).toFixed(2)),
             lockedAt: new Date().toISOString(),
+            view: this.lockPicture(this.source === 'clip' ? this.clipVideo : this.video, normX, normY, this.vision.config.blindfoldRatio),
           };
           this.vision.unlockTarget();
           this.lensDirty = true;
           this.updateLockUI();
-          this.showToast('Locked onto pen top — room background ignored');
+          this.showToast(this.lockMessage('Locked', directLock), 6000);
         } else {
           this.vision.lockTargetAtNormalized(normX, normY);
           this.updateLockUI();
@@ -1292,6 +1293,7 @@ class PenTopStudioApp {
     if (this.stream) {
       this.stream.getTracks().forEach((t) => t.stop());
       this.stream = null;
+      this.stereoCalibStale = 'the MacBook camera was restarted since the calibration';
     }
     this.closeMic();
     this.video.srcObject = null;
@@ -1530,9 +1532,10 @@ class PenTopStudioApp {
   }
 
   /** Called for every camera frame while filming. A frame without a tracked pen is stored as its time only. */
-  noteTakeFrame(cam, tMs, track) {
+  noteTakeFrame(cam, tMs, track, presented = null) {
     const c = this.take?.cams[cam];
     if (!c || this.take.stopMs !== null) return;
+    if (Number.isFinite(presented)) { c.firstFrame ??= presented; c.lastFrame = presented; }
     const W = track?.hdSize?.w;
     c.rows.push(
       track?.detected && W && track.isoRawTip && track.rawShaftDown
@@ -1632,7 +1635,7 @@ class PenTopStudioApp {
     const out = { startedAt: take.startedAt, stopMs: Number(take.stopMs.toFixed(2)), ...(take.missMm !== undefined ? { worstMissMm: Number(take.missMm.toFixed(2)), offTrack: Boolean(take.offTrack) } : {}), rowFormat: 't_ms,x_px,y_px,ux,uy,confidence', cams: {} };
     for (const [cam, c] of Object.entries(take.cams)) {
       if (withClips && !c.clip && c.chunks.length > 0) c.clip = (await this._uploadClipBlob(new Blob(c.chunks, { type: take.mimeType }), `${stem}-${cam}`))?.name || null;
-      out.cams[cam] = { clip: c.clip || null, startCallMs: Number(c.startCallMs.toFixed(2)), startMs: c.startMs === null ? null : Number(c.startMs.toFixed(2)), rows: c.rows };
+      out.cams[cam] = { clip: c.clip || null, startCallMs: Number(c.startCallMs.toFixed(2)), startMs: c.startMs === null ? null : Number(c.startMs.toFixed(2)), framesSent: c.firstFrame === undefined ? null : c.lastFrame - c.firstFrame + 1, rows: c.rows };
     }
     const s = take.sound;
     if (s) {
@@ -1804,6 +1807,80 @@ class PenTopStudioApp {
     } catch {
       // Browser/camera doesn't allow locking these controls — safely ignore
     }
+  }
+
+  /**
+   * A click on the pen. The 3D belongs to the one spot of the pen that was locked when the calibration began (tracker.spot); a second click
+   * lands some px beside it (8 px in one camera: about 7 more letters in 100 wrong). So look for that spot around the click first.
+   * Returns what lockAt() returns, plus sameSpot: true (found), false (not found: calibrate again), null (no calibration yet).
+   */
+  lockPen(tracker, xNorm, yNorm, blindfoldRatio, sampler) {
+    const spot = tracker.spot, hit = tracker.lockAt(xNorm, yNorm, blindfoldRatio, sampler);
+    if (!hit || this.source !== 'webcam' || !(this.stereoCalibModel || this.stereoCalib.active)) return hit ? { ...hit, sameSpot: null } : hit;
+    if (!spot) return { ...hit, sameSpot: false };
+    const fresh = { ...tracker };
+    Object.assign(tracker, spot, { spot, x: fresh.x, y: fresh.y, th: fresh.th, vx: 0, vy: 0, vth: 0, tpl: spot.anchor.slice(), bank: [spot.anchor], endCosts: [], lost: false, lostFrames: 0 });
+    const same = Boolean(tracker.trackFrame(performance.now(), blindfoldRatio, sampler, 384, 216)?.detected && tracker.lastScore > 0.6);
+    if (!same) Object.assign(tracker, fresh);
+    tracker.otherSpot = !same;
+    return { ...hit, sameSpot: same };
+  }
+
+  lockMessage(name, hit) {
+    if (hit.sameSpot === false) return `${name}, but at another spot of the pen than in the calibration: click again, or calibrate again.`;
+    if (hit.sameSpot) return `${name} at the same spot as in the calibration.`;
+    return `${name}: in the zoomed picture the cross must sit on the pen top and the two lines on the pen edges. If not, click again.`;
+  }
+
+  /**
+   * The picture around a click, never below the red line. Saved with every line, so that ml/retrack.mjs can lock on exactly the same
+   * spot of the pen when the films are tracked again. Null when the browser cannot read it.
+   */
+  lockPicture(videoEl, normX, normY, blindfoldRatio) {
+    try {
+      const W = videoEl.videoWidth, H = videoEl.videoHeight, k = Math.max(0.5, Math.min(2.5, W / 1280));
+      const x0 = Math.max(0, Math.floor(normX * W - 140 * k)), y0 = Math.max(0, Math.floor(normY * H - 50 * k));
+      const w = Math.min(W, Math.ceil(normX * W + 140 * k)) - x0, h = Math.min(Math.floor(blindfoldRatio * H), Math.ceil(normY * H + 140 * k)) - y0;
+      const c = document.createElement('canvas');
+      c.width = w; c.height = h;
+      c.getContext('2d').drawImage(videoEl, x0, y0, w, h, 0, 0, w, h);
+      return { x0, y0, w, h, png: c.toDataURL('image/png') };
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Zoomed live picture of what a tracker holds, with a cross at the tracked point and the two barrel edges it found.
+   * A click a few px beside the pen top locks on a sleeve or a highlight and still reports 98%: only looking shows it.
+   */
+  drawLockZoom(ctx, cw, horizonPx, videoEl, tracker, blindfoldRatio, tipX, tipY) {
+    const W = videoEl?.videoWidth, H = videoEl?.videoHeight, S = Math.min(132, cw * 0.36);
+    if (!W || !tracker?.active || !tracker.halfW) return;
+    const R = 42 * (W / 1280), z = S / (2 * R), left = tipX > cw - S - 60 && tipY < S + 50;
+    const x0 = left ? 10 : cw - S - 10, y0 = left ? 32 : 10;
+    if (y0 + S > horizonPx) return;
+    const sy = tracker.y - R, h = Math.min(2 * R, blindfoldRatio * H - sy);
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(x0, y0, S, S);
+    ctx.clip();
+    ctx.fillStyle = '#0c1016';
+    ctx.fillRect(x0, y0, S, S);
+    if (h > 1) ctx.drawImage(videoEl, tracker.x - R, sy, 2 * R, h, x0, y0, S, h * z);
+    ctx.translate(x0 + S / 2, y0 + S / 2);
+    ctx.strokeStyle = tracker.lost ? '#ff5a3c' : '#5fe0f0';
+    ctx.lineWidth = 1.25;
+    ctx.beginPath();
+    ctx.moveTo(-7, 0); ctx.lineTo(7, 0); ctx.moveTo(0, -7); ctx.lineTo(0, 7);
+    ctx.rotate(-tracker.th);
+    const e = tracker.halfW * (tracker.sv || 1) * z;
+    for (const v of [-e, e]) { ctx.moveTo(v, 0); ctx.lineTo(v, S); }
+    ctx.stroke();
+    ctx.restore();
+    ctx.strokeStyle = tracker.lost ? '#ff5a3c' : 'rgba(120, 210, 230, 0.7)';
+    ctx.lineWidth = 1.5;
+    ctx.strokeRect(x0, y0, S, S);
   }
 
   sampleVideoHdPatch(videoEl, { normX, normY, normW, normH, blindfoldRatio, maxW, maxH }) {
@@ -2041,7 +2118,7 @@ class PenTopStudioApp {
         if (this.source === 'clip' && typeof metadata?.mediaTime === 'number') {
           captureMs = metadata.mediaTime * 1000;
         }
-        this.processLoopTick(captureMs, token, metadata?.mediaTime ?? null, sharedClockMs);
+        this.processLoopTick(captureMs, token, metadata?.mediaTime ?? null, sharedClockMs, metadata?.presentedFrames);
       });
     } else {
       requestAnimationFrame((ts) => {
@@ -2051,7 +2128,7 @@ class PenTopStudioApp {
     }
   }
 
-  processLoopTick(timestampMs, token, mediaTimeSec, sharedClockMs = timestampMs) {
+  processLoopTick(timestampMs, token, mediaTimeSec, sharedClockMs = timestampMs, presented = null) {
     try {
       let imageData = null;
       let hasNewVideoFrame = false;
@@ -2138,7 +2215,7 @@ class PenTopStudioApp {
           }
         }
 
-        if (this.take && this.source === 'webcam') this.noteTakeFrame('cam1', sharedClockMs, track);
+        if (this.take && this.source === 'webcam') this.noteTakeFrame('cam1', sharedClockMs, track, presented);
 
         // Feed Cam 1 pose into Dual-Camera Stereo 3D ring buffer / calibration / recording when Stereo is active!
         if (this.source === 'webcam' && this.stereoEnabled) {
@@ -2486,6 +2563,7 @@ class PenTopStudioApp {
     } else if (this.hudTrail.length > 0) {
       this.hudTrail.length = 0;
     }
+    if (activeVideo) this.drawLockZoom(ctx, cw, horizonPx, activeVideo, this.directHd, this.vision.config.blindfoldRatio, track.tip ? track.tip.x * sx : 0, track.tip ? track.tip.y * sy : 1e9);
   }
 
   renderPassageCanvas() {
@@ -3037,25 +3115,31 @@ class PenTopStudioApp {
   /** One line before recording: ready, or what is still wrong. Checked once a second; never blocks anything. */
   updateReadyLine(nowMs) {
     const el = $('stereoReadyLine');
-    if (!el || nowMs - (this.readyMs || 0) < 1000 || this.stereoCalib.capturing) return;
-    this.readyMs = nowMs;
-    const bad = [], hint = [], cams = [['MacBook', this.directHd, this.video, this.measuredFps, 24], ['iPhone', this.stereoTracker, this.stereoVideo, this.stereoMeasuredFps, 40]];
-    for (const [name, tracker, video, fps, minFps] of cams) {
+    if (!el || this.stereoCalib.capturing) return;
+    const bad = [], hint = [], cams = [['MacBook', this.directHd, this.video, this.measuredFps, 24, 24], ['iPhone', this.stereoTracker, this.stereoVideo, this.stereoMeasuredFps, 40, 32]];
+    for (const [name, tracker, video, fps, minSent, minSeen] of cams) {
+      const age = nowMs - (name === 'iPhone' ? this.stereoFpsTimestamps : this.fpsTimestamps).at(-1);
+      if (!(age < 1000)) { bad.push(name === 'iPhone' ? 'iPhone: no picture (is it unlocked, in a call, or unplugged?)' : 'MacBook: no picture'); continue; }
+      if (video?.srcObject?.getVideoTracks?.()[0]?.getSettings?.().backgroundBlur) bad.push(`${name}: Portrait is on (green camera icon in the menu bar)`);
       if (!tracker.active) { bad.push(`${name}: click the pen top`); continue; }
       if (tracker.lost) bad.push(`${name}: pen lost`);
       if ((video?.videoWidth || 0) < 1280) bad.push(`${name}: picture is only ${video?.videoWidth || 0} px wide`);
-      if (fps && fps < minFps) bad.push(`${name}: only ${fps} frames a second`);
-      if (name === 'iPhone' && this.stereoDropPct >= 10) {
-        bad.push(`iPhone: dropping ~${Math.round(this.stereoDropPct)}% of frames (check USB-C cable / close heavy apps)`);
-      }
+      const sent = name === 'iPhone' ? Math.round(this.stereoCameraFps || fps) : fps;
+      if (sent && sent < minSent) bad.push(`${name}: the camera gives only ${sent} pictures a second (more light?)`);
+      else if (fps && fps < minSeen) bad.push(`${name}: this page keeps up with only ${fps} of ${sent} pictures a second (close other apps and tabs)`);
       if (tracker.marks < 4 && !(tracker.end?.C >= 20)) bad.push(`${name}: the pen top can hardly be told from what is behind it (more light, or a plain bright background)`);
       else if (tracker.marks < 12) hint.push(name);
     }
     if (!this.stereoCalibModel) bad.push('3D is not calibrated');
+    else if (this.stereoCalibStale) bad.push(`${this.stereoCalibStale}: calibrate again`);
+    else if (this.directHd.otherSpot || this.stereoTracker.otherSpot) bad.push('the pen was clicked at another spot than in the calibration: click again, or calibrate again');
     else if (this.calibrationDoubts?.(this.stereoCalibModel).length) bad.push('3D calibration is weak');
     if (this.missWatch?.bad) bad.push('tracking is off');
     const text = (bad.length ? `NOT READY: ${bad.join('; ')}.` : 'READY to record.') + (hint.length ? ` Tip: a strip of light tape around the pen, 1 cm below its top, holds the tracking better (${hint.join(' and ')}).` : '');
     if (el.textContent !== text) el.textContent = text;
+    // A phone that stops in the middle of a line (call, unlocked) sends no frames, so nothing else would say it before Save
+    const stopped = bad.find((b) => b.includes('no picture'));
+    if (stopped && this.kinematics.recording) this.setStatus(`STOP: ${stopped}`, 'recording');
   }
 
   showToast(message, ms = 2800) {
@@ -3129,10 +3213,6 @@ class PenTopStudioApp {
         return;
       }
       this.stereoStream = stream2;
-      this.stereoTargetFps = Math.round(stream2.getVideoTracks?.()[0]?.getSettings?.()?.frameRate || 60);
-      this.stereoPrevFrameMs = null;
-      this.stereoFrameIntervals = [];
-      this.stereoDropPct = 0;
       this.stereoVideo.srcObject = stream2;
       await this.stereoVideo.play();
       if (myToken !== this.stereoStartToken) {
@@ -3140,6 +3220,8 @@ class PenTopStudioApp {
         return;
       }
       this.stereoRunning = true;
+      clearInterval(this.readyTimer);
+      this.readyTimer = setInterval(() => this.updateReadyLine(performance.now()), 1000); // on a timer: a stopped camera sends no frames
       this.stereoEmptyOverlay?.classList.add('hidden');
       $('btnStopStereoCam')?.classList.remove('hidden');
       $('stereoSafariBanner')?.classList.add('hidden');
@@ -3171,16 +3253,18 @@ class PenTopStudioApp {
   }
 
   stopStereoCamera() {
+    if (this.stereoStream) this.stereoCalibStale = 'the iPhone camera was restarted since the calibration'; // touching the phone moves it
     this.stereoStartToken++;
     this.stereoLoopToken++;
     this.stereoRunning = false;
+    clearInterval(this.readyTimer);
     this.stereoTracker.unlock();
     this.stereoReconstructor.resetState();
     this.stereoFpsTimestamps = [];
     this.stereoMeasuredFps = 0;
-    this.stereoPrevFrameMs = null;
-    this.stereoFrameIntervals = [];
+    this.stereoFrames = [];
     this.stereoDropPct = 0;
+    this.stereoCameraFps = 0;
     this.stereoLastTrack = null;
     this.lastStereoCam1Sample = null;
     this.lastStereoCam2Sample = null;
@@ -3244,7 +3328,7 @@ class PenTopStudioApp {
             : typeof metadata?.presentationTime === 'number' && metadata.presentationTime > 0
               ? metadata.presentationTime
               : now;
-        this.processStereoTick(sharedMs, token);
+        this.processStereoTick(sharedMs, token, metadata?.presentedFrames);
       });
     } else {
       requestAnimationFrame((ts) => {
@@ -3281,7 +3365,7 @@ class PenTopStudioApp {
     }
   }
 
-  processStereoTick(sharedMs, token) {
+  processStereoTick(sharedMs, token, presented = null) {
     try {
       const vid = this.stereoVideo;
       if (vid && vid.readyState >= 2) {
@@ -3301,7 +3385,7 @@ class PenTopStudioApp {
           ? this.stereoTracker.trackFrame(sharedMs, this.stereoBlindfoldRatio, (req) => this.sampleStereoHdPatch(req), procW, procH, cam2Opts)
           : { detected: false, targetLocked: false, confidence: 0, paperPixelsInspected: 0 };
         this.stereoLastTrack = track2;
-        if (this.take) this.noteTakeFrame('cam2', sharedMs, track2);
+        if (this.take) this.noteTakeFrame('cam2', sharedMs, track2, presented);
 
         if (this.stereoTracker.active) {
           const s2 = track2.detected
@@ -3355,32 +3439,20 @@ class PenTopStudioApp {
           this.stereoFpsTimestamps.shift();
         }
         this.stereoMeasuredFps = this.stereoFpsTimestamps.length;
-        if (this.stereoPrevFrameMs !== null) {
-          const dtFrame = sharedMs - this.stereoPrevFrameMs;
-          if (dtFrame > 2 && dtFrame < 1000) {
-            this.stereoFrameIntervals.push({ t: nowUi, dt: dtFrame });
+        // The browser numbers the frames it gets, so the ones this page was too slow for can be counted. Time gaps cannot show them:
+        // a page that misses every second frame has perfectly even gaps.
+        if (Number.isFinite(presented)) {
+          this.stereoFrames.push([nowUi, presented]);
+          while (this.stereoFrames[0][0] < nowUi - 2000) this.stereoFrames.shift();
+          const [t0, n0] = this.stereoFrames[0], sent = presented - n0;
+          if (sent >= 12) {
+            this.stereoDropPct = Math.max(0, 100 * (1 - (this.stereoFrames.length - 1) / sent));
+            this.stereoCameraFps = (1000 * sent) / Math.max(1, nowUi - t0);
           }
-        }
-        this.stereoPrevFrameMs = sharedMs;
-        const dropCutoff = nowUi - 2000;
-        while (this.stereoFrameIntervals.length > 0 && this.stereoFrameIntervals[0].t < dropCutoff) {
-          this.stereoFrameIntervals.shift();
-        }
-        if (this.stereoFrameIntervals.length >= 12) {
-          const dts = this.stereoFrameIntervals.map((x) => x.dt).sort((a, b) => a - b);
-          const medDt = Math.max(8, dts[dts.length >> 1]);
-          let missed = 0;
-          for (const x of this.stereoFrameIntervals) {
-            if (x.dt > 1.6 * medDt) missed += Math.max(1, Math.round(x.dt / medDt) - 1);
-          }
-          this.stereoDropPct = (100 * missed) / Math.max(1, this.stereoFrameIntervals.length + missed);
-        } else {
-          this.stereoDropPct = 0;
         }
 
         if (nowUi - this.stereoLastTelMs >= 120) {
           this.stereoLastTelMs = nowUi;
-          this.updateReadyLine(nowUi);
           if (!this.stereoCalibModel) this.updateStereoTelemetry(track2, null);
           if (this.stereoCalib.capturing) {
             const k1 = ['wave1', 'pivot1', 'horiz1', 'vert1'][this.stereoCalib.step];
@@ -3557,6 +3629,7 @@ class PenTopStudioApp {
       ctx.fillStyle = theme.ray;
       ctx.fillText(tag, lx + 5, ly);
     }
+    if (this.stereoRunning) this.drawLockZoom(ctx, cw, horizonPx, this.stereoVideo, this.stereoTracker, this.stereoBlindfoldRatio, track2?.tip ? (track2.tip.x * cw) / procW : 0, track2?.tip ? (track2.tip.y * ch) / procH : 1e9);
   }
 
   startStereoCalibWizard() {
@@ -3568,6 +3641,7 @@ class PenTopStudioApp {
     if (!this.directHd.active || !this.stereoTracker.active) {
       return this.showToast('Click your pen cap on BOTH camera feeds to lock tracking first.');
     }
+    for (const t of [this.directHd, this.stereoTracker]) { t.spot = null; t.otherSpot = false; t.spot = { ...t }; } // see lockPen()
     const w1 = this.video.videoWidth || 1280, h1 = this.video.videoHeight || 720;
     const w2 = this.stereoVideo.videoWidth || 1280, h2 = this.stereoVideo.videoHeight || 720;
     const penMm = Math.max(90, Math.min(200, Number($('inpStereoPenMm')?.value) || 140));
@@ -3748,6 +3822,7 @@ class PenTopStudioApp {
         const plane = this.stereoCalibrator.solvePaperPlaneFromL(sc.horiz1, sc.horiz2, sc.vert1, sc.vert2);
         const model = this.stereoCalibrator.getCalibrationModel();
         this.stereoCalibModel = model;
+        this.stereoCalibStale = null;
         this.calibRecord = this.calibPending;
         this.stereoReconstructor.setCalibration(model);
         this.missWatch = null;

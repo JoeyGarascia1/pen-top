@@ -200,19 +200,23 @@
               </label>
               <label class="filming-check-item">
                 <input type="checkbox" data-film-check="rig" />
-                <span><strong>Rig &amp; effects:</strong> Chrome USB-C Continuity Cam, iPhone <strong>60°–75° front-left</strong> (35–45 cm), <strong>Center Stage / Portrait / Mac Voice Isolation OFF</strong>.</span>
+                <span><strong>Rig &amp; effects:</strong> Chrome USB-C Continuity Cam, iPhone <strong>60°–75° front-left</strong> (35–45 cm), in the green camera menu (top of the screen), for <strong>both</strong> cameras: <strong>Center Stage, Portrait, Studio Light, Reactions, Edge Light, Background all OFF</strong>, Voice Isolation OFF. iPhone on the charger, calls silenced (a call stops its camera).</span>
               </label>
               <label class="filming-check-item">
                 <input type="checkbox" data-film-check="line1" />
                 <span><strong>Line 1 gate:</strong> Film 1 line, run <code>python3 ml/check_sample.py --all</code>, confirm 0 BAD (and steady Cam 2 FPS) before filming 30+.</span>
               </label>
               <label class="filming-check-item">
+                <input type="checkbox" data-film-check="letters9" />
+                <span><strong>Letters:</strong> Film letter-sheet rows 1–9 first (about 5 minutes), run <code>python3 ml/letter_test.py</code>. A low score is only a hint, good tracking can score low too: stop only if <code>ml/check_sample.py</code> or a wrong line on the screen says the same. The other rows can wait.</span>
+              </label>
+              <label class="filming-check-item">
                 <input type="checkbox" data-film-check="sync" />
-                <span><strong>Per take:</strong> Print (don't join letters); do <strong>3 pen taps + 2 lamp flicks</strong> before &amp; after writing (double-take demo lines).</span>
+                <span><strong>Per take:</strong> Print (don't join letters). Press Record, write at once, stop after the last letter. <strong>No pen taps or lamp flicks in a line</strong>: they are saved as writing and spoil it. If you want a sync mark, do them in one test line and delete that sample (double-take demo lines).</span>
               </label>
               <label class="filming-check-item">
                 <input type="checkbox" data-film-check="after" />
-                <span><strong>After session:</strong> Photograph every page flat with a ruler; film <strong>5–10 lines + letter set on Day 2</strong> (held out from training).</span>
+                <span><strong>After session:</strong> Photograph every page flat with a ruler; film <strong>5–10 lines + letter rows 1–9 on Day 2</strong> (held out from training). Use sentences you have <strong>not filmed before</strong>: repeated ones score too well.</span>
               </label>
               <div class="filming-check-foot">
                 <span class="meta-caption">Zero paper px: drag both red lines above your notebook &amp; click pen cap on both feeds.</span>
@@ -580,9 +584,9 @@ NEVER THE PAPER</textarea>
             <span>Deep Read (dual-pose N-best voting)</span>
           </label>
           <label class="toggle-control">
-            <input id="chkUseBothModels" type="checkbox" checked />
+            <input id="chkUseBothModels" type="checkbox" />
             <span class="toggle-track" aria-hidden="true"></span>
-            <span>Combine 2-cam + 1-cam models (v6-Stereo + v4r)</span>
+            <span>Combine 2-cam + 1-cam models (v6-Stereo + v4r; no gain since the 4-hour model)</span>
           </label>
           <span id="neuralStatusNote" class="meta-caption">Standby · Loads on demand (9.5 MB FP16)</span>
         </div>
@@ -616,7 +620,7 @@ NEVER THE PAPER</textarea>
               <span>Record sound with the videos (the scratch of the pen, and anything said nearby; stays on this Mac)</span>
             </label>
             <p class="sync-reminder">
-              <strong>Sync reminder:</strong> Print clearly (don't join) · <strong>3 pen taps + 2 lamp flicks</strong> before &amp; after take · photo page with ruler.
+              <strong>Sync reminder:</strong> Print clearly (don't join) · write at once after pressing Record, <strong>no taps or lamp flicks in the line</strong> · photo page with ruler.
             </p>
             <div class="sub-panel-row">
               <button id="btnFtSaveSample" class="btn btn-primary btn-sm" type="button">Save Sample</button>

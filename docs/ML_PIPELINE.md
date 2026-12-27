@@ -115,6 +115,7 @@ Fine-tuning adapts either `PenTop v4r` (single-camera) or `PenTop v6-Stereo` (du
    ```bash
    python3 ml/check_sample.py                  # verify newest sample (clips, clocks, calibration, tracking slip)
    python3 ml/check_sample.py --all            # verify all saved samples
+   node ml/retrack.mjs --all                   # later, after a better tracker/calibration: redo saved lines from their films -> ml/data/personal-retracked
    python3 ml/letter_test.py --mode both       # independent 1-NN DTW shape test (separates tracking vs. reader errors!)
    node ml/score_samples.mjs --json base.json  # score 1-cam, 2-cam & combined (session-grouped CIs)
    python3 ml/board_focal.py cam1.webm cam2.webm  # optional: measure true focal lengths from a 10x7 checkerboard clip

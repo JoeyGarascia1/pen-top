@@ -153,7 +153,9 @@ const isLetterSheet = (d) => {
   return w.length >= 5 && w.filter((t) => t.length === 1).length >= 0.8 * w.length;
 };
 const isSlipped = (d) => (d.captureMeta?.takes || []).some((k) => Boolean(k?.offTrack));
-const dayOf = (d, f) => (String(d.savedAt || '').match(/^\d{4}-\d{2}-\d{2}/)?.[0]) || (f.match(/(\d{4}-\d{2}-\d{2})/)?.[1]) || 'unknown';
+// savedAt is UTC; a day here is this computer's own calendar day (as in ml/finetune_personal.py), so an evening session stays one day
+const localDay = (iso) => { const t = new Date(iso || NaN); return Number.isNaN(+t) ? '' : `${t.getFullYear()}-${String(t.getMonth() + 1).padStart(2, '0')}-${String(t.getDate()).padStart(2, '0')}`; };
+const dayOf = (d, f) => localDay(d.savedAt) || (f.match(/(\d{4}-\d{2}-\d{2})/)?.[1]) || 'unknown';
 const sessionOf = (d, f) => String(d.session || d.sessionId || d.captureMeta?.calibration?.id || dayOf(d, f));
 
 const rawAll = fs.readdirSync(DIR).filter((f) => f.startsWith('sample-') && f.endsWith('.json'))
@@ -169,6 +171,11 @@ const seen = new Map(); for (const s of S) seen.set(norm(s.d.text), (seen.get(no
 const dup = [...seen].filter(([, n]) => n > 1); if (LAST) S = S.filter((s, i) => !S.slice(i + 1).some((q) => norm(q.d.text) === norm(s.d.text)));
 if (!S.length) { console.log(`No matching sentence samples in ${DIR} (skipped ${skippedLetters} letter rows, ${skippedSlipped} slipped).`); process.exit(1); }
 const rows = S.map((s) => ({ f: s.f, ref: norm(s.d.text), split: s.d.promptSplit || '-', day: dayOf(s.d, s.f), session: sessionOf(s.d, s.f), note: [] }));
+// Lines an installed model was tuned on (ml/finetune_personal.py writes them down): fine to look at, not fair to compare on
+const tunedOn = (m) => { try { return JSON.parse(fs.readFileSync(`${APP}/models/${m}-meta.json`)).tunedOn || []; } catch { return []; } };
+const tunedFiles = { '1cam': new Set(tunedOn('pentop-ctc')), '2cam': new Set(tunedOn('pentop-v4-stereo')) };
+tunedFiles.both = new Set([...tunedFiles['1cam'], ...tunedFiles['2cam']]);
+const tuned = (r, k) => tunedFiles[k].has(r.f);
 const lpDump = [];
 for (const [key, build] of [['1cam', mono], ['2cam', stereo]]) {
   for (let i = 0; i < S.length; i++) {
@@ -228,6 +235,7 @@ for (const [i, r] of rows.entries()) {
 }
 const digits = (r) => /\d/.test(r.ref);
 const groups = [['all lines', () => true], ['test lines (sealed)', (r) => r.split === 'eval'], ['train lines', (r) => r.split === 'train'], ['without digits', (r) => !digits(r)], ['with digits', digits]];
+if (rows.some((r) => tuned(r, 'both'))) groups.splice(1, 0, ['not tuned on', (r, k) => tunedFiles[k].size && !tuned(r, k)], ['TUNED ON (flatters)', tuned]);
 if (allDays.length >= 2) {
   for (const d of allDays) groups.push([`day ${d}`, (r) => r.day === d]);
 }
@@ -236,11 +244,11 @@ if (allSessions.length >= 2 && allSessions.length <= 8) {
 }
 out(`\nPercent wrong [${allSessions.length >= 3 ? '95% session-grouped' : '95% line-level'}]  letters, words    letters, raw      words, words      words, raw`);
 for (const k of ['1cam', '2cam']) for (const [g, f] of groups) {
-  const R = rows.filter((r) => r[k] && f(r)); if (!R.length) continue;
+  const R = rows.filter((r) => r[k] && f(r, k)); if (!R.length) continue;
   out(`${k} ${pad(g, 20)} n=${pad(R.length, 3)} ` + [['words', 0], ['greedy', 0], ['words', 1], ['greedy', 1]].map(([m, c]) => pad(ci(R, (Q) => (100 * Q.reduce((a, r) => a + r[k][m][c][0], 0)) / Q.reduce((a, r) => a + r[k][m][c][1], 0)), 18)).join(''));
 }
 for (const [g, f] of groups) {
-  const R = rows.filter((r) => r.both && f(r)); if (!R.length) continue; const q = (c) => ci(R, (Q) => (100 * Q.reduce((a, r) => a + r.both.words[c][0], 0)) / Q.reduce((a, r) => a + r.both.words[c][1], 0));
+  const R = rows.filter((r) => r.both && f(r, 'both')); if (!R.length) continue; const q = (c) => ci(R, (Q) => (100 * Q.reduce((a, r) => a + r.both.words[c][0], 0)) / Q.reduce((a, r) => a + r.both.words[c][1], 0));
   out(`both ${pad(g, 20)} n=${pad(R.length, 3)} ${pad(q(0), 18)}${pad('', 18)}${pad(q(1), 18)}`);
 }
 const both = rows.filter((r) => r['1cam'] && r['2cam']);
@@ -286,7 +294,8 @@ if (comparePath) {
   const prevMap = new Map(prevRows.map((p) => [p.f, p]));
   out(`\nPaired comparison vs ${comparePath} (new minus old; negative = better):`);
   for (const k of ['1cam', '2cam', 'both']) {
-    const pairs = rows.filter((r) => r[k] && prevMap.get(r.f)?.[k]).map((r) => ({ cur: r[k], prev: prevMap.get(r.f)[k], session: r.session }));
+    const left = rows.filter((r) => tuned(r, k) && r[k] && prevMap.get(r.f)?.[k]).length;
+    const pairs = rows.filter((r) => !tuned(r, k) && r[k] && prevMap.get(r.f)?.[k]).map((r) => ({ cur: r[k], prev: prevMap.get(r.f)[k], session: r.session }));
     if (pairs.length < 3) continue;
     const diffFn = (c) => (Q) => {
       const nErr = Q.reduce((a, p) => a + p.cur.words[c][0], 0), oErr = Q.reduce((a, p) => a + p.prev.words[c][0], 0);
@@ -295,7 +304,7 @@ if (comparePath) {
     };
     const wins = pairs.filter((p) => p.cur.words[0][0] < p.prev.words[0][0]).length;
     const losses = pairs.filter((p) => p.cur.words[0][0] > p.prev.words[0][0]).length;
-    out(`  ${pad(k, 5)} n=${pairs.length}  letters ${ci(pairs, diffFn(0))}  words ${ci(pairs, diffFn(1))}  (better ${wins}, worse ${losses}, tied ${pairs.length - wins - losses})`);
+    out(`  ${pad(k, 5)} n=${pairs.length}  letters ${ci(pairs, diffFn(0))}  words ${ci(pairs, diffFn(1))}  (better ${wins}, worse ${losses}, tied ${pairs.length - wins - losses})${left ? `  [${left} lines left out: this model was tuned on them]` : ''}`);
   }
 }
 for (const r of rows) for (const k of ['1cam', '2cam']) if (r[k]) delete r[k].net;

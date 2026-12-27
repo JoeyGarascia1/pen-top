@@ -33,6 +33,7 @@ import shutil
 import subprocess
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 
 import numpy as np
@@ -390,8 +391,10 @@ def slipped(obj):
 
 def sample_day(obj, fname: str) -> str:
     saved = str(obj.get("savedAt") or "")
-    if len(saved) >= 10 and saved[4:5] == "-" and saved[7:8] == "-":
-        return saved[:10]
+    try:                                          # savedAt is UTC: an evening in New York is already the next day there, so use this Mac's own calendar day
+        return datetime.fromisoformat(saved.replace("Z", "+00:00")).astimezone().strftime("%Y-%m-%d")
+    except ValueError:
+        pass
     import re as _re
     m = _re.search(r"(\d{4}-\d{2}-\d{2})", str(fname))
     return m.group(1) if m else "unknown"
@@ -890,6 +893,9 @@ def main():
     holdout_day = ""
     if args.holdout_day:
         holdout_day = all_days[-1] if (args.holdout_day.lower() == "latest" and len(all_days) >= 2) else args.holdout_day
+        if holdout_day not in all_days:           # never go on silently: every line would be trained on
+            print(f"--holdout-day {args.holdout_day}: no such day. Recordings are from: {', '.join(all_days) or 'unknown days'}. Nothing was trained. Film on a second day, or leave this option out.")
+            sys.exit(1)
     elif len(all_days) >= 2:
         print(f"Note: found recordings across {len(all_days)} days ({', '.join(all_days)}). Pass --holdout-day latest to keep {all_days[-1]} as a strict cross-day test set.")
 
@@ -1200,6 +1206,15 @@ def main():
         model.load_state_dict(ckpt["model_state"])
         xd_pre_g, _, xd_pre_b, xd_pre_bw = eval_personal(model, cross_day_items)
         xd_post_g, _, xd_post_b, xd_post_bw = eval_personal(ema_model, cross_day_items)
+        known = {it[text_idx] for it in train_items}
+        again = [it for it in cross_day_items if it[text_idx] in known]
+        if again:                                 # a sentence that was tuned on is read better on any day, so it says little about new sentences
+            print(f"WARNING: {len(again)} of the {len(cross_day_items)} second-day lines repeat sentences that were trained on, so the line below flatters. Film other sentences on the second day.", flush=True)
+            fresh = [it for it in cross_day_items if it[text_idx] not in known]
+            if fresh:
+                _, _, f0, _ = eval_personal(model, fresh)
+                _, _, f1, _ = eval_personal(ema_model, fresh)
+                print(f"  only the {len(fresh)} new sentences: beam {f0:.2f}% -> {f1:.2f}%", flush=True)
         print(f"Cross-day holdout ({len(cross_day_items)} lines, NEVER trained on): greedy {xd_pre_g:.2f}% -> {xd_post_g:.2f}%, beam {xd_pre_b:.2f}% -> {xd_post_b:.2f}% (WER {xd_pre_bw:.1f}% -> {xd_post_bw:.1f}%)", flush=True)
 
     ckpt_prefix = ("pentop_v5_stereo_personal" if in_features >= F_STEREO_V5 else "pentop_v4_stereo_personal") if use_stereo else "pentop_ctc_personal"
@@ -1226,7 +1241,10 @@ def main():
     print(f"\nPersonal fine-tuning complete in {(time.time()-t0)/60:.1f} min! Saved {out_ckpt.name}")
     print(f"Personal CER: greedy {pre_g:.2f}% -> {g_cer:.2f}%, beam {pre_b:.2f}% -> {b_cer:.2f}%{base_msg}")
 
-    print(f"Chance that tuning helps on unseen prompts (paired, {'cross-validation' if cv_better is not None else str(len(val_after)) + ' held-out lines'}): {100 * p_better:.0f}%")
+    if args.refit_all and cv_better is None:      # the sealed lines were trained on in this run
+        print("The personal score above is NOT a test: --refit-all trained on those lines too, and the install check on them is off. Judge by the second-day line, by --folds, or by the run without --refit-all.")
+    else:
+        print(f"Chance that tuning helps on unseen prompts (paired, {'cross-validation' if cv_better is not None else str(len(val_after)) + ' held-out lines'}): {100 * p_better:.0f}%")
     if args.dry_run:
         print("Dry run: browser model left unchanged.")
         return
@@ -1261,6 +1279,11 @@ def main():
         subprocess.run([sys.executable, str(ROOT / "export_v4.py"), "--ckpt", str(out_ckpt), "--out", str(live), "--steps", str(max_steps)], check=True)
     else:
         subprocess.run([sys.executable, str(ROOT / "export_onnx.py"), "--ckpt", str(out_ckpt)], check=True)
+    if meta_p.exists():                           # ml/score_samples.mjs keeps these lines out of the before/after comparison
+        m = json.loads(meta_p.read_text())
+        m["tunedOn"] = sorted({it[fname_idx] for it in train_items})
+        meta_p.write_text(json.dumps(m, indent=2))
+    print(f"PRIVATE: models/{live_name} now holds your handwriting style and git tracks that file. Do not commit or push it. To undo: copy models/{backup.name} back over it (and {live.stem}.base-meta.json over {meta_p.name}).")
     print("Done! Hard-refresh http://localhost:4173 to use your personalized PenTop neural model.")
 
 

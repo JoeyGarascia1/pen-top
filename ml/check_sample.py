@@ -151,7 +151,7 @@ def check(path, brief=False):
     for cam in ("cam1", "cam2") if two else ("cam1",):
         m = meta.get(cam) or {}
         sett = m.get("settings") or {}
-        odd = [k for k in ("faceFraming", "backgroundBlur", "eyeGazeCorrection") if sett.get(k)]
+        odd = [k for k in ("backgroundBlur",) if sett.get(k)]  # Chrome tells a page about Portrait only, not about Center Stage, Reactions, Studio or Edge Light
         if odd:
             say("BAD", f"{cam}: camera effect on: {', '.join(odd)}")
         T = streams(S, cam)
@@ -164,12 +164,15 @@ def check(path, brief=False):
                 med_dt = max(1.0, med(dt))
                 run = max((len(r) for r in "".join("1" if v else "0" for v in lost).split("0")), default=0)
                 share = 100 * lost.mean()
-                gaps = int((dt > 1.6 * med_dt).sum())
-                missed_est = int(np.sum(np.where(dt > 1.6 * med_dt, np.maximum(1, np.round(dt / med_dt) - 1), 0)))
-                drop_pct = 100.0 * missed_est / max(1, len(tt) + missed_est)
-                fps_est = 1000.0 / med_dt
-                tag = "BAD" if (share >= 15 or drop_pct >= 15 or fps_est < 20) else ("WARN" if (share >= 3 or drop_pct >= 8 or fps_est < 24) else "OK")
-                say(tag, f"{name} track: {len(tt)} frames, {fps_est:.0f} fps, est. drop {drop_pct:.1f}% ({gaps} gaps, longest {dt.max():.0f} ms), pen lost {share:.1f}% (longest {run * med_dt:.0f} ms)")
+                # Single missed frames hardly hurt the reading (15-30% of a 60 fps camera: 1-2 more letters in 100 wrong, every second one: 3-5), holes of
+                # a tenth of a second and more do (15% of the time in such holes: 7-11 more). The films hold the frames this page missed.
+                span = max(1.0, tt[-1] - tt[0])
+                rate = 1000.0 * (len(tt) - 1) / span
+                hole = 100.0 * dt[dt > 100].sum() / span
+                sent = next((c.get("framesSent") for t in meta.get("takes") or [] for c in [(t.get("cams") or {}).get(cam) or {}] if c.get("clip") == clip), None)
+                miss_txt = f", {100 * max(0, 1 - len(tt) / sent):.0f}% of the camera's frames missed" if sent else ""
+                tag = "BAD" if (share >= 15 or hole >= 10 or rate < 20) else ("WARN" if (share >= 3 or hole >= 2 or rate < (24 if cam == "cam1" else 32)) else "OK")
+                say(tag, f"{name} track: {len(tt)} frames, {rate:.0f} a second{miss_txt}, {hole:.1f}% of the time in holes over 100 ms (longest gap {dt.max():.0f} ms), pen lost {share:.1f}% (longest {run * med_dt:.0f} ms)")
             elif clip or two:
                 say("BAD", f"{name}: no raw track saved")
             if not f or not f.is_file():

@@ -22,7 +22,8 @@ venv/
 ml/data/
 ml/checkpoints/*.pt
 models/pentop-ctc-fp32.onnx
-models/pentop-ctc.base.onnx
+models/*.base.onnx
+models/*.base-meta.json
 
 # Private recordings and captures
 captures/
