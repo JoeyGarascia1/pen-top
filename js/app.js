@@ -221,6 +221,7 @@ class PenTopStudioApp {
     this.sampleTakes = []; // finished takes of the current prompt
     this.calibRecord = null; // raw data and clips of the 3D calibration in use
     this.calibPending = null; // the same for a calibration still under way, or one that failed
+    this.calibUploadJobs = []; // in-flight calibration step uploads awaited before saving a sample
     this.savingSample = false;
 
     // Scale- & translation-invariant 4-step calibration wizard state
@@ -1293,7 +1294,7 @@ class PenTopStudioApp {
     if (this.stream) {
       this.stream.getTracks().forEach((t) => t.stop());
       this.stream = null;
-      this.stereoCalibStale = 'the MacBook camera was restarted since the calibration';
+      this.markStereoCalibStale('the MacBook camera was restarted since the calibration');
     }
     this.closeMic();
     this.video.srcObject = null;
@@ -1817,7 +1818,7 @@ class PenTopStudioApp {
   lockPen(tracker, xNorm, yNorm, blindfoldRatio, sampler) {
     const spot = tracker.spot, hit = tracker.lockAt(xNorm, yNorm, blindfoldRatio, sampler);
     if (!hit || this.source !== 'webcam' || !(this.stereoCalibModel || this.stereoCalib.active)) return hit ? { ...hit, sameSpot: null } : hit;
-    if (!spot) return { ...hit, sameSpot: false };
+    if (!spot?.anchor) return { ...hit, sameSpot: false };
     const fresh = { ...tracker };
     Object.assign(tracker, spot, { spot, x: fresh.x, y: fresh.y, th: fresh.th, vx: 0, vy: 0, vth: 0, tpl: spot.anchor.slice(), bank: [spot.anchor], endCosts: [], lost: false, lostFrames: 0 });
     const same = Boolean(tracker.trackFrame(performance.now(), blindfoldRatio, sampler, 384, 216)?.detected && tracker.lastScore > 0.6);
@@ -2907,6 +2908,10 @@ class PenTopStudioApp {
     const sampleId = `${stamp}-${rand}`;
 
     try {
+      // Wait for any in-flight calibration step uploads (e.g. Step 4 vert clip) so every sample holds all 4 steps
+      if (this.calibUploadJobs?.length) {
+        await Promise.allSettled(this.calibUploadJobs);
+      }
       // Upload each take's clips; `clips` keeps the first take's names, `captureMeta.takes` lists every take with its frame times
       const clips = {};
       const savedTakes = [];
@@ -2996,11 +3001,18 @@ class PenTopStudioApp {
       const sounds = savedTakes.map((k) => k.sound).filter(Boolean), mute = sounds.find((k) => k.note || !k.clip);
       if (sounds.length > 0) this.setStatus(mute ? `Saved, sound ${mute.clip ? 'incomplete' : 'missing'}: ${mute.note || 'nothing was recorded'}` : 'Saved with sound', 'ready');
       $('ftSavedCount').textContent = `${data.count} personal sample${data.count === 1 ? '' : 's'} saved (aim for 20–50)`;
+      const slippedTake = savedTakes.find((k) => k.offTrack);
       const clipNote = clips.cam1 && clips.cam2 ? ' + Cam 1/2 videos' : clips.cam1 ? ' + Cam 1 video' : ' WITHOUT video';
-      this.showToast(`Saved sample #${data.count}${clipNote} ("${text}")`);
-      // Advance prompt & clear sheet cleanly (clearPassage preserves ftPromptIdx!)
+      if (slippedTake) {
+        const mm = Number.isFinite(slippedTake.worstMissMm) ? `${slippedTake.worstMissMm.toFixed(1)} mm` : '> 2.5 mm';
+        this.showToast(`Saved sample #${data.count}, BUT tracking slipped (${mm}) — check_sample/tuning will reject it. Recalibrate and record this prompt again!`, 15000);
+      } else {
+        this.showToast(`Saved sample #${data.count}${clipNote} ("${text}")`);
+      }
+      // Advance prompt & clear sheet cleanly (keep the same prompt ready if tracking slipped so you can redo it!)
       const shownIdx = this.ftSet === 'letters' ? letterIdx : deckIdx;
-      if (shownIdx < 0 || shownIdx === this.ftPromptIdx) this.advanceFtPrompt();
+      if (slippedTake) this.showFtPrompt(this.ftPromptIdx);
+      else if (shownIdx < 0 || shownIdx === this.ftPromptIdx) this.advanceFtPrompt();
       else this.showFtPrompt(this.ftPromptIdx); // a repeated line: go back to where the deck was
       this.clearPassage();
     } catch (err) {
@@ -3252,8 +3264,19 @@ class PenTopStudioApp {
     }
   }
 
+  markStereoCalibStale(reason) {
+    if (!this.stereoCalibModel) return;
+    this.stereoCalibStale = reason;
+    const badge = $('stereoCalibBadge');
+    if (badge) {
+      badge.textContent = '3D stale: calibrate again';
+      badge.className = 'meta-badge stereo-badge';
+    }
+    this.updateReadyLine(performance.now());
+  }
+
   stopStereoCamera() {
-    if (this.stereoStream) this.stereoCalibStale = 'the iPhone camera was restarted since the calibration'; // touching the phone moves it
+    const hadStream = Boolean(this.stereoStream);
     this.stereoStartToken++;
     this.stereoLoopToken++;
     this.stereoRunning = false;
@@ -3284,6 +3307,8 @@ class PenTopStudioApp {
     if ($('telStereoFps')) $('telStereoFps').textContent = '—';
     if ($('telStereoMiss')) $('telStereoMiss').textContent = '—';
     if ($('telStereoZ')) $('telStereoZ').textContent = '—';
+    if (hadStream) this.markStereoCalibStale('the iPhone camera was restarted since the calibration'); // touching the phone moves it
+    else this.updateReadyLine(performance.now());
   }
 
   sampleStereoHdPatch({ normX, normY, normW, normH, blindfoldRatio, maxW, maxH }) {
@@ -3660,6 +3685,7 @@ class PenTopStudioApp {
       vert1: [], vert2: [],
     };
     this.calibPending = { id: new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19), penLengthMm: penMm, cam1: { w: w1, h: h1 }, cam2: { w: w2, h: h2 }, steps: [] };
+    this.calibUploadJobs = [];
     $('stereoCalibBox')?.classList.remove('hidden');
     $('stereoBumpBanner')?.classList.add('hidden');
     this.updateStereoWizardUI();
@@ -3675,6 +3701,8 @@ class PenTopStudioApp {
 
   resetStereoCalibration() {
     this.stereoCalibModel = null;
+    this.stereoCalibStale = null;
+    for (const t of [this.directHd, this.stereoTracker]) { t.spot = null; t.otherSpot = false; }
     this.stereoReconstructor.setCalibration(null);
     $('btnStereoCalibReset')?.classList.add('hidden');
     $('stereoBumpBanner')?.classList.add('hidden');
@@ -3685,6 +3713,7 @@ class PenTopStudioApp {
       badge.textContent = 'Uncalibrated';
       badge.className = 'meta-badge stereo-badge';
     }
+    this.updateReadyLine(performance.now());
     this.showToast('Stereo 3D calibration cleared');
   }
 
@@ -3707,13 +3736,14 @@ class PenTopStudioApp {
     const step = { step: ['wave', 'pivot', 'horiz', 'vert'][stepNo], result, take: null };
     rec.steps.push(step);
     const stem = `calib-${rec.id}-${rec.steps.length}-${step.step}`;
-    this.endTake(take)
+    const job = this.endTake(take)
       .then(() => this.uploadTake(take, stem))
       .then((t) => { step.take = t; })
       .catch((err) => {
         step.take = { error: err.message };
         this.showToast(`Calibration video not saved: ${err.message}`, 12000);
       });
+    this.calibUploadJobs.push(job);
   }
 
   updateStereoWizardUI() {
