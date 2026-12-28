@@ -700,8 +700,10 @@ def run_mode(loaded: list, mode: str, args):
             verdict = f"TRACKING KEEPS THE LETTER SHAPES ({acc:.0f}%, {high} or more). If sentences are still read badly, tune the reader (ml/finetune_personal.py)."
         elif acc >= low:
             verdict = f"USABLE, WITH SOME TRACKER NOISE ({acc:.0f}%, {low}-{high}). Go by the sentence scores (ml/score_samples.mjs). Tuning is still worth trying."
+        elif acc >= low - 5:                                    # clean simulated sheets scored 27-41%, spoiled ones 13-31%: here the two overlap
+            verdict = f"UNCLEAR ({acc:.0f}%, just under {low}). Do not stop filming for this alone: go by ml/check_sample.py --all and the sentence scores (ml/score_samples.mjs)."
         else:
-            verdict = f"TRACKING SPOILS THE LETTER SHAPES ({acc:.0f}%, under {low}). Look for sliding along the pen, a wobbling angle or a moved camera (ml/check_sample.py --all) before filming more."
+            verdict = f"TRACKING SPOILS THE LETTER SHAPES ({acc:.0f}%, under {low - 5}). Look for sliding along the pen, a wobbling angle or a moved camera (ml/check_sample.py --all) before filming more."
         print(f"\nVERDICT [{mode.upper()}]: {verdict}")
 
     return {

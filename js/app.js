@@ -2241,6 +2241,10 @@ class PenTopStudioApp {
       this.renderPassageCanvas();
     } else {
       if (this.stereoCalib.capturing) return this.showToast('Finish or cancel the calibration step first.');
+      // 3D is off while the calibration box is open: a line written now would be saved from one camera only
+      if (this.source === 'webcam' && this.stereoEnabled && this.stereoCalib.active) {
+        return this.showToast('The calibration is still open: finish its 4 steps, or press Cancel there, then record.', 8000);
+      }
       // Invalidate any in-flight Neon decode & clear stale results!
       this.decodeToken++;
       const readBtn = $('btnReadPassage');
@@ -2838,6 +2842,8 @@ class PenTopStudioApp {
       const stereoCalib = this.stereoCalibModel || this.lastStereoCalibModel || null;
       const zThreshMm = stereoCalib?.zThreshMm ?? 1.0;
       const cam1Size = this.video?.videoWidth ? { width: this.video.videoWidth, height: this.video.videoHeight } : undefined;
+      const flat = hasStereo ? this.kinematics.lines.filter((l) => l.mode !== 'stereo' && l.samples?.length >= 4).map((l) => l.number) : [];
+      if (flat.length > 0) this.showToast(`Line ${flat.join(', ')} was written without 3D, so it is not part of this reading.`, 8000);
       const neuralRes = await this.neuralRecognizer.decodeKinematics(this.kinematics, { zThreshMm, cam1Size, stereoCalib });
       this.updateNeuralStatusNote();
       if (neuralRes) return neuralRes;
@@ -3983,6 +3989,7 @@ class PenTopStudioApp {
         tracker: t,
         spot: t.spot || null,
         otherSpot: Boolean(t.otherSpot),
+        anchor: t.anchor,
       }));
     }
     this.lastStereoMissMm = null;
@@ -4018,9 +4025,13 @@ class PenTopStudioApp {
     if (this.stereoCalibBackup) {
       for (const b of this.stereoCalibBackup) {
         b.tracker.spot = b.spot;
-        b.tracker.otherSpot = b.otherSpot;
+        // A click made while the box was open may sit at another place of the pen than the calibration that is kept
+        b.tracker.otherSpot = b.otherSpot || (Boolean(this.stereoCalibModel) && b.tracker.anchor !== b.anchor);
       }
       this.stereoCalibBackup = null;
+      if (this.stereoCalibModel && (this.directHd.otherSpot || this.stereoTracker.otherSpot)) {
+        this.showToast('The earlier calibration is kept, but the pen was clicked again: click the pen top once more in both pictures.', 10000);
+      }
     }
     $('stereoCalibBox')?.classList.add('hidden');
   }

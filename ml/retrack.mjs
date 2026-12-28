@@ -422,7 +422,7 @@ async function redo(file, opt) {
   const baseName = path.basename(file);
   const { model, note, rec } = await calibrationOf(S, opt, baseName), recon = new StereoReconstructor(model), k = new PassageKinematicsRecorder(), say = [];
   k.setConfig({ autoLineWrap: false });
-  const newTakes = [], segs = (S.stereoRawLines || []).map((l) => [l.cam1, l.cam2].map((a) => [a[0]?.t ?? Infinity, a[a.length - 1]?.t ?? -Infinity]));
+  const newTakes = [], segs = (S.stereoRawLines || []).map((l, i) => [...[l.cam1, l.cam2, (S.lines[i] || []).filter((p) => !p.gap)].map((a) => [a[0]?.t ?? Infinity, a[a.length - 1]?.t ?? -Infinity])]);
   const lockId = meta.calibration?.id ?? baseName;
   for (let ti = 0; ti < takes.length; ti++) {
     const take = takes[ti];
@@ -438,11 +438,12 @@ async function redo(file, opt) {
     if (ti > 0 && ((segs.length === takes.length && takes.length > 1) || (segs.length > takes.length && here.length >= 1))) {
       k.startNewLine();
     }
-    const parts = here.length > 1 ? here.map(([a, b]) => [all[0].filter((s) => s.t >= a[0] - 1 && s.t <= a[1] + 1), all[1].filter((s) => s.t >= b[0] - 1 && s.t <= b[1] + 1)]) : [all];
+    // A line that the app cut out of a take was saved with 250 ms of raw frames on both sides: the sweep back to the next row is not writing
+    const parts = here.length > 1 ? here.map(([a, b, own]) => [all[0].filter((s) => s.t >= a[0] - 1 && s.t <= a[1] + 1), all[1].filter((s) => s.t >= b[0] - 1 && s.t <= b[1] + 1), own[0] >= b[0] - 50 && own[1] <= b[1] + 50 ? own : null]) : [all];
     const takeSeries = [];
-    parts.forEach(([a, b], i) => {
+    parts.forEach(([a, b, own], i) => {
       if (i) k.startNewLine();
-      const L = k.currentLine, series = recon.reconstructSeries(a, b);
+      const L = k.currentLine, series = recon.reconstructSeries(a, b).filter((s) => !own || (s.t >= own[0] - 20 && s.t <= own[1] + 20));
       takeSeries.push(series);
       if (series.length >= 4) k.replaceLineRangeWithStereoSeries(L, L.samples.length, series);
       (L._stereoSegments ??= []).push({ cam1: a, cam2: b });

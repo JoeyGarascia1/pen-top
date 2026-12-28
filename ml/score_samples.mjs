@@ -101,8 +101,9 @@ const back = (a) => a.map((s) => ({ t: s.t, x: s.x, y: s.y, ux: s.ux, uy: s.uy, 
 const num = (v) => (Number.isFinite(v) ? v : NaN);
 const stereo = (d) => {
   if (!d.lines.some((l) => l.some((p) => Number.isFinite(p.xMm)))) return null;
-  if (RESOLVE && d.stereoRawLines?.length && d.stereoCalib) return d.stereoRawLines.map((l) => {
-    return new StereoReconstructor(d.stereoCalib).reconstructSeries(back(l.cam1), back(l.cam2)).filter((q) => q?.valid)
+  if (RESOLVE && d.stereoRawLines?.length && d.stereoCalib) return d.stereoRawLines.map((l, i) => {
+    const own = d.stereoRawLines.length > 1 ? (d.lines[i] || []).filter((p) => !p.gap) : []; // raw rows of a line cut out of a take reach 250 ms past it
+    return new StereoReconstructor(d.stereoCalib).reconstructSeries(back(l.cam1), back(l.cam2)).filter((q) => q?.valid && (!own.length || (q.t >= own[0].t - 20 && q.t <= own.at(-1).t + 20)))
       .map((q) => ({ xMm: q.xMm, yMm: q.yMm, zMm: q.zMm ?? 0, zValid: Boolean(q.zValid), missMm: q.missMm ?? 0, dxPage: num(q.dPage?.[0]), dyPage: num(q.dPage?.[1]), dzPage: num(q.dPage?.[2]), t: q.t, rawPenDown: Boolean(q.penDown), gap: false }));
   });
   return d.lines.map((l) => l.map((p) => (p.gap ? gap(p.t) : { ...p, dxPage: num(p.dxPage), dyPage: num(p.dyPage), dzPage: num(p.dzPage), missMm: p.missMm ?? 0.5, rawPenDown: Boolean(p.penDown), gap: false })));

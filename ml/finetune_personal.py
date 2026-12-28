@@ -1145,8 +1145,9 @@ def main():
     e_floats = [v for v in ema_model.state_dict().values() if v.is_floating_point()]
     m_floats = [v for v in model.state_dict().values() if v.is_floating_point()]
 
-    raw_ver = ckpt.get("version") or meta_obj.get("version")
-    if raw_ver:
+    # The installed model's own label: the two-camera checkpoint calls itself just "v4", but the app knows a two-camera model by "stereo"
+    raw_ver = (meta_obj.get("version") if meta_obj.get("inFeatures") == in_features else None) or ckpt.get("version")
+    if raw_ver and ("stereo" in str(raw_ver)) == bool(use_stereo):
         base_ver = str(raw_ver).removesuffix("-personal")
     elif use_stereo:
         base_ver = "v6-stereo" if in_features >= F_STEREO_V5 else "v4-stereo"
