@@ -127,7 +127,9 @@ def extract_row_series(obj: dict, mode: str):
     mirror_x = obj.get("mirrorX", True) is not False
     flat = bool(obj.get("invertY", False))
     y_gain = float(obj.get("yGain", 1.41))
-    aspect = 0.5625
+    w = float(((obj.get("captureMeta") or {}).get("cam1") or {}).get("width") or 1280)
+    h = float(((obj.get("captureMeta") or {}).get("cam1") or {}).get("height") or 720)
+    aspect = h / max(1.0, w)
     x = (1.0 - tx) if mirror_x else tx
     y = (aspect - ty) if flat else ty
     y = aspect * 0.5 + (y - aspect * 0.5) * y_gain
@@ -356,7 +358,7 @@ def _reader():
 def _align(lp: np.ndarray, ids: list) -> list:
     """Middle output frame of every character of a known text (CTC Viterbi), or [] if the text does not fit."""
     n_t, n_s = len(lp), 2 * len(ids) + 1
-    if n_t < len(ids) + 1:
+    if not ids or n_t < len(ids) + 1:
         return []
     ext = np.zeros(n_s, dtype=int)
     ext[1::2] = ids
@@ -371,6 +373,8 @@ def _align(lp: np.ndarray, ids: list) -> list:
         back[t] = moves.argmax(0)
         dp = moves[back[t], np.arange(n_s)] + emit[t]
     s = n_s - 1 if dp[-1] >= dp[-2] else n_s - 2
+    if dp[s] < -1e12:
+        return []
     path = np.zeros(n_t, dtype=int)
     for t in range(n_t - 1, -1, -1):
         path[t] = s
@@ -411,11 +415,15 @@ def segment_row_with_reader(obj: dict, chars: list, x, y, z, t):
     char_w = max(1e-3, float(np.percentile(xs, 98) - np.percentile(xs, 2)) / k)
     dt = np.maximum(1e-3, np.diff(t))
     gain = np.diff(xs) / char_w - 2.0 * dt + 0.6 * dt * np.clip(zs[1:] - 1.0, -1.0, 2.0)
+    n_gain = len(gain)
+    if any(c >= n_gain for c in centre[:-1]):
+        return None
     cuts = []
     for i in range(k - 1):                                      # stretch with the most rightward travel between two letter centres
-        a, b = centre[i], max(centre[i] + 3, centre[i + 1])
+        a = centre[i]
+        b = min(n_gain, max(centre[i] + 3, centre[i + 1]))
         best, run, s = (-1e9, a, b), 0.0, a
-        for j in range(a, min(b, len(gain))):
+        for j in range(a, b):
             if run <= 0:
                 run, s = 0.0, j
             run += gain[j]
@@ -426,24 +434,9 @@ def segment_row_with_reader(obj: dict, chars: list, x, y, z, t):
     for i in range(k):
         a = cuts[i - 1][1] if i else max(0, centre[0] - (centre[1] - centre[0]) // 2)
         b = cuts[i][0] + 1 if i < k - 1 else min(n, centre[-1] + (centre[-1] - centre[-2]) // 2 + 1)
-        spans.append((a, max(a + 4, b)) if a + 4 <= n else (max(0, n - 4), n))
+        a = min(a, max(0, n - 4))
+        spans.append((a, max(a + 4, min(n, b))))
     return spans, {"method": "reader", "n_runs": k, "med_lift_mm": float("nan")}
-
-
-def dtw_distance(a: np.ndarray, b: np.ndarray, band: int = DTW_BAND) -> float:
-    """Fast Sakoe-Chiba banded DTW between two (N, D) templates."""
-    n = len(a)
-    # Pairwise Euclidean step cost (N x N)
-    diff = a[:, None, :] - b[None, :, :]
-    cost = np.sqrt(np.sum(diff * diff, axis=2))
-    dp = np.full((n + 1, n + 1), np.inf, dtype=np.float64)
-    dp[0, 0] = 0.0
-    for i in range(1, n + 1):
-        j0 = max(1, i - band)
-        j1 = min(n, i + band)
-        for j in range(j0, j1 + 1):
-            dp[i, j] = cost[i - 1, j - 1] + min(dp[i - 1, j], dp[i, j - 1], dp[i - 1, j - 1])
-    return float(dp[n, n] / n)
 
 
 def compute_distance_matrix(templates: list, metric: str = "dtw") -> np.ndarray:
@@ -453,36 +446,50 @@ def compute_distance_matrix(templates: list, metric: str = "dtw") -> np.ndarray:
         sq = np.sum(flat * flat, axis=1, keepdims=True)
         d2 = np.maximum(0.0, sq + sq.T - 2.0 * (flat @ flat.T))
         return np.sqrt(d2) / math.sqrt(len(templates[0]))
-    # dtw_distance() for all pairs at once (same recurrence, about 30 times faster)
+    # Sakoe-Chiba banded DTW for all pairs at once with a 2-row rolling buffer (16x lower peak RAM)
     P = np.stack(templates).astype(np.float32)
     L = P.shape[1]
     I, J = np.triu_indices(n, 1)
     D = np.zeros((n, n), dtype=np.float64)
     for s in range(0, len(I), 20000):
         a, b = P[I[s : s + 20000]], P[J[s : s + 20000]]
-        dp = np.full((L + 1, L + 1, len(a)), np.inf, dtype=np.float32)
+        dp = np.full((2, L + 1, len(a)), np.inf, dtype=np.float32)
         dp[0, 0] = 0.0
         for i in range(1, L + 1):
+            cur = i & 1
+            prv = 1 - cur
+            dp[cur].fill(np.inf)
             for j in range(max(1, i - DTW_BAND), min(L, i + DTW_BAND) + 1):
                 cost = np.sqrt(((a[:, i - 1] - b[:, j - 1]) ** 2).sum(axis=1))
-                dp[i, j] = cost + np.minimum(np.minimum(dp[i - 1, j], dp[i, j - 1]), dp[i - 1, j - 1])
-        D[I[s : s + 20000], J[s : s + 20000]] = dp[L, L] / L
+                dp[cur, j] = cost + np.minimum(np.minimum(dp[prv, j], dp[cur, j - 1]), dp[prv, j - 1])
+        D[I[s : s + 20000], J[s : s + 20000]] = dp[L & 1, L] / L
     return D + D.T
 
 
 def eval_subset(items: list, D: np.ndarray, train_mask: np.ndarray, test_mask: np.ndarray):
-    """Evaluate 1-NN top-1 & top-3 accuracy + per-class breakdown + confusions on test_mask using train_mask."""
+    """Evaluate 1-NN top-1 & top-3 accuracy + per-class breakdown + confusions on test_mask using train_mask.
+    Skips test items whose label has no other copy in the candidate pool (avoids guaranteed 0% on singleton classes).
+    """
     test_idx = np.nonzero(test_mask)[0]
     train_idx = np.nonzero(train_mask)[0]
     if len(test_idx) == 0 or len(train_idx) < 2:
         return None
+    train_counts = collections.Counter(items[idx]["label"] for idx in train_idx)
+    train_set = set(train_idx.tolist())
     correct1 = []
     correct3 = []
     per_cls = collections.defaultdict(lambda: [0, 0])
     confusions = collections.Counter()
+    skipped_labels = set()
+    skipped_n = 0
 
     for i in test_idx:
         true_lbl = items[i]["label"]
+        avail = train_counts[true_lbl] - (1 if int(i) in train_set else 0)
+        if avail < 1:
+            skipped_n += 1
+            skipped_labels.add(true_lbl)
+            continue
         # Exclude self (if leave-one-out)
         cand = train_idx[train_idx != i]
         if len(cand) == 0:
@@ -508,12 +515,14 @@ def eval_subset(items: list, D: np.ndarray, train_mask: np.ndarray, test_mask: n
         else:
             confusions[(true_lbl, pred1)] += 1
 
+    if not correct1:
+        return None
     c1 = np.asarray(correct1, dtype=np.float64)
     c3 = np.asarray(correct3, dtype=np.float64)
     rng = np.random.default_rng(0)
     boots = c1[rng.integers(len(c1), size=(2000, len(c1)))].mean(axis=1) * 100.0
     lo, hi = np.percentile(boots, [2.5, 97.5])
-    classes = sorted({items[i]["label"] for i in test_idx})
+    classes = sorted(per_cls.keys())
     return {
         "n_test": int(len(c1)),
         "n_classes": len(classes),
@@ -523,20 +532,20 @@ def eval_subset(items: list, D: np.ndarray, train_mask: np.ndarray, test_mask: n
         "top3_pct": float(c3.mean() * 100.0),
         "per_class": {k: {"ok": v[0], "n": v[1], "acc": 100.0 * v[0] / v[1]} for k, v in per_cls.items()},
         "confusions": [{"true": a, "pred": b, "count": cnt} for (a, b), cnt in confusions.most_common(10)],
+        "skipped_unmatchable": int(skipped_n),
+        "skipped_labels": sorted(skipped_labels),
     }
 
 
-def run_mode(files: list, mode: str, args):
+def run_mode(loaded: list, mode: str, args):
     items = []
     seg_methods = collections.Counter()
     widths, heights, lifts, down_fracs = [], [], [], []
     skipped_slipped = 0
+    reader_rows = 0
+    fallback_rows = 0
 
-    for f in files:
-        try:
-            obj = json.loads(f.read_text(encoding="utf-8"))
-        except Exception:
-            continue
+    for f, obj in loaded:
         if not is_letter_sheet_obj(obj):
             continue
         if not args.include_slipped and is_slipped_obj(obj):
@@ -555,7 +564,13 @@ def run_mode(files: list, mode: str, args):
             continue
         x, y, z, down, t, z_thresh, is_metric = series
         down_fracs.append(float(down.mean()))
-        cut = segment_row_with_reader(obj, chars, x, y, z, t) if is_metric and args.cut == "reader" and len(chars) >= 3 else None
+        want_reader = is_metric and args.cut == "reader" and len(chars) >= 3
+        cut = segment_row_with_reader(obj, chars, x, y, z, t) if want_reader else None
+        if want_reader:
+            if cut is not None:
+                reader_rows += 1
+            else:
+                fallback_rows += 1
         spans, info = cut or segment_row_into_k(x, y, z, down, t, len(chars), is_metric)
         seg_methods[info["method"]] += 1
         if np.isfinite(info["med_lift_mm"]):
@@ -563,6 +578,7 @@ def run_mode(files: list, mode: str, args):
 
         sess = sample_session(obj, f.name)
         row_split = str(obj.get("letterSplit") or "train")
+        regime = "reader" if cut is not None else "lifts"
         for ch, (s0, s1) in zip(chars, spans):
             # height noise breaks up `down`; between reader cuts every point belongs to the letter
             normed = normalize_letter_shape(x[s0:s1], y[s0:s1], np.ones(s1 - s0, dtype=bool) if cut else down[s0:s1])
@@ -579,9 +595,23 @@ def run_mode(files: list, mode: str, args):
                 "day": day,
                 "session": sess,
                 "split": row_split,
+                "regime": regime,
             })
 
+    # Never silently mix reader-cut (all-points) and lift-cut (pen-down-only) normalization regimes in one distance matrix
+    mixed_fallback_warn = ""
+    if mode == "stereo" and args.cut == "reader" and reader_rows > 0 and fallback_rows > 0:
+        kept = [it for it in items if it["regime"] == "reader"]
+        dropped = len(items) - len(kept)
+        items = kept
+        mixed_fallback_warn = (
+            f"WARNING: {fallback_rows} of {reader_rows + fallback_rows} row(s) fell back from reader-cut to lift-cut "
+            f"({dropped} letters excluded to avoid mixing normalization regimes; use --cut lifts to evaluate all rows under lift-cut)."
+        )
+
     if len(items) < 6:
+        if mixed_fallback_warn:
+            print(mixed_fallback_warn)
         print(f"[{mode}] Only {len(items)} letter instances found (skipped {skipped_slipped} slipped). Record the Letter Sheet first.")
         return None
 
@@ -617,6 +647,8 @@ def run_mode(files: list, mode: str, args):
 
     unit = "mm" if mode == "stereo" else "px"
     print(f"\n=== Independent Letter Test [{mode.upper()}] ===")
+    if mixed_fallback_warn:
+        print(mixed_fallback_warn)
     print(
         f"Letters segmented: {len(items)} ({int(az_mask.sum())} a-z, {int(dg_mask.sum())} 0-9) "
         f"across {len({it['file'] for it in items})} rows, {len(days)} day(s) ({', '.join(days)})"
@@ -639,7 +671,10 @@ def run_mode(files: list, mode: str, args):
     fmt("LOO 1-NN DTW (all)", res_all_dtw)
     fmt("LOO 1-NN Euclid (all)", res_all_euc)
     fmt("LOO 1-NN DTW (a-z)", res_az)
-    fmt("LOO 1-NN DTW (0-9)", res_dg)
+    if res_dg:
+        fmt("LOO 1-NN DTW (0-9)", res_dg)
+    elif dg_mask.sum() > 0:
+        print("  0-9 skipped in LOO: only 1 copy per digit in rows 1-9 — need >= 2 digit rows")
     if res_split:
         fmt("Train->Test rows (DTW)", res_split)
     if res_xday:
@@ -704,12 +739,19 @@ def main():
     if not files:
         sys.exit(f"No JSON sample files found in {args.paths or [str(DEFAULT_DIR)]}.")
 
+    loaded = []
+    for f in files:
+        try:
+            obj = json.loads(f.read_text(encoding="utf-8"))
+            if isinstance(obj, dict):
+                loaded.append((f, obj))
+        except Exception:
+            continue
+    if not loaded:
+        sys.exit(f"No valid JSON sample files found in {args.paths or [str(DEFAULT_DIR)]}.")
+
     if args.mode == "auto":
-        has_stereo = any(
-            is_letter_sheet_obj(obj) and obj.get("source") == "stereo-3d"
-            for f in files
-            for obj in [json.loads(f.read_text(encoding="utf-8"))]
-        )
+        has_stereo = any(is_letter_sheet_obj(obj) and obj.get("source") == "stereo-3d" for _, obj in loaded)
         modes = ["stereo", "mono"] if has_stereo else ["mono"]
     elif args.mode == "both":
         modes = ["stereo", "mono"]
@@ -718,7 +760,7 @@ def main():
 
     out = {}
     for m in modes:
-        r = run_mode(files, m, args)
+        r = run_mode(loaded, m, args)
         if r:
             out[m] = r
 

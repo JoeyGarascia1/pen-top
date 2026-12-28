@@ -369,12 +369,31 @@ export class NeuralPassageRecognizer {
       else entry.reject(new Error(error || 'Worker error'));
     });
     this.worker.addEventListener('error', (err) => {
+      const dead = this.worker;
+      this.worker = null;
+      this.ready = false;
+      this.activeMode = null;
+      this.meta = null;
+      this.loadingPromise = null;
+      try {
+        dead?.terminate();
+      } catch {
+        // Ignore terminate errors on crashed worker
+      }
       for (const [, entry] of this.pending.entries()) {
         if (entry.timer) clearTimeout(entry.timer);
         entry.reject(new Error(err.message || 'Neural worker crashed'));
       }
       this.pending.clear();
     });
+  }
+
+  /** Toggle dual-model decoding; releases partner ONNX session (~180-250 MB WASM RAM) immediately when disabled. */
+  setUseBothModels(enabled) {
+    this.useBothModels = Boolean(enabled);
+    if (!this.useBothModels && this.worker) {
+      this._callWorker('releasePartner', {}, [], 5000).catch(() => {});
+    }
   }
 
   _callWorker(type, payload, transfer = [], timeoutMs = 15000) {
@@ -412,7 +431,7 @@ export class NeuralPassageRecognizer {
 
   async init({ loadLexicon = false, mode = 'mono' } = {}) {
     const reqMode = mode === 'stereo' ? 'stereo' : 'mono';
-    if (this.loadingPromise) await this.loadingPromise;
+    while (this.loadingPromise) await this.loadingPromise;
     if (this.ready && this.activeMode === reqMode && (!loadLexicon || this.lexiconSize > 0)) return true;
 
     this.loadingPromise = (async () => {
@@ -448,7 +467,7 @@ export class NeuralPassageRecognizer {
    * Two-camera lines also carry camera 1's own frames, which the one-camera model reads (useBothModels).
    * cam1Size: { width, height } of the camera 1 picture; only its shape matters.
    */
-  async decodeKinematics(kinematics, { zThreshMm = 1.0, cam1Size } = {}) {
+  async decodeKinematics(kinematics, { zThreshMm = 1.0, cam1Size, stereoCalib } = {}) {
     const hasStereoLines = kinematics.lines.some((l) => l.mode === 'stereo' && l.samples?.length >= 4);
     const desiredMode = hasStereoLines ? 'stereo' : 'mono';
     if (!this.ready || this.activeMode !== desiredMode) {
@@ -461,7 +480,8 @@ export class NeuralPassageRecognizer {
     const isV4 = (this.meta?.inFeatures || 11) >= 19;
     const savedLever = kinematics.config.leverLengthPx;
     const savedInvertY = Boolean(kinematics.config.invertY);
-    const yGain = hasStereoLines ? 1.41 : Number(kinematics.config.yGain) || 1.41;
+    const savedYGain = kinematics.config.yGain;
+    const yGain = hasStereoLines ? 1.41 : Number(savedYGain) || 1.41;
 
     const candidateSpecs = useNativeStereo
       ? this.deepRead
@@ -494,7 +514,9 @@ export class NeuralPassageRecognizer {
     const transfers = [];
     try {
       for (const line of kinematics.lines) {
-        if (line.samples?.length >= 4) lineCandidates.push({ lineNumber: line.number, candidates: [], line });
+        if (line.samples?.length >= 4 && (!hasStereoLines || line.mode === 'stereo')) {
+          lineCandidates.push({ lineNumber: line.number, candidates: [], line });
+        }
       }
       for (const spec of candidateSpecs) {
         if (
@@ -529,24 +551,46 @@ export class NeuralPassageRecognizer {
         }
       }
       if (useNativeStereo && this.useBothModels && this.useLexicon) {
-        if (kinematics.config.leverLengthPx !== 0) kinematics.setConfig({ leverLengthPx: 0 });
+        let cam1Flat = savedInvertY;
+        let cam1YGain = Number(savedYGain) || 1.41;
+        const ey = stereoCalib?.ey;
+        if (ey && ey.length === 3 && Math.abs(ey[1]) > 0.1) {
+          if (ey[1] < -0.1) {
+            cam1Flat = true;
+            cam1YGain = 2.37;
+          } else {
+            cam1Flat = false;
+            cam1YGain = 1.41;
+          }
+        }
+        if (
+          kinematics.config.leverLengthPx !== 0 ||
+          Boolean(kinematics.config.invertY) !== cam1Flat ||
+          Number(kinematics.config.yGain) !== cam1YGain
+        ) {
+          kinematics.setConfig({ leverLengthPx: 0, invertY: cam1Flat, yGain: cam1YGain });
+        }
         for (const job of lineCandidates) {
           const line = job.line.mode === 'stereo' ? cam1LineOf(job.line, cam1Size) : null;
           if (!line) continue;
           const packed = packLinePoints(kinematics.getProcessedLinePoints(line, 'projected', { forNeural: true, ignoreCalibration: true }));
           transfers.push(packed.buffer);
-          job.cam1 = { packed, yGain: Number(kinematics.config.yGain) || 1.41, flat: savedInvertY };
+          job.cam1 = { packed, yGain: cam1YGain, flat: cam1Flat };
         }
       }
       for (const job of lineCandidates) delete job.line;
     } finally {
-      if (kinematics.config.leverLengthPx !== savedLever || Boolean(kinematics.config.invertY) !== savedInvertY) {
-        kinematics.setConfig({ leverLengthPx: savedLever, invertY: savedInvertY });
+      if (
+        kinematics.config.leverLengthPx !== savedLever ||
+        Boolean(kinematics.config.invertY) !== savedInvertY ||
+        kinematics.config.yGain !== savedYGain
+      ) {
+        kinematics.setConfig({ leverLengthPx: savedLever, invertY: savedInvertY, yGain: savedYGain });
       }
     }
 
     if (lineCandidates.length === 0) return null;
-    return this._callWorker(
+    const res = await this._callWorker(
       'decode',
       {
         lineCandidates,
@@ -559,5 +603,9 @@ export class NeuralPassageRecognizer {
       transfers,
       lineCandidates.some((job) => job.cam1) ? 30000 : 15000 // the second model may have to load first
     );
+    if (res && typeof res.lexiconSize === 'number' && res.lexiconSize > 0) {
+      this.lexiconSize = res.lexiconSize;
+    }
+    return res;
   }
 }

@@ -1392,9 +1392,9 @@ kbd {
 }
 
 .stereo-badge.ok {
-  background: color-mix(in oklch, var(--ok) 14%, transparent);
-  color: var(--ok);
-  border-color: color-mix(in oklch, var(--ok) 45%, transparent);
+  background: color-mix(in oklch, var(--signal-ok) 14%, transparent);
+  color: var(--signal-ok);
+  border-color: color-mix(in oklch, var(--signal-ok) 45%, transparent);
 }
 
 .stereo-badge.warn {

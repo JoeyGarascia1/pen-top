@@ -55,16 +55,28 @@ let toWorker = null, toPage = null;
 globalThis.self = { crossOriginIsolated: false, addEventListener: (_, f) => (toWorker = f), postMessage: (d) => toPage({ data: d }) };
 const worker = await import('data:text/javascript;base64,' + Buffer.from(srcWithHook).toString('base64'));
 globalThis.Worker = class { addEventListener(t, f) { if (t === 'message') toPage = f; } postMessage(d) { toWorker({ data: d }); } terminate() {} };
-const { NeuralPassageRecognizer } = await import(url('js/neural-recognizer.js'));
+const { NeuralPassageRecognizer, cam1LineOf } = await import(url('js/neural-recognizer.js'));
 const { PassageKinematicsRecorder } = await import(url('js/kinematics.js'));
 const { StereoReconstructor } = await import(url('js/stereo-engine.js'));
 const net = new NeuralPassageRecognizer(); net.deepRead = DEEP; net.useBothModels = false;
 
 // ── Samples -> the kinematics lines the browser had ──
 const norm = (s) => String(s).toLowerCase().replace(/[’`]/g, "'").replace(/[^a-z0-9' ]+/g, ' ').replace(/\s+/g, ' ').trim();
+/** Auto-detect flat-desk vs tilted Cam 1 pose from stereoCalib.ey[1] (matches finetune_personal.py:_cam1_pose & letter_test.py). */
+const cam1Pose = (d) => {
+  let invertY = Boolean(d.invertY);
+  let yGain = Number(d.yGain) || 1.41;
+  const ey = d.stereoCalib?.ey;
+  if (Array.isArray(ey) && ey.length === 3 && Math.abs(ey[1]) > 0.1) {
+    if (ey[1] < -0.1) { invertY = true; yGain = 2.37; }
+    else { invertY = false; yGain = 1.41; }
+  }
+  return { invertY, yGain };
+};
 const recorder = (d, mode, lines) => {
   const k = new PassageKinematicsRecorder();
-  k.setConfig({ leverLengthPx: Number(d.leverLengthPx) || 0, mirrorX: d.mirrorX !== false, invertY: Boolean(d.invertY), yGain: Number(d.yGain) || 1.41 });
+  const pose = cam1Pose(d);
+  k.setConfig({ leverLengthPx: Number(d.leverLengthPx) || 0, mirrorX: d.mirrorX !== false, invertY: pose.invertY, yGain: pose.yGain });
   k.lines = lines.map((samples, i) => ({ number: i + 1, mode, samples, minX: 0, maxX: 0, downCount: samples.length }));
   return k;
 };
@@ -82,10 +94,10 @@ const mono = (d) => {
   if (d.stereoRawLines?.length) return d.stereoRawLines.map((l) => monoFromStream(l.cam1, d.captureMeta?.cam1?.width || 1280, d.captureMeta?.cam1?.height || 720));
   if (d.lines.some((l) => l.some((p) => Number.isFinite(p.xMm)))) return null;
   const aspect = d.captureMeta?.cam1?.width ? d.captureMeta.cam1.height / d.captureMeta.cam1.width : 0.5625;
-  return (d.rawLines || []).map((l) => l.map((s) => (s.gap ? gap(s.t) : { ...s, angleValid: s.av !== false, rawPenDown: true, liftPx: 0, gap: false, aspect })));
+  return (d.rawLines || []).map((l) => l.map((s) => (s.gap ? gap(s.t) : { ...s, angleValid: s.av !== 0 && s.av !== false, rawPenDown: true, liftPx: 0, gap: false, aspect })));
 };
 /** saved camera rows -> the rows the tracker gave */
-const back = (a) => a.map((s) => ({ t: s.t, x: s.x, y: s.y, ux: s.ux, uy: s.uy, valid: Boolean(s.v), confidence: s.c, ...(s.av === 0 ? { angleValid: false } : {}) }));
+const back = (a) => a.map((s) => ({ t: s.t, x: s.x, y: s.y, ux: s.ux, uy: s.uy, valid: Boolean(s.v), confidence: s.c, ...(s.av === 0 || s.av === false ? { angleValid: false } : {}) }));
 const num = (v) => (Number.isFinite(v) ? v : NaN);
 const stereo = (d) => {
   if (!d.lines.some((l) => l.some((p) => Number.isFinite(p.xMm)))) return null;
@@ -109,14 +121,15 @@ function align(ref, hyp) { // Levenshtein with a trace: [refChar|null, hypChar|n
   }
   return { d: D[n][m], ops };
 }
-const err = (ref, hyp) => { const rw = ref.split(' '), hw = hyp ? hyp.split(' ') : []; return [align(ref, hyp).d, ref.length, align(rw, hw).d, rw.length]; };
+const err = (ref, hyp) => { const rw = ref ? ref.split(' ') : [], hw = hyp ? hyp.split(' ') : []; return [align(ref, hyp).d, Math.max(1, ref.length), align(rw, hw).d, Math.max(1, rw.length)]; };
 /** log P(text | network output), summed over every alignment */
 function textLogProb({ lp, T }, text) {
-  const V = net.meta.vocab, lab = [0]; for (const ch of text) lab.push(V.indexOf(ch), 0);
+  const V = net.meta.vocab, lab = [0]; for (const ch of text) { const idx = V.indexOf(ch); if (idx > 0) lab.push(idx, 0); }
   const S = lab.length, C = V.length, add = (a, b) => (a > b ? a + Math.log1p(Math.exp(b - a)) : b === -Infinity ? a : b + Math.log1p(Math.exp(a - b)));
-  let a = new Float64Array(S).fill(-Infinity), b = new Float64Array(S); a[0] = lp[0]; a[1] = lp[lab[1]];
+  if (T === 0) return -Infinity;
+  let a = new Float64Array(S).fill(-Infinity), b = new Float64Array(S).fill(-Infinity); a[0] = lp[0]; if (S > 1) a[1] = lp[lab[1]];
   for (let t = 1; t < T; t++) { for (let s = 0; s < S; s++) { let v = a[s]; if (s > 0) v = add(v, a[s - 1]); if (s > 1 && s % 2 && lab[s] !== lab[s - 2]) v = add(v, a[s - 2]); b[s] = v + lp[t * C + lab[s]]; } [a, b] = [b, a]; }
-  return add(a[S - 1], a[S - 2]);
+  return S > 1 ? add(a[S - 1], a[S - 2]) : a[0];
 }
 let seed = 12345; const rnd = () => ((seed = (Math.imul(1664525, seed) + 1013904223) >>> 0) / 4294967296);
 /**
@@ -124,7 +137,7 @@ let seed = 12345; const rnd = () => ((seed = (Math.imul(1664525, seed) + 1013904
  * (lines in one session share calibration/lighting/grip, so line-level CIs are 1.5-2x too narrow).
  * Falls back to line-level bootstrap with sqrt(n/(n-1)) widening when < 3 sessions.
  */
-function boot(rows, f, B = 4000) {
+function boot(rows, f, clamp0100 = true, B = 4000) {
   const n = rows.length; if (n < 3) return [NaN, NaN];
   const bySess = new Map();
   for (const r of rows) { const k = r.session || 's0'; if (!bySess.has(k)) bySess.set(k, []); bySess.get(k).push(r); }
@@ -141,10 +154,13 @@ function boot(rows, f, B = 4000) {
   } else {
     for (let b = 0; b < B; b++) v.push(c + (f(Array.from({ length: n }, () => rows[(rnd() * n) | 0])) - c) * Math.sqrt(n / (n - 1)));
   }
-  v.sort((a, b) => a - b); return [v[Math.floor(0.025 * B)], v[Math.floor(0.975 * B)]];
+  v.sort((a, b) => a - b);
+  let lo = v[Math.floor(0.025 * B)], hi = v[Math.floor(0.975 * B)];
+  if (clamp0100) { lo = Math.max(0, Math.min(100, lo)); hi = Math.max(0, Math.min(100, hi)); }
+  return [lo, hi];
 }
 const f1 = (x) => (Number.isFinite(x) ? x.toFixed(1) : '-'), pad = (s, n) => String(s).padEnd(n);
-const ci = (rows, f) => { const [a, b] = boot(rows, f); return `${f1(f(rows))} [${f1(a)}, ${f1(b)}]`; };
+const ci = (rows, f, clamp0100 = true) => { const [a, b] = boot(rows, f, clamp0100); return `${f1(f(rows))} [${f1(a)}, ${f1(b)}]`; };
 
 // ── Read (skip letter sheets & slipped offTrack takes; group by calibration session & day) ──
 const isLetterSheet = (d) => {
@@ -164,7 +180,7 @@ const skippedLetters = rawAll.filter((s) => isLetterSheet(s.d)).length;
 const skippedSlipped = INCLUDE_SLIPPED ? 0 : rawAll.filter((s) => !isLetterSheet(s.d) && isSlipped(s.d)).length;
 let S = rawAll
   .filter((s) => !isLetterSheet(s.d) && (INCLUDE_SLIPPED || !isSlipped(s.d)))
-  .filter((s) => s.d.text && norm(s.d.text).includes(norm(only)))
+  .filter((s) => norm(s.d.text) && norm(s.d.text).includes(norm(only)))
   .filter((s) => (!filterDay || dayOf(s.d, s.f) === filterDay) && (!filterSession || sessionOf(s.d, s.f) === filterSession))
   .sort((a, b) => String(a.d.savedAt).localeCompare(String(b.d.savedAt)) || a.f.localeCompare(b.f));
 const seen = new Map(); for (const s of S) seen.set(norm(s.d.text), (seen.get(norm(s.d.text)) || 0) + 1);
@@ -181,28 +197,57 @@ for (const [key, build] of [['1cam', mono], ['2cam', stereo]]) {
   for (let i = 0; i < S.length; i++) {
     const d = S[i].d, lines = build(d)?.filter((l) => l.filter((p) => !p.gap).length >= 4); if (!lines?.length) continue;
     readings.length = 0; const k = recorder(d, key === '2cam' ? 'stereo' : 'mono', lines);
-    const r = await net.decodeKinematics(k, { zThreshMm: d.stereoCalib?.zThreshMm ?? 1.0 });
+    const r = await net.decodeKinematics(k, { zThreshMm: d.stereoCalib?.zThreshMm ?? 1.0, stereoCalib: d.stereoCalib });
     if (!r) { if (net.loadError) throw new Error(net.loadError); continue; }
     const hyp = norm(r.text), raw = norm(r.rawText), ref = rows[i].ref, pts = lines.flat(), ok = pts.filter((p) => !p.gap);
-    const sec = lines.reduce((a, l) => { const t = l.filter((p) => !p.gap); return a + (t.at(-1).t - t[0].t) / 1000; }, 0);
-    rows[i][key] = { hyp, raw, words: err(ref, hyp), greedy: err(ref, raw), ops: align(ref, hyp).ops, conf: r.confidence, score: r.beamScorePerChar, low: r.lowConfidence, steps: Math.max(...readings.map((q) => q.steps)), cap: net.meta.maxSteps, sec, fps: ok.length / sec };
-    if (lines.length === 1) rows[i][key].net = readings[0];
+    const sec = lines.reduce((a, l) => { const t = l.filter((p) => !p.gap); return a + Math.max(0, (t.at(-1).t - t[0].t) / 1000); }, 0);
+    const fps = sec > 0 ? ok.length / sec : 0;
+    rows[i][key] = { hyp, raw, words: err(ref, hyp), greedy: err(ref, raw), ops: align(ref, hyp).ops, conf: r.confidence, score: r.beamScorePerChar, low: r.lowConfidence, steps: Math.max(...readings.map((q) => q.steps)), cap: net.meta.maxSteps, sec, fps };
+    if (lines.length === 1 && readings.length) {
+      let bestIdx = 0;
+      if (r.leverWeights?.length === readings.length) {
+        for (let q = 1; q < r.leverWeights.length; q++) if (r.leverWeights[q].weight > r.leverWeights[bestIdx].weight) bestIdx = q;
+      }
+      rows[i][key].net = readings[bestIdx];
+    }
     for (const m of ['words', 'greedy']) { const e = rows[i][key][m]; rows[i][key][m] = [[e[0], e[1]], [e[2], e[3]]]; }
     if (dumpOut) for (const q of readings) lpDump.push({ f: S[i].f, key, ref, T: q.T, lp: Array.from(q.lp, (v) => +v.toFixed(3)) });
     if (lines.length > 1) rows[i].note.push(`${key}: split into ${lines.length} lines`);
     if (rows[i][key].steps >= net.meta.maxSteps) rows[i].note.push(`${key}: at the ${net.meta.maxSteps}-step limit`);
-    if (ok.length / sec < 20) rows[i].note.push(`${key}: only ${f1(ok.length / sec)} readings/s`);
+    if (sec > 0 && fps < 20) rows[i].note.push(`${key}: only ${f1(fps)} readings/s`);
     if (key === '2cam') { const one = ok.filter((p) => !p.zValid).length / ok.length; if (one > 0.1) rows[i].note.push(`2cam: ${Math.round(100 * one)}% of frames seen by one camera only`); }
   }
 }
 
 // ── Both models together, exactly as the app reads a two-camera line ──
+// Single-line samples reuse the cached 2cam + 1cam log-probs directly via __penTopCombine (~2x faster, zero duplicate ONNX runs).
 net.useBothModels = true;
 for (let i = 0; i < S.length; i++) {
   const d = S[i].d, r = rows[i]; if (!r['1cam'] || !r['2cam'] || !d.stereoRawLines?.length) continue;
   const lines = stereo(d), k = recorder(d, 'stereo', lines); k.lines.forEach((l, q) => (l._stereoSegments = [{ cam1: back(d.stereoRawLines[q]?.cam1 || []), cam2: [] }]));
   k.lines = k.lines.filter((l) => l.samples.filter((p) => !p.gap).length >= 4);
-  const b = await net.decodeKinematics(k, { zThreshMm: d.stereoCalib?.zThreshMm ?? 1.0, cam1Size: d.captureMeta?.cam1?.width ? d.captureMeta.cam1 : undefined });
+  const cam1Size = d.captureMeta?.cam1?.width ? d.captureMeta.cam1 : undefined;
+  if (k.lines.length === 1 && r['1cam'].net && r['2cam'].net && net.activeMode === 'stereo') {
+    if (net.meta?.both === false || !cam1LineOf(k.lines[0], cam1Size)) {
+      r.note.push('both: camera 1 could not be read beside the two-camera model');
+      continue;
+    }
+    const t0 = performance.now(), C = net.meta.vocab.length;
+    const comb = globalThis.__penTopCombine([
+      { lpData: r['2cam'].net.lp, T: r['2cam'].net.T, C },
+      { lpData: r['1cam'].net.lp, T: r['1cam'].net.T, C },
+    ], {});
+    const ms = Math.round(performance.now() - t0);
+    if (!comb.text) { r.note.push('both: camera 1 could not be read beside the two-camera model'); continue; }
+    const hyp = norm(comb.text), e = err(r.ref, hyp);
+    const bScore = Number.isFinite(comb.score) ? Number((comb.score / comb.text.length).toFixed(3)) : null;
+    const conf = comb.weights[1] > 0.5 ? r['1cam'].conf : r['2cam'].conf;
+    const minScore = Number.isFinite(net.meta?.both?.minScorePerChar) ? net.meta.both.minScorePerChar : -0.3;
+    const low = !hyp || conf < 55 || (bScore !== null && bScore < minScore);
+    r.both = { hyp, words: [[e[0], e[1]], [e[2], e[3]]], score: bScore, low, shares: [{ stereo: Number(comb.weights[0].toFixed(3)), mono: Number(comb.weights[1].toFixed(3)) }], ms };
+    continue;
+  }
+  const b = await net.decodeKinematics(k, { zThreshMm: d.stereoCalib?.zThreshMm ?? 1.0, cam1Size, stereoCalib: d.stereoCalib });
   if (!b?.bothModels) { r.note.push('both: camera 1 could not be read beside the two-camera model'); continue; }
   const hyp = norm(b.text), e = err(r.ref, hyp);
   r.both = { hyp, words: [[e[0], e[1]], [e[2], e[3]]], score: b.beamScorePerChar, low: b.lowConfidence, shares: b.lineResults.map((l) => l.modelShares), ms: b.elapsedMs };
@@ -212,9 +257,22 @@ for (let i = 0; i < S.length; i++) {
 const together = [];
 if (TAKES) for (const [text] of dup) {
   const R = rows.filter((r) => r.ref === text && (r['1cam']?.net || r['2cam']?.net)); if (R.length < 2) continue;
-  const list = R.flatMap((r) => ['2cam', '1cam'].map((k) => r[k]?.net).filter(Boolean)).map((q) => ({ lpData: q.lp, T: q.T, C: net.meta.vocab.length }));
-  const hyp = norm(globalThis.__penTopCombine(list, { totalWeight: Number(process.env.PENTOP_TAKES_WEIGHT) || 1 + 0.5 * (R.length - 1) }).text), e = err(text, hyp), single = R.map((r) => (r.both || r['2cam'] || r['1cam']).words[0]);
-  together.push({ ref: text, n: R.length, hyp, words: [[e[0], e[1]], [e[2], e[3]]], single });
+  const list = [], single = [];
+  for (const r of R) {
+    if (r.both && r['2cam']?.net && r['1cam']?.net) {
+      list.push(r['2cam'].net, r['1cam'].net);
+      single.push(r.both.words[0]);
+    } else if (r['2cam']?.net) {
+      list.push(r['2cam'].net);
+      single.push(r['2cam'].words[0]);
+    } else if (r['1cam']?.net) {
+      list.push(r['1cam'].net);
+      single.push(r['1cam'].words[0]);
+    }
+  }
+  const inputs = list.map((q) => ({ lpData: q.lp, T: q.T, C: net.meta.vocab.length }));
+  const hyp = norm(globalThis.__penTopCombine(inputs, { totalWeight: Number(process.env.PENTOP_TAKES_WEIGHT) || 1 + 0.5 * (R.length - 1) }).text), e = err(text, hyp);
+  together.push({ ref: text, n: R.length, session: R[0].session, hyp, words: [[e[0], e[1]], [e[2], e[3]]], single });
 }
 
 // ── Report ──
@@ -255,9 +313,9 @@ const both = rows.filter((r) => r['1cam'] && r['2cam']);
 if (both.length > 2) {
   const F = (k, m, c) => (Q) => (100 * Q.reduce((a, r) => a + r[k][m][c][0], 0)) / Q.reduce((a, r) => a + r[k][m][c][1], 0);
   const D = (m, c) => (Q) => F('2cam', m, c)(Q) - F('1cam', m, c)(Q);
-  out(`\nTwo cameras minus one, same ${both.length} lines (negative = two cameras better): letters ${ci(both, D('words', 0))}, words ${ci(both, D('words', 1))}`);
+  out(`\nTwo cameras minus one, same ${both.length} lines (negative = two cameras better): letters ${ci(both, D('words', 0), false)}, words ${ci(both, D('words', 1), false)}`);
   const B = both.filter((r) => r.both), G = (c, k) => (Q) => (100 * Q.reduce((a, r) => a + r.both.words[c][0] - r[k].words[c][0], 0)) / Q.reduce((a, r) => a + r.both.words[c][1], 0);
-  if (B.length > 2) out(`Both models together minus one camera, same ${B.length} lines: letters ${ci(B, G(0, '1cam'))}, words ${ci(B, G(1, '1cam'))}; minus two cameras: letters ${ci(B, G(0, '2cam'))}`);
+  if (B.length > 2) out(`Both models together minus one camera, same ${B.length} lines: letters ${ci(B, G(0, '1cam'), false)}, words ${ci(B, G(1, '1cam'), false)}; minus two cameras: letters ${ci(B, G(0, '2cam'), false)}`);
   const better = both.filter((r) => r['2cam'].words[0][0] < r['1cam'].words[0][0]).length, worse = both.filter((r) => r['2cam'].words[0][0] > r['1cam'].words[0][0]).length;
   out(`  two cameras better on ${better} lines, worse on ${worse}, equal on ${both.length - better - worse}`);
 }
@@ -286,7 +344,7 @@ if (together.length) {
   for (const g of together) out(`  ${g.n} takes  wrote ${pad(g.ref, 38)} read ${pad(g.hyp, 38)} CER ${pad(f1((100 * g.words[0][0]) / g.words[0][1]), 6)} takes alone ${g.single.map((q) => f1((100 * q[0]) / q[1])).join(' / ')}`);
   const J = (Q) => (100 * Q.reduce((a, g) => a + g.words[0][0], 0)) / Q.reduce((a, g) => a + g.words[0][1], 0);
   const A = (Q) => (100 * Q.reduce((a, g) => a + g.single.reduce((x, q) => x + q[0], 0) / g.n, 0)) / Q.reduce((a, g) => a + g.words[0][1], 0);
-  out(`  letters wrong, ${together.length} sentences: together ${ci(together, J)}, one take on average ${ci(together, A)}, difference ${ci(together, (Q) => J(Q) - A(Q))}`);
+  out(`  letters wrong, ${together.length} sentences: together ${ci(together, J)}, one take on average ${ci(together, A)}, difference ${ci(together, (Q) => J(Q) - A(Q), false)}`);
 }
 // Exact paired comparison against a saved baseline `--json` on the same files (grouped by session when >= 3 sessions!)
 if (comparePath) {
@@ -304,7 +362,7 @@ if (comparePath) {
     };
     const wins = pairs.filter((p) => p.cur.words[0][0] < p.prev.words[0][0]).length;
     const losses = pairs.filter((p) => p.cur.words[0][0] > p.prev.words[0][0]).length;
-    out(`  ${pad(k, 5)} n=${pairs.length}  letters ${ci(pairs, diffFn(0))}  words ${ci(pairs, diffFn(1))}  (better ${wins}, worse ${losses}, tied ${pairs.length - wins - losses})${left ? `  [${left} lines left out: this model was tuned on them]` : ''}`);
+    out(`  ${pad(k, 5)} n=${pairs.length}  letters ${ci(pairs, diffFn(0), false)}  words ${ci(pairs, diffFn(1), false)}  (better ${wins}, worse ${losses}, tied ${pairs.length - wins - losses})${left ? `  [${left} lines left out: this model was tuned on them]` : ''}`);
   }
 }
 for (const r of rows) for (const k of ['1cam', '2cam']) if (r[k]) delete r[k].net;

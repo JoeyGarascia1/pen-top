@@ -31,7 +31,7 @@ let activeMode = null;
 let partnerLoading = null; // promise of { session, meta }: the one-camera model, kept beside the two-camera one while both read a line
 let vocab = null;
 let languageModel = null;
-let lexLoaded = false;
+let lexLoadingPromise = null;
 
 function percentileSorted(sorted, q) {
   if (sorted.length === 0) return 0;
@@ -637,13 +637,17 @@ function ctcTextLogProb(logProbs, T, C, text, lm) {
   const lab = [0];
   for (const ch of text) lab.push(lm.sym[ch], 0);
   const S = lab.length;
+  if (T === 0 || S > 2 * T + 1) return -Infinity;
   let a = new Float64Array(S).fill(-Infinity);
-  let b = new Float64Array(S);
+  let b = new Float64Array(S).fill(-Infinity);
   a[0] = logProbs[0];
   if (S > 1) a[1] = logProbs[lab[1]];
   for (let t = 1; t < T; t++) {
     const off = t * C;
-    for (let s = 0; s < S; s++) {
+    const lo = Math.max(0, S - 2 * (T - t));
+    const hi = Math.min(S - 1, 2 * t + 1);
+    if (lo > hi) return -Infinity;
+    for (let s = lo; s <= hi; s++) {
       let v = a[s];
       if (s > 0) v = logSumExp2(v, a[s - 1]);
       if (s > 1 && s % 2 && lab[s] !== lab[s - 2]) v = logSumExp2(v, a[s - 2]);
@@ -689,21 +693,19 @@ function combineNBest(readings, nbests, weights, lm, o) {
 function readPassage(lines, lm, over = {}) {
   const o = { ...lm.opts, ...over };
   const nb = lines.map((ln) => ln.map((r) => (r ? beamNBest(r.lpData, r.T, r.C, lm, over) : null)));
-  const K = Math.max(...lines.map((ln) => ln.length));
+  const K = Math.max(0, ...lines.map((ln) => ln.length));
   const quality = [];
   for (let k = 0; k < K; k++) {
     let score = 0;
     let chars = 0;
-    let seen = false;
     for (const ln of nb) {
-      if (!ln[k]) continue;
-      seen = true;
+      if (!ln[k] || ln[k][0].text.length === 0) continue;
       score += ln[k][0].score;
       chars += ln[k][0].text.length;
     }
-    quality.push(seen ? score / Math.max(1, chars) : -Infinity);
+    quality.push(chars > 0 ? score / chars : -Infinity);
   }
-  const top = Math.max(...quality);
+  const top = quality.length ? Math.max(...quality) : -Infinity;
   const sum = (a) => a.reduce((x, y) => x + y, 0);
   let w = quality.map((q) => (q > -Infinity ? Math.exp(o.leverSharpness * (q - top)) : 0));
   const all = sum(w);
@@ -716,7 +718,8 @@ function readPassage(lines, lm, over = {}) {
   const texts = combined.map((c) => c.text);
   const lineScores = combined.map((c) => (Number.isFinite(c.score) ? c.score / Math.max(1, c.text.length) : null));
   const total = sum(w);
-  return { texts, weights: w.map((x) => x / total), lineScores, gamma: o.gamma };
+  const weights = total > 0 ? w.map((x) => x / total) : w.map(() => 1 / Math.max(1, K));
+  return { texts, weights, lineScores, gamma: o.gamma };
 }
 
 // How the two models are read together (chosen on simulated dev lines). "both" in models/pentop-v4-stereo-meta.json overrides it; false turns it off.
@@ -727,13 +730,20 @@ const BOTH_DEFAULTS = {
 
 /** Log-probabilities at a higher temperature, normalised again. */
 function tempered({ lpData, T, C }, temperature) {
+  if (Math.abs(temperature - 1.0) < 1e-9) return { lpData, T, C };
   const out = new Float64Array(T * C);
   for (let t = 0; t < T; t++) {
     const off = t * C;
+    let m = -Infinity;
+    for (let c = 0; c < C; c++) {
+      const v = lpData[off + c] / temperature;
+      out[off + c] = v;
+      if (v > m) m = v;
+    }
     let z = 0;
-    for (let c = 0; c < C; c++) z += Math.exp(lpData[off + c] / temperature);
-    z = Math.log(z);
-    for (let c = 0; c < C; c++) out[off + c] = lpData[off + c] / temperature - z;
+    for (let c = 0; c < C; c++) z += Math.exp(out[off + c] - m);
+    z = m + Math.log(z);
+    for (let c = 0; c < C; c++) out[off + c] -= z;
   }
   return { lpData: out, T, C };
 }
@@ -746,23 +756,36 @@ function tempered({ lpData, T, C }, temperature) {
 function combineReadings(list, lm, over = {}) {
   const o = { ...BOTH_DEFAULTS, ...over };
   const nbests = list.map((r) => beamNBest(r.lpData, r.T, r.C, lm, o));
-  const quality = nbests.map((nb) => nb[0].score / Math.max(1, nb[0].text.length));
-  const top = Math.max(...quality);
-  let weights = quality.map((q) => Math.exp(o.sharpness * (q - top)));
+  const quality = nbests.map((nb) => (nb[0].text.length > 0 ? nb[0].score / nb[0].text.length : -Infinity));
+  const top = quality.length ? Math.max(...quality) : -Infinity;
+  let weights = quality.map((q) => (q > -Infinity ? Math.exp(o.sharpness * (q - top)) : 0));
   const total = weights.reduce((a, b) => a + b, 0);
-  weights = weights.map((w) => (w / total) * (o.totalWeight ?? 1));
+  const tw = o.totalWeight ?? 1;
+  weights = total > 0 ? weights.map((w) => (w / total) * tw) : weights.map(() => tw / Math.max(1, weights.length));
   const best = combineNBestWithScore(list.map((r) => tempered(r, o.temperature)), nbests, weights, lm, o);
   return { ...best, weights };
 }
 
-async function ensureLexiconLoaded() {
-  if (lexLoaded) return;
-  lexLoaded = true;
-  const [lexRes, lmRes] = await Promise.all([
-    fetch(LEXICON_URL).catch(() => null),
-    fetch(CHAR_LM_URL).catch(() => null),
-  ]);
-  if (lexRes?.ok && lmRes?.ok) languageModel = new LineLanguageModel(await lexRes.json(), await lmRes.json());
+function ensureLexiconLoaded() {
+  if (languageModel) return Promise.resolve();
+  if (!lexLoadingPromise) {
+    lexLoadingPromise = (async () => {
+      try {
+        const [lexRes, lmRes] = await Promise.all([
+          fetch(LEXICON_URL).catch(() => null),
+          fetch(CHAR_LM_URL).catch(() => null),
+        ]);
+        if (lexRes?.ok && lmRes?.ok) {
+          languageModel = new LineLanguageModel(await lexRes.json(), await lmRes.json());
+        } else {
+          lexLoadingPromise = null;
+        }
+      } catch {
+        lexLoadingPromise = null;
+      }
+    })();
+  }
+  return lexLoadingPromise;
 }
 
 async function createSession(m) {
@@ -780,19 +803,39 @@ async function releaseSession(s) {
   }
 }
 
+async function releasePartner() {
+  const p = partnerLoading;
+  partnerLoading = null;
+  if (!p) return;
+  const helper = await p.catch(() => null);
+  if (helper?.session) await releaseSession(helper.session);
+}
+
 /** The one-camera model, loaded once beside the two-camera model. Gives null when that is not possible. */
 function loadPartner() {
-  partnerLoading ||= (async () => {
-    try {
-      const res = await fetch(META_URLS.mono);
-      const m = res.ok ? await res.json() : null;
-      if (!m || m.inFeatures < 19 || m.vocab.join() !== vocab.join()) return null;
-      return { meta: m, session: await createSession(m) };
-    } catch (err) {
-      console.warn('One-camera model not loaded, reading with the two-camera model alone:', err?.message || err);
-      return null;
-    }
-  })();
+  if (!partnerLoading) {
+    const p = (async () => {
+      try {
+        const res = await fetch(META_URLS.mono);
+        const m = res.ok ? await res.json() : null;
+        if (!m || m.inFeatures < 19 || !vocab || m.vocab.join() !== vocab.join()) {
+          if (partnerLoading === p) partnerLoading = null;
+          return null;
+        }
+        const s = await createSession(m);
+        if (partnerLoading !== p) {
+          await releaseSession(s);
+          return null;
+        }
+        return { meta: m, session: s };
+      } catch (err) {
+        console.warn('One-camera model not loaded, reading with the two-camera model alone:', err?.message || err);
+        if (partnerLoading === p) partnerLoading = null;
+        return null;
+      }
+    })();
+    partnerLoading = p;
+  }
   return partnerLoading;
 }
 
@@ -835,10 +878,7 @@ async function initEngine({ loadLexicon = false, mode = 'mono' } = {}) {
     await releaseSession(session);
     session = null;
     activeMode = null;
-    if (partnerLoading) {
-      await releaseSession((await partnerLoading)?.session);
-      partnerLoading = null;
-    }
+    await releasePartner();
 
     session = await createSession(nextMeta);
     meta = nextMeta;
@@ -896,7 +936,7 @@ async function runSingleCandidate(packed, stepRatio, maxSteps, inFeatures, padSt
 async function decodeLines({ lineCandidates, useLexicon, yGain = 1.41, flat = false, zThreshMm = 1.0, mode = null }) {
   const wantMode = mode === 'stereo' ? 'stereo' : mode === 'mono' ? 'mono' : activeMode || 'mono';
   if (!session || activeMode !== wantMode) await initEngine({ loadLexicon: useLexicon, mode: wantMode });
-  else if (useLexicon && !lexLoaded) await ensureLexiconLoaded();
+  else if (useLexicon && !languageModel) await ensureLexiconLoaded();
 
   const t0 = performance.now();
   const isStereo = activeMode === 'stereo' && (meta?.inFeatures === 12 || meta?.inFeatures === 18);
@@ -1043,6 +1083,7 @@ async function decodeLines({ lineCandidates, useLexicon, yGain = 1.41, flat = fa
     bothModels: usedBoth,
     workerOffloaded: true,
     threads: ort?.env?.wasm?.numThreads || 1,
+    lexiconSize: languageModel?.size || 0,
     text: fullText,
     rawText: fullRaw,
     confidence: meanConf,
@@ -1057,20 +1098,27 @@ async function decodeLines({ lineCandidates, useLexicon, yGain = 1.41, flat = fa
   };
 }
 
-self.addEventListener('message', async (ev) => {
+let msgQueue = Promise.resolve();
+
+self.addEventListener('message', (ev) => {
   const { id, type, payload } = ev.data || {};
-  try {
-    if (type === 'init') {
-      const info = await initEngine(payload || {});
-      self.postMessage({ id, ok: true, result: info });
-      if (payload?.both && activeMode === 'stereo' && languageModel && meta?.both !== false) loadPartner(); // so that the first line does not wait for it
-    } else if (type === 'decode') {
-      const res = await decodeLines(payload);
-      self.postMessage({ id, ok: true, result: res });
-    } else {
-      throw new Error(`Unknown worker command: ${type}`);
+  msgQueue = msgQueue.then(async () => {
+    try {
+      if (type === 'init') {
+        const info = await initEngine(payload || {});
+        self.postMessage({ id, ok: true, result: info });
+        if (payload?.both && activeMode === 'stereo' && languageModel && meta?.both !== false) loadPartner(); // so that the first line does not wait for it
+      } else if (type === 'decode') {
+        const res = await decodeLines(payload);
+        self.postMessage({ id, ok: true, result: res });
+      } else if (type === 'releasePartner') {
+        await releasePartner();
+        self.postMessage({ id, ok: true, result: { ok: true } });
+      } else {
+        throw new Error(`Unknown worker command: ${type}`);
+      }
+    } catch (err) {
+      self.postMessage({ id, ok: false, error: err?.message || String(err) });
     }
-  } catch (err) {
-    self.postMessage({ id, ok: false, error: err?.message || String(err) });
-  }
+  });
 });

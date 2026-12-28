@@ -42,6 +42,24 @@ const ALLOWED_NEON_MODELS = new Set([
   'gemini-4-neon-xhigh',
 ]);
 
+const MAX_CONCURRENT_NEON = 2;
+let activeNeonDecodes = 0;
+
+async function writeFileAtomic(absPath, data) {
+  const tmpPath = `${absPath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+  try {
+    await fs.promises.writeFile(tmpPath, data);
+    await fs.promises.rename(tmpPath, absPath);
+  } catch (err) {
+    try {
+      await fs.promises.unlink(tmpPath);
+    } catch {
+      // Ignore cleanup errors
+    }
+    throw err;
+  }
+}
+
 /** Returns the path of the `agy` CLI, or null when it isn't installed. */
 function resolveAgyBinary() {
   const dirs = [
@@ -78,14 +96,21 @@ const MIME_TYPES = {
   '.mov': 'video/quicktime',
 };
 
-function sendJson(res, statusCode, payload) {
+function sendJson(res, statusCode, payload, extraHeaders = {}) {
   const body = JSON.stringify(payload);
   res.writeHead(statusCode, {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-cache',
     'X-Content-Type-Options': 'nosniff',
+    ...extraHeaders,
   });
   res.end(body);
+}
+
+function sendApiError(res, err) {
+  const code = Number.isInteger(err?.statusCode) ? err.statusCode : 500;
+  const extra = code === 413 ? { Connection: 'close' } : {};
+  sendJson(res, code, { ok: false, error: err?.message || 'Internal server error' }, extra);
 }
 
 function isValidHost(req) {
@@ -108,43 +133,87 @@ function isAuthorizedApiRequest(req) {
 
 function readRawBody(req, maxBytes = 64 * 1024 * 1024) {
   return new Promise((resolve, reject) => {
+    const contentLen = Number(req.headers['content-length']);
+    if (Number.isFinite(contentLen) && contentLen > maxBytes) {
+      const err = new Error(`Clip too large (max ${Math.round(maxBytes / 1048576)} MB)`);
+      err.statusCode = 413;
+      req.pause();
+      reject(err);
+      return;
+    }
     const chunks = [];
     let total = 0;
+    let settled = false;
     req.on('data', (chunk) => {
+      if (settled) return;
       total += chunk.length;
       if (total > maxBytes) {
-        reject(new Error(`Clip too large (max ${Math.round(maxBytes / 1048576)} MB)`));
-        req.destroy();
-        return;
-      }
-      chunks.push(chunk);
-    });
-    req.on('end', () => resolve(Buffer.concat(chunks)));
-    req.on('error', reject);
-  });
-}
-
-function readJsonBody(req, maxBytes = 12 * 1024 * 1024) {
-  return new Promise((resolve, reject) => {
-    const chunks = [];
-    let total = 0;
-    req.on('data', (chunk) => {
-      total += chunk.length;
-      if (total > maxBytes) {
-        reject(new Error('Request payload too large'));
-        req.destroy();
+        settled = true;
+        chunks.length = 0;
+        req.pause();
+        const err = new Error(`Clip too large (max ${Math.round(maxBytes / 1048576)} MB)`);
+        err.statusCode = 413;
+        reject(err);
         return;
       }
       chunks.push(chunk);
     });
     req.on('end', () => {
+      if (settled) return;
+      settled = true;
+      resolve(Buffer.concat(chunks));
+    });
+    req.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
+  });
+}
+
+function readJsonBody(req, maxBytes = 12 * 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    const contentLen = Number(req.headers['content-length']);
+    if (Number.isFinite(contentLen) && contentLen > maxBytes) {
+      const err = new Error('Request payload too large');
+      err.statusCode = 413;
+      req.pause();
+      reject(err);
+      return;
+    }
+    const chunks = [];
+    let total = 0;
+    let settled = false;
+    req.on('data', (chunk) => {
+      if (settled) return;
+      total += chunk.length;
+      if (total > maxBytes) {
+        settled = true;
+        chunks.length = 0;
+        req.pause();
+        const err = new Error('Request payload too large');
+        err.statusCode = 413;
+        reject(err);
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      if (settled) return;
+      settled = true;
       try {
         resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
       } catch {
-        reject(new Error('Invalid JSON body'));
+        const err = new Error('Invalid JSON body');
+        err.statusCode = 400;
+        reject(err);
       }
     });
-    req.on('error', reject);
+    req.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
   });
 }
 
@@ -356,6 +425,11 @@ const server = http.createServer(async (req, res) => {
         sendJson(res, 503, { ok: false, error: 'The agy command-line tool is not installed' });
         return;
       }
+      if (activeNeonDecodes >= MAX_CONCURRENT_NEON) {
+        sendJson(res, 429, { ok: false, error: `Too many concurrent Neon decode requests (max ${MAX_CONCURRENT_NEON})` });
+        return;
+      }
+      activeNeonDecodes++;
       try {
         const body = await readJsonBody(req);
         const dataUrl = String(body.sheetDataUrl || '');
@@ -368,18 +442,20 @@ const server = http.createServer(async (req, res) => {
         const model = ALLOWED_NEON_MODELS.has(requestedModel) ? requestedModel : 'gemini-4-neon-low';
 
         const pngBuffer = Buffer.from(match[1], 'base64');
-        const filename = `passage-${Date.now()}.png`;
+        const filename = `passage-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.png`;
         const absImagePath = path.join(CAPTURES_DIR, filename);
         const latestPath = path.join(CAPTURES_DIR, 'latest-passage.png');
 
-        fs.writeFileSync(absImagePath, pngBuffer);
-        fs.writeFileSync(latestPath, pngBuffer);
+        await writeFileAtomic(absImagePath, pngBuffer);
+        await writeFileAtomic(latestPath, pngBuffer);
         pruneOldCaptures(8);
 
         const result = await invokeNeonDecode(absImagePath, model);
         sendJson(res, 200, { ok: true, ...result });
       } catch (err) {
-        sendJson(res, 500, { ok: false, error: err.message });
+        sendApiError(res, err);
+      } finally {
+        activeNeonDecodes = Math.max(0, activeNeonDecodes - 1);
       }
       return;
     }
@@ -416,7 +492,8 @@ const server = http.createServer(async (req, res) => {
         const ctype = String(req.headers['content-type'] || 'video/webm').toLowerCase();
         const ext = ctype.includes('mp4') ? '.mp4' : '.webm';
         const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-        let name = `clip-${stamp}${ext}`;
+        const rand = Math.random().toString(36).slice(2, 7);
+        let name = `clip-${stamp}-${rand}${ext}`;
         // Allow optional safe caller-specified stem (e.g., `?name=sample-2026-12-25T19-50-00-412-cam1`) for paired dual-cam clips
         const qIdx = (req.url || '').indexOf('?');
         if (qIdx >= 0) {
@@ -431,7 +508,7 @@ const server = http.createServer(async (req, res) => {
           sendJson(res, 400, { ok: false, error: 'Invalid clip name' });
           return;
         }
-        fs.writeFileSync(absPath, buf);
+        await writeFileAtomic(absPath, buf);
         sendJson(res, 200, {
           ok: true,
           name,
@@ -439,7 +516,7 @@ const server = http.createServer(async (req, res) => {
           sizeBytes: buf.length,
         });
       } catch (err) {
-        sendJson(res, 500, { ok: false, error: err.message });
+        sendApiError(res, err);
       }
       return;
     }
@@ -499,11 +576,11 @@ const server = http.createServer(async (req, res) => {
           yGain: Number(body.yGain || 1.41),
           savedAt: new Date().toISOString(),
         };
-        fs.writeFileSync(absSamplePath, JSON.stringify(payload));
+        await writeFileAtomic(absSamplePath, JSON.stringify(payload));
         const total = fs.readdirSync(PERSONAL_ML_DIR).filter((f) => f.endsWith('.json')).length;
         sendJson(res, 200, { ok: true, name, sampleId: safeId, count: total });
       } catch (err) {
-        sendJson(res, 500, { ok: false, error: err.message });
+        sendApiError(res, err);
       }
       return;
     }
@@ -552,10 +629,22 @@ const server = http.createServer(async (req, res) => {
 
     if (rangeHeader && /\.(webm|mp4|mov)$/i.test(ext)) {
       const total = stats.size;
-      const parts = rangeHeader.replace(/bytes=/, '').split('-');
-      const start = parseInt(parts[0], 10);
-      const end = parts[1] ? Math.min(total - 1, parseInt(parts[1], 10)) : total - 1;
-      if (Number.isNaN(start) || start >= total || end < start) {
+      const m = /^bytes=(\d*)-(\d*)$/i.exec(String(rangeHeader).trim());
+      let start = NaN;
+      let end = NaN;
+      if (m && (m[1] !== '' || m[2] !== '')) {
+        if (m[1] === '') {
+          const suffix = Number(m[2]);
+          if (Number.isInteger(suffix) && suffix > 0) {
+            start = Math.max(0, total - suffix);
+            end = total - 1;
+          }
+        } else {
+          start = parseInt(m[1], 10);
+          end = m[2] !== '' ? Math.min(total - 1, parseInt(m[2], 10)) : total - 1;
+        }
+      }
+      if (total === 0 || Number.isNaN(start) || Number.isNaN(end) || start < 0 || start >= total || end < start) {
         res.writeHead(416, { 'Content-Range': `bytes */${total}` });
         res.end();
         return;

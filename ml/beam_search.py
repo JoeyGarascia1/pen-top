@@ -275,27 +275,43 @@ def ctc_prefix_beam_search(log_probs: np.ndarray, lexicon: WordLexicon | None = 
 
 def ctc_text_logprob(log_probs: np.ndarray, text: str) -> float:
     """log P(text | reading), summed over every alignment (CTC forward algorithm)."""
-    y = [VOCAB.index(c) for c in text]
+    T = len(log_probs)
     lab = [0]
-    for c in y:
-        lab += [c, 0]
+    for c in text:
+        lab.append(VOCAB.index(c))
+        lab.append(0)
     S = len(lab)
-    rows = np.asarray(log_probs, dtype=np.float64)[:, lab].tolist()
-    a = [NEG] * S
-    a[0] = rows[0][0]
+    if T == 0 or S > 2 * T + 1:
+        return NEG
+    lp = np.asarray(log_probs, dtype=np.float64)[:, lab]
+    lab_arr = np.asarray(lab, dtype=np.int32)
+    skip = np.zeros(S, dtype=bool)
+    if S > 3:
+        skip[3::2] = lab_arr[3::2] != lab_arr[1:-2:2]
+    a = np.full(S, NEG, dtype=np.float64)
+    b = np.full(S, NEG, dtype=np.float64)
+    a[0] = lp[0, 0]
     if S > 1:
-        a[1] = rows[0][1]
-    for row in rows[1:]:
-        b = [NEG] * S
-        for s in range(S):
-            v = a[s]
-            if s > 0:
-                v = _lae(v, a[s - 1])
-            if s > 1 and s % 2 and lab[s] != lab[s - 2]:
-                v = _lae(v, a[s - 2])
-            b[s] = v + row[s] if v != NEG else NEG
-        a = b
-    return _lae(a[S - 1], a[S - 2]) if S > 1 else a[0]
+        a[1] = lp[0, 1]
+    for t in range(1, T):
+        lo = max(0, S - 2 * (T - t))
+        hi = min(S - 1, 2 * t + 1)
+        if lo > hi:
+            return NEG
+        b_sl = b[lo : hi + 1]
+        np.copyto(b_sl, a[lo : hi + 1])
+        if hi > 0:
+            s1_lo = max(1, lo)
+            np.logaddexp(b_sl[s1_lo - lo :], a[s1_lo - 1 : hi], out=b_sl[s1_lo - lo :])
+        if hi > 1:
+            s2_lo = max(2, lo)
+            sk = skip[s2_lo : hi + 1]
+            if sk.any():
+                idx = np.nonzero(sk)[0]
+                b_sl[s2_lo - lo + idx] = np.logaddexp(b_sl[s2_lo - lo + idx], a[s2_lo - 2 + idx])
+        b_sl += lp[t, lo : hi + 1]
+        a, b = b, a
+    return float(np.logaddexp(a[S - 1], a[S - 2])) if S > 1 else float(a[0])
 
 
 def combine_nbest(readings, nbests, weights, lexicon: WordLexicon, o) -> str:
@@ -327,17 +343,21 @@ def read_passage(lines: list[list[np.ndarray | None]], lexicon: WordLexicon, **o
     Good levers then vote together on each line, poor ones get no weight."""
     o = {**lexicon.opts, **over}
     nb = [[beam_nbest(r, lexicon, **over) if r is not None else None for r in ln] for ln in lines]
-    K = max(map(len, lines))
+    K = max(map(len, lines), default=0)
     quality = []
     for k in range(K):
-        got = [ln[k][0] for ln in nb if ln[k] is not None]
-        quality.append(sum(s for s, _ in got) / max(1, sum(len(t) for _, t in got)) if got else NEG)
-    top = max(quality)
+        got = [ln[k][0] for ln in nb if k < len(ln) and ln[k] is not None and len(ln[k][0][1]) > 0]
+        chars = sum(len(t) for _, t in got)
+        quality.append(sum(s for s, _ in got) / chars if chars > 0 else NEG)
+    top = max(quality) if quality else NEG
     w = [math.exp(o["leverSharpness"] * (q - top)) if q > NEG else 0.0 for q in quality]
-    w = [x if x >= 0.05 * sum(w) else 0.0 for x in w]
+    all_w = sum(w)
+    w = [x if x >= 0.05 * all_w else 0.0 for x in w]
     texts = []
     for ln, n in zip(lines, nb):
-        lw = [x if n[k] is not None else 0.0 for k, x in enumerate(w)]
+        lw = [x if k < len(n) and n[k] is not None else 0.0 for k, x in enumerate(w)]
         z = sum(lw)
         texts.append(combine_nbest(ln, n, [x / z for x in lw] if z else lw, lexicon, o))
-    return texts, [x / sum(w) for x in w]
+    total = sum(w)
+    weights = [x / total for x in w] if total > 0 else ([1.0 / K] * K if K > 0 else [])
+    return texts, weights

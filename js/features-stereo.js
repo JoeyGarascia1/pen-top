@@ -38,13 +38,14 @@ function extractStereoCore(
   const yScale = downYs.length >= Math.max(8, Math.floor(N * 0.2)) ? downYs : y;
   const yMed = pct(yScale, 0.5);
   let H = pct(yScale, 0.9) - pct(yScale, 0.1);
-  if (H < 1.0) {
+  if (!(H >= 1.0)) {
     let lo = Infinity, hi = -Infinity;
     for (let i = 0; i < N; i++) {
       if (x[i] < lo) lo = x[i];
       if (x[i] > hi) hi = x[i];
     }
-    H = Math.max(2.0, (hi - lo) * 0.15);
+    const span = hi - lo;
+    H = Number.isFinite(span) ? Math.max(2.0, span * 0.15) : 2.0;
   }
 
   const cum = new Float64Array(N);
@@ -57,7 +58,7 @@ function extractStereoCore(
   }
   v[0] = v[1];
   const tot = cum[N - 1];
-  if (tot < H * 0.15) return null;
+  if (!(tot >= H * 0.15)) return null;
 
   const targetStep = Math.max(H * stepRatio, tot / maxSteps);
   const n = Math.max(16, Math.min(maxSteps, Math.floor(tot / targetStep + 0.5) + 1));
@@ -212,8 +213,14 @@ export function extractStereoFromPacked(
   const validIdx = [];
   for (let i = 0; i < rawN; i++) {
     const b = i * effStride;
-    const flags = packed[b + 4];
-    if ((flags & 2) === 0 && Number.isFinite(packed[b]) && Number.isFinite(packed[b + 1])) {
+    const rawFlags = packed[b + 4];
+    if (
+      Number.isFinite(rawFlags) &&
+      ((rawFlags | 0) & 2) === 0 &&
+      Number.isFinite(packed[b]) &&
+      Number.isFinite(packed[b + 1]) &&
+      Number.isFinite(packed[b + 3])
+    ) {
       validIdx.push(i);
     }
   }
@@ -232,15 +239,17 @@ export function extractStereoFromPacked(
   const missMm = hasExt ? new Float64Array(N) : null;
   let anyD = false;
 
-  const t0 = packed[validIdx[0] * effStride + 3] || 0;
+  const t0 = packed[validIdx[0] * effStride + 3];
   for (let i = 0; i < N; i++) {
     const b = validIdx[i] * effStride;
-    const flags = packed[b + 4];
+    const flags = packed[b + 4] | 0;
     x[i] = packed[b];
     y[i] = packed[b + 1];
-    z[i] = packed[b + 2];
-    t[i] = ((packed[b + 3] || 0) - t0) / 1000;
-    zValid[i] = (flags & 4) !== 0 ? 1 : 0;
+    const rawZ = packed[b + 2];
+    const zOk = Number.isFinite(rawZ);
+    z[i] = zOk ? rawZ : 0;
+    t[i] = (packed[b + 3] - t0) / 1000;
+    zValid[i] = zOk && (flags & 4) !== 0 ? 1 : 0;
     if (hasExt) {
       const dx = packed[b + 5], dy = packed[b + 6], dz = packed[b + 7], mm = packed[b + 8];
       if ((flags & 8) !== 0 && Number.isFinite(dx) && Number.isFinite(dy) && Number.isFinite(dz)) {

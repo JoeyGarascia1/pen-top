@@ -356,8 +356,10 @@ export class PassageKinematicsRecorder {
     this.hadDropout = false;
   }
 
-  stopRecording() {
+  stopRecording(opts = {}) {
+    const wasRecording = this.recording;
     this.recording = false;
+    const optDt0 = typeof opts === 'number' ? opts : opts?.dt0Ms;
     // Post-recording offline line splitting from return sweeps (works in continuous, hmm, AND stereo!).
     if (this.config.autoLineWrap && this.lines.length === 1 && this.config.penUpMode !== 'auto-lift') {
       const line0 = this.lines[0];
@@ -382,16 +384,31 @@ export class PassageKinematicsRecorder {
             const nl = createLine(splitLines.length + 1, line0.mode);
             nl.samples = samples.slice(origIdx[s0], origIdx[s1 - 1] + 1);
             for (const s of nl.samples) {
-              if (!s.gap && s.rawPenDown) nl.downCount++;
+              if (!s.gap && s.rawPenDown) {
+                nl.downCount++;
+                const sx = isStereo
+                  ? s.tx
+                  : this.mapSampleToPage(s.tx, s.ty, s.ux, s.uy, 'projected', s.aspect || 0.75).x;
+                if (sx < nl.minX) nl.minX = sx;
+                if (sx > nl.maxX) nl.maxX = sx;
+              }
             }
             if (isStereo && Array.isArray(line0._stereoSegments) && line0._stereoSegments.length > 0 && nl.samples.length > 0) {
-              const tStart = nl.samples[0].t - 80;
-              const tEnd = nl.samples[nl.samples.length - 1].t + 80;
+              const t0 = nl.samples[0].t;
+              const t1 = nl.samples[nl.samples.length - 1].t;
+              const tStart2 = t0 - 250;
+              const tEnd2 = t1 + 250;
               nl._stereoSegments = line0._stereoSegments
-                .map((seg) => ({
-                  cam1: (seg.cam1 || []).filter((p) => p.t >= tStart && p.t <= tEnd),
-                  cam2: (seg.cam2 || []).filter((p) => p.t >= tStart && p.t <= tEnd),
-                }))
+                .map((seg) => {
+                  const segDt0 = Number.isFinite(seg.dt0Ms) ? seg.dt0Ms : Number.isFinite(optDt0) ? optDt0 : 0;
+                  const tStart1 = t0 - segDt0 - 250;
+                  const tEnd1 = t1 - segDt0 + 250;
+                  return {
+                    ...(Number.isFinite(segDt0) ? { dt0Ms: segDt0 } : {}),
+                    cam1: (seg.cam1 || []).filter((p) => p.t >= tStart1 && p.t <= tEnd1),
+                    cam2: (seg.cam2 || []).filter((p) => p.t >= tStart2 && p.t <= tEnd2),
+                  };
+                })
                 .filter((seg) => seg.cam1.length > 0 || seg.cam2.length > 0);
             }
             splitLines.push(nl);
@@ -400,6 +417,15 @@ export class PassageKinematicsRecorder {
             this.lines = splitLines;
             this._configVersion++;
           }
+        }
+      }
+    }
+    if (wasRecording) {
+      this._configVersion++;
+      // Run full adaptive visual rebuild & Viterbi HMM immediately once recording stops!
+      for (const line of this.lines) {
+        if (line.mode !== 'stereo' && line.samples.length >= 12) {
+          this.getProcessedLinePoints(line, 'projected');
         }
       }
     }
@@ -770,13 +796,16 @@ export class PassageKinematicsRecorder {
    * Build zero-phase smoothed, projected (and optional HMM pen-up classified)
    * page points for a single line!
    */
-  getProcessedLinePoints(line, source = 'projected', { forNeural = false, ignoreCalibration = false } = {}) {
+  getProcessedLinePoints(line, source = 'projected', { forNeural = false, ignoreCalibration = false, forExport = false } = {}) {
     const samples = line.samples;
     if (samples.length === 0) return [];
 
+    // Defer heavy 51-tap adaptive rebuild & Viterbi HMM on the actively recording line for snappy 15fps sheet redraws
+    const deferHeavy = this.recording && !forNeural && !forExport && line === this.currentLine;
+
     // Per-line memoization avoids repeating O(N) Gaussian smoothing + Viterbi HMM on finished lines!
     // Includes leverLengthPx & ignoreCalibration so lever sweeps / v4 neural reads never hit stale cache!
-    const cacheKey = `${line.mode || 'mono'}|${source}|${forNeural ? 'n' : 'v'}|${ignoreCalibration ? 'nc' : 'c'}|${samples.length}|${this.config.leverLengthPx}|${this._configVersion}`;
+    const cacheKey = `${line.mode || 'mono'}|${source}|${forNeural ? 'n' : 'v'}|${ignoreCalibration ? 'nc' : 'c'}|${deferHeavy ? 'f' : 'p'}|${samples.length}|${this.config.leverLengthPx}|${this._configVersion}`;
     const cached = this._lineCache.get(line);
     if (cached && cached.key === cacheKey) return cached.pts;
 
@@ -789,14 +818,15 @@ export class PassageKinematicsRecorder {
           pts.push({ x: 0, y: 0, penDown: false, gap: true, t: s.t });
           continue;
         }
+        if (!Number.isFinite(s.xMm) || !Number.isFinite(s.yMm)) continue;
         pts.push({
           x: s.xMm / 180,
           y: s.yMm / 180,
           xMm: s.xMm,
           yMm: s.yMm,
-          zMm: s.zMm ?? 0,
+          zMm: Number.isFinite(s.zMm) ? s.zMm : 0,
           zValid: Boolean(s.zValid),
-          missMm: s.missMm ?? 0.5,
+          missMm: Number.isFinite(s.missMm) ? s.missMm : 0.5,
           dxPage: s.dxPage,
           dyPage: s.dyPage,
           dzPage: s.dzPage,
@@ -929,12 +959,12 @@ export class PassageKinematicsRecorder {
     // 1b. Adaptive 3D finger-pivot visual reconstruction (Passage Sheet & Gemini PNG ONLY — never alters forNeural!)
     // When uncalibrated planted-wrist writing is detected (raw pen-top moves opposite to barrel swing, corr < -0.35),
     // fixed 2D lever projection inverts vertical letter strokes. Rebuild from raw pen-top + barrel swing!
-    if (!forNeural && source === 'projected' && !useCalib) {
+    if (!forNeural && !deferHeavy && source === 'projected' && !useCalib) {
       this.applyAdaptiveVisualRebuild(samples, sTx, sTy, sUx, sUy, pts);
     }
 
     // 2. Post-recording 2-state Viterbi HMM pen-up/down classification (visual sheet only; neural uses all frames!)
-    if (!forNeural && this.config.penUpMode === 'hmm' && pts.length >= 12) {
+    if (!forNeural && !deferHeavy && this.config.penUpMode === 'hmm' && pts.length >= 12) {
       this.applyViterbiPenUpHmm(pts);
     }
 
@@ -1314,8 +1344,10 @@ export class PassageKinematicsRecorder {
     if (canvas.width !== backingW) canvas.width = backingW;
     if (canvas.height !== backingH) canvas.height = backingH;
     if (!forExport && cssWidth) {
-      canvas.style.width = `${logicalW}px`;
-      canvas.style.height = `${logicalH}px`;
+      const wCss = `${logicalW}px`;
+      const hCss = `${logicalH}px`;
+      if (canvas.style.width !== wCss) canvas.style.width = wCss;
+      if (canvas.style.height !== hCss) canvas.style.height = hCss;
     }
 
     const ctx = canvas.getContext('2d');
@@ -1370,7 +1402,7 @@ export class PassageKinematicsRecorder {
 
     if (activeLines.length === 0) return;
 
-    const processedByLine = activeLines.map((line) => this.getProcessedLinePoints(line, source));
+    const processedByLine = activeLines.map((line) => this.getProcessedLinePoints(line, source, { forExport }));
     const lineMetrics = processedByLine.map((pts) => {
       const down = pts.filter((p) => !p.gap && p.penDown);
       const src = down.length >= 2 ? down : pts.filter((p) => !p.gap);
@@ -1413,10 +1445,9 @@ export class PassageKinematicsRecorder {
 
       const clampTop = topY + 6;
       const clampBot = topY + lineHeightPx - 6;
-      const mapPt = (p) => ({
-        x: padX + 6 + (p.x - m.minX) * scaleX,
-        y: Math.max(clampTop, Math.min(clampBot, baseY - (m.maxY - p.y) * scaleY)),
-      });
+      const xOff = padX + 6;
+      const minX = m.minX;
+      const maxY = m.maxY;
 
       if (showAirTrails) {
         ctx.save();
@@ -1425,12 +1456,20 @@ export class PassageKinematicsRecorder {
         ctx.setLineDash([3, 4]);
         ctx.beginPath();
         for (let i = 1; i < pts.length; i++) {
-          if (pts[i].gap || pts[i - 1].gap) continue;
-          if (!pts[i].penDown || !pts[i - 1].penDown) {
-            const a = mapPt(pts[i - 1]);
-            const b = mapPt(pts[i]);
-            ctx.moveTo(a.x, a.y);
-            ctx.lineTo(b.x, b.y);
+          const p0 = pts[i - 1];
+          const p1 = pts[i];
+          if (p1.gap || p0.gap) continue;
+          if (!p1.penDown || !p0.penDown) {
+            const ax = xOff + (p0.x - minX) * scaleX;
+            let ay = baseY - (maxY - p0.y) * scaleY;
+            if (ay < clampTop) ay = clampTop;
+            else if (ay > clampBot) ay = clampBot;
+            const bx = xOff + (p1.x - minX) * scaleX;
+            let by = baseY - (maxY - p1.y) * scaleY;
+            if (by < clampTop) by = clampTop;
+            else if (by > clampBot) by = clampBot;
+            ctx.moveTo(ax, ay);
+            ctx.lineTo(bx, by);
           }
         }
         ctx.stroke();
@@ -1449,33 +1488,35 @@ export class PassageKinematicsRecorder {
         ctx.strokeStyle = palette.ink;
         ctx.beginPath();
         let hasPath = false;
-        let hasDots = false;
-        const dotPts = [];
+        const dotCoords = [];
         for (let i = 0; i < total; i++) {
           const cur = pts[i];
           if (cur.gap || !cur.penDown) continue;
           const prev = i > 0 ? pts[i - 1] : null;
           const next = i + 1 < total ? pts[i + 1] : null;
-          const b = mapPt(cur);
+          const bx = xOff + (cur.x - minX) * scaleX;
+          let by = baseY - (maxY - cur.y) * scaleY;
+          if (by < clampTop) by = clampTop;
+          else if (by > clampBot) by = clampBot;
           if (prev && !prev.gap && prev.penDown) {
-            ctx.lineTo(b.x, b.y);
+            ctx.lineTo(bx, by);
             hasPath = true;
           } else if (next && !next.gap && next.penDown) {
-            ctx.moveTo(b.x, b.y);
+            ctx.moveTo(bx, by);
           } else {
-            dotPts.push(b);
-            hasDots = true;
+            dotCoords.push(bx, by);
           }
         }
         if (hasPath) ctx.stroke();
-        if (hasDots) {
+        if (dotCoords.length > 0) {
           ctx.fillStyle = palette.ink;
           ctx.beginPath();
           const dotR = lw * 0.65;
-          for (let k = 0; k < dotPts.length; k++) {
-            const d = dotPts[k];
-            ctx.moveTo(d.x + dotR, d.y);
-            ctx.arc(d.x, d.y, dotR, 0, Math.PI * 2);
+          for (let k = 0; k < dotCoords.length; k += 2) {
+            const dx = dotCoords[k];
+            const dy = dotCoords[k + 1];
+            ctx.moveTo(dx + dotR, dy);
+            ctx.arc(dx, dy, dotR, 0, Math.PI * 2);
           }
           ctx.fill();
         }
@@ -1488,18 +1529,27 @@ export class PassageKinematicsRecorder {
           const color = `hsl(${(200 - (i / total) * 165).toFixed(0)}, 70%, ${palette.isDark ? 62 : 38}%)`;
 
           if (prev && !prev.gap && prev.penDown) {
-            const a = mapPt(prev);
-            const b = mapPt(cur);
+            const ax = xOff + (prev.x - minX) * scaleX;
+            let ay = baseY - (maxY - prev.y) * scaleY;
+            if (ay < clampTop) ay = clampTop;
+            else if (ay > clampBot) ay = clampBot;
+            const bx = xOff + (cur.x - minX) * scaleX;
+            let by = baseY - (maxY - cur.y) * scaleY;
+            if (by < clampTop) by = clampTop;
+            else if (by > clampBot) by = clampBot;
             ctx.strokeStyle = color;
             ctx.beginPath();
-            ctx.moveTo(a.x, a.y);
-            ctx.lineTo(b.x, b.y);
+            ctx.moveTo(ax, ay);
+            ctx.lineTo(bx, by);
             ctx.stroke();
           } else if (!next || next.gap || !next.penDown) {
-            const d = mapPt(cur);
+            const dx = xOff + (cur.x - minX) * scaleX;
+            let dy = baseY - (maxY - cur.y) * scaleY;
+            if (dy < clampTop) dy = clampTop;
+            else if (dy > clampBot) dy = clampBot;
             ctx.fillStyle = color;
             ctx.beginPath();
-            ctx.arc(d.x, d.y, lw * 0.65, 0, Math.PI * 2);
+            ctx.arc(dx, dy, lw * 0.65, 0, Math.PI * 2);
             ctx.fill();
           }
         }
@@ -1514,10 +1564,13 @@ export class PassageKinematicsRecorder {
           }
         }
         if (lastValid) {
-          const lp = mapPt(lastValid);
+          const lx = xOff + (lastValid.x - minX) * scaleX;
+          let ly = baseY - (maxY - lastValid.y) * scaleY;
+          if (ly < clampTop) ly = clampTop;
+          else if (ly > clampBot) ly = clampBot;
           ctx.fillStyle = lastValid.penDown ? palette.cursorDown : palette.cursorUp;
           ctx.beginPath();
-          ctx.arc(lp.x, lp.y, 3.8, 0, Math.PI * 2);
+          ctx.arc(lx, ly, 3.8, 0, Math.PI * 2);
           ctx.fill();
         }
       }

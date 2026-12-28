@@ -13,16 +13,32 @@ export function splitWrittenLines(
 ) {
   const n = samples.length;
   if (n < 2 * minSamples) return [[0, n]];
-  const x = samples.map((s) => (mirrorX ? -s.tx : s.tx));
-  // 5-point moving average ignores single-frame jitter inside a return sweep
-  const xs = x.map((_, i) => {
+  const x = samples.map((s) => {
+    const v = s ? (mirrorX ? -s.tx : s.tx) : NaN;
+    return Number.isFinite(v) ? v : NaN;
+  });
+  // 5-point moving average ignores single-frame jitter (and non-finite gaps) inside a return sweep
+  const xs = new Float64Array(n);
+  let firstFinite = NaN;
+  for (let i = 0; i < n; i++) {
     let a = 0, c = 0;
     for (let k = Math.max(0, i - 2); k <= Math.min(n - 1, i + 2); k++) {
-      a += x[k];
-      c++;
+      if (Number.isFinite(x[k])) {
+        a += x[k];
+        c++;
+      }
     }
-    return a / c;
-  });
+    if (c > 0) {
+      xs[i] = a / c;
+      if (!Number.isFinite(firstFinite)) firstFinite = xs[i];
+    } else {
+      xs[i] = NaN;
+    }
+  }
+  if (!Number.isFinite(firstFinite)) return [[0, n]];
+  for (let i = 0; i < n; i++) {
+    if (!Number.isFinite(xs[i])) xs[i] = i > 0 ? xs[i - 1] : firstFinite;
+  }
 
   // Global horizontal span across the recording prevents small single-word planted-wrist swings
   // at the start of a line from being mistaken for a full carriage return.
@@ -39,9 +55,11 @@ export function splitWrittenLines(
   while (i < n) {
     if (xs[i] < xs[i - 1]) {
       let j = i;
-      while (j < n && xs[j] < xs[j - 1]) j++;
-      const back = xs[i - 1] - xs[j - 1];
-      const ms = samples[j - 1].t - samples[i - 1].t;
+      while (j < n && xs[j] <= xs[j - 1]) j++;
+      let end = j;
+      while (end > i && xs[end - 1] === xs[end - 2]) end--;
+      const back = xs[i - 1] - xs[end - 1];
+      const ms = samples[end - 1].t - samples[i - 1].t;
       const lineSpan = hi - lo;
       if (
         i - 1 - start >= minSamples &&
@@ -52,38 +70,47 @@ export function splitWrittenLines(
         // Trim ONLY the fast carriage-return core so slow planted-wrist leftward pen-top motion
         // on the last word of a line (e.g. "TOP") is preserved instead of cut off!
         let maxSpd = 0;
-        for (let k = i; k < j; k++) {
+        for (let k = i; k < end; k++) {
           const dt = Math.max(1, samples[k].t - samples[k - 1].t);
           const spd = (xs[k - 1] - xs[k]) / dt;
           if (spd > maxSpd) maxSpd = spd;
         }
         const fastThr = maxSpd * 0.28;
         let sweepStart = i;
-        while (sweepStart < j - 1) {
+        while (sweepStart < end - 1) {
           const dt = Math.max(1, samples[sweepStart].t - samples[sweepStart - 1].t);
           if ((xs[sweepStart - 1] - xs[sweepStart]) / dt >= fastThr) break;
           sweepStart++;
         }
-        let sweepEnd = j - 1;
+        let sweepEnd = end - 1;
         while (sweepEnd > sweepStart) {
           const dt = Math.max(1, samples[sweepEnd].t - samples[sweepEnd - 1].t);
           if ((xs[sweepEnd - 1] - xs[sweepEnd]) / dt >= fastThr) break;
           sweepEnd--;
         }
         out.push([start, Math.max(start + minSamples, sweepStart)]);
-        start = Math.min(n - 1, sweepEnd + 1);
+        start = Math.min(n, sweepEnd + 1);
+        if (start >= n) break;
         lo = hi = xs[start];
-        i = Math.max(j, start + 1);
+        const nextI = Math.max(end, start + 1);
+        for (let k = start + 1; k < nextI && k < n; k++) {
+          if (xs[k] < lo) lo = xs[k];
+          if (xs[k] > hi) hi = xs[k];
+        }
+        i = nextI;
         continue;
       }
-      for (let k = i; k < j; k++) lo = Math.min(lo, xs[k]);
+      for (let k = i; k < j; k++) {
+        if (xs[k] < lo) lo = xs[k];
+      }
       i = j;
     } else {
-      hi = Math.max(hi, xs[i]);
+      if (xs[i] > hi) hi = xs[i];
       i++;
     }
   }
-  if (n - start < minSamples && out.length) out[out.length - 1][1] = n;
-  else out.push([start, n]);
+  if (n - start >= minSamples || out.length === 0) {
+    if (start < n) out.push([start, n]);
+  }
   return out;
 }

@@ -67,7 +67,6 @@ def one_cam_fill(sl, cam_v, L, x_hat, y_hat, d_hat, lam1, n):
     cam, v, nn, vq = cam_v
     a, b = sl.start, sl.stop
     if a < 2 or b + 1 >= n: return
-    x_old, y_old = x_hat[a:b].copy(), y_hat[a:b].copy()
     e0 = v[a:b]; e1 = vq[a:b] - e0 * np.sum(vq[a:b] * e0, 1, keepdims=True); e1 /= np.maximum(1e-9, np.linalg.norm(e1, axis=1, keepdims=True))
     O = cam["O"]; ends_N = np.array([[x_hat[k], y_hat[k]] for k in (a - 2, a - 1, b, b + 1)]); dA, dB = d_hat[a - 1], d_hat[b]
     w = np.linspace(0, 1, b - a + 2)[1:-1, None]; di = dA * (1 - w) + dB * w
@@ -83,7 +82,6 @@ def one_cam_fill(sl, cam_v, L, x_hat, y_hat, d_hat, lam1, n):
         A = np.vstack([ends_N[:2], P[:, :2], ends_N[2:]]); DD = np.vstack([dA, D, dB])
         return np.concatenate([(np.diff(DD, axis=0) / SIG_D).ravel(), (np.diff(A, 2, axis=0) / SIG_A).ravel(), P[:, 2] / 0.8])
     P, D = pos(least_squares(res, np.r_[lam0 / 10.0, psi0 / 0.05], method="lm", max_nfev=4000).x)
-    ONE.append(np.hypot(P[:, 0] - x_old, P[:, 1] - y_old))
     x_hat[a:b], y_hat[a:b] = P[:, 0], P[:, 1]
     d_hat[a:b] = D
 

@@ -29,13 +29,25 @@ export class OneEuroFilter {
   }
 
   filter(x, tSec) {
+    if (!Number.isFinite(x)) {
+      return this.xPrev !== null ? this.xPrev : 0;
+    }
+    if (!Number.isFinite(tSec)) {
+      if (this.xPrev === null) {
+        this.xPrev = x;
+        this.dxPrev = 0;
+        return x;
+      }
+      return this.xPrev;
+    }
     if (this.xPrev === null || this.tPrev === null) {
       this.xPrev = x;
       this.dxPrev = 0;
       this.tPrev = tSec;
       return x;
     }
-    const dt = Math.max(1e-4, Math.min(0.25, tSec - this.tPrev));
+    const rawDt = tSec - this.tPrev;
+    const dt = Math.max(1e-4, Math.min(0.25, Number.isFinite(rawDt) ? rawDt : 1 / 60));
     const dx = (x - this.xPrev) / dt;
     const aD = this.alpha(this.dCutoff, dt);
     const dxHat = aD * dx + (1 - aD) * this.dxPrev;
@@ -800,8 +812,11 @@ export class PlainPenVisionEngine {
         const prevUx = this.filterUx.xPrev ?? 0;
         const prevUy = this.filterUy.xPrev ?? 1;
         const pm = Math.hypot(prevUx, prevUy) || 1;
-        const ux = prevUx / pm;
-        const uy = Math.max(0.25, prevUy / pm);
+        let ux = prevUx / pm;
+        let uy = Math.max(0.25, prevUy / pm);
+        const um = Math.hypot(ux, uy) || 1;
+        ux /= um;
+        uy /= um;
         bestPca = {
           tipX: ncc.x,
           tipY: ncc.y,

@@ -7,7 +7,7 @@ export const LEVER_K = 1.75, CLOCK_STEP = 0.54, JUMP_CAP = 3;
 
 function smooth(a, s) {
   const n = a.length;
-  if (n < 5 || s < 0.25) return Float64Array.from(a);
+  if (n < 5 || !(s >= 0.25) || !Number.isFinite(s)) return Float64Array.from(a);
   const r = Math.max(1, Math.min(25, Math.ceil(s * 2.5)));
   const k = new Float64Array(2 * r + 1);
   let sum = 0;
@@ -35,7 +35,9 @@ export function extractV4({ x, y, ux, uy, t }, { yGain = 1.41, maxSteps = 448, g
   if (N < 4) return null;
   const diffT = new Float64Array(N - 1);
   for (let i = 1; i < N; i++) diffT[i - 1] = t[i] - t[i - 1];
-  const dtm = Math.max(1e-3, pct(diffT, 0.5));
+  const medDt = pct(diffT, 0.5);
+  const dtm = Math.max(1e-3, medDt);
+  if (!(dtm > 0) || !Number.isFinite(dtm)) return null;
   const has = Boolean(ux && uy);
   if (!has) { ux = new Float64Array(N); uy = new Float64Array(N).fill(1); }
 
@@ -70,10 +72,11 @@ export function extractV4({ x, y, ux, uy, t }, { yGain = 1.41, maxSteps = 448, g
   for (let i = 0; i < N; i++) fm += (py[i] - slow[i]) / N;
   for (let i = 0; i < N; i++) fv += (py[i] - slow[i] - fm) ** 2 / N;
   let H = 2.56 * Math.sqrt(fv);
-  if (H < 1e-5) {
+  if (!(H >= 1e-5)) {
     let lo = Infinity, hi = -Infinity;
     for (let i = 0; i < N; i++) { lo = Math.min(lo, x[i]); hi = Math.max(hi, x[i]); }
-    H = Math.max(1e-4, (hi - lo) * 0.15);
+    const span = hi - lo;
+    H = Number.isFinite(span) ? Math.max(1e-4, span * 0.15) : 1e-4;
   }
   const rms = (a, b) => {
     const p = smooth(a, SIG_HP / dtm), q = smooth(b, SIG_HP / dtm);
@@ -82,7 +85,7 @@ export function extractV4({ x, y, ux, uy, t }, { yGain = 1.41, maxSteps = 448, g
     return Math.sqrt(r);
   };
   const sT = rms(x, y), sq = rms(wx, wy);
-  if (sT < 1e-9) return null;
+  if (!(sT >= 1e-9)) return null;
   const cum = new Float64Array(N), v = new Float64Array(N);
   for (let i = 1; i < N; i++) {
     v[i] = Math.hypot(px[i] - px[i - 1], py[i] - py[i - 1]) / Math.max(1e-3, t[i] - t[i - 1]);
@@ -139,10 +142,25 @@ export function extractV4({ x, y, ux, uy, t }, { yGain = 1.41, maxSteps = 448, g
 
 /** Same call shape as the v3 extractors: points [{x, y, ux, uy, t (ms), gap}] at lever 0. */
 export function extractV4FromPoints(pts, opts) {
-  const p = pts.filter((q) => !q.gap && Number.isFinite(q.x) && Number.isFinite(q.y));
+  const p = pts.filter((q) => !q.gap && Number.isFinite(q.x) && Number.isFinite(q.y) && Number.isFinite(q.t));
   if (p.length < 4) return null;
-  const has = p.every((q) => Number.isFinite(q.ux) && Number.isFinite(q.uy)), t0 = p[0].t || 0;
-  const col = (f) => Float64Array.from(p, f);
-  return extractV4({ x: col((q) => q.x), y: col((q) => q.y), ux: has ? col((q) => q.ux) : null, uy: has ? col((q) => q.uy) : null,
-    t: col((q) => ((q.t || 0) - t0) / 1000) }, opts);
+  const N = p.length;
+  const x = new Float64Array(N);
+  const y = new Float64Array(N);
+  const ux = new Float64Array(N);
+  const uy = new Float64Array(N);
+  const t = new Float64Array(N);
+  const t0 = p[0].t;
+  let hasShaft = false;
+  for (let i = 0; i < N; i++) {
+    const q = p[i];
+    x[i] = q.x;
+    y[i] = q.y;
+    t[i] = (q.t - t0) / 1000;
+    const validU = Number.isFinite(q.ux) && Number.isFinite(q.uy);
+    if (validU && (Math.abs(q.ux) > 1e-6 || Math.abs(q.uy - 1) > 1e-6)) hasShaft = true;
+    ux[i] = validU ? q.ux : 0;
+    uy[i] = validU ? q.uy : 1;
+  }
+  return extractV4({ x, y, ux: hasShaft ? ux : null, uy: hasShaft ? uy : null, t }, opts);
 }
