@@ -1,12 +1,12 @@
 # PenTop
 
+[![PenTop's two-camera 3D mode. Two camera pictures follow the top of a pen, with everything below a red line blacked out. The sentence appears on the passage sheet as it is written, and the local model reads it as "we should meet at the coffee shop".](docs/images/pentop-demo.webp)](docs/images/pentop-demo.mp4)
+
+*Two-camera 3D mode, read by the local model. The pen and both cameras are **simulated**. In a separate run of six sentences, two were read perfectly and the other four had one to three wrong characters. [Watch the full-quality video](docs/images/pentop-demo.mp4).*
+
 PenTop reads handwriting without looking at the page. A webcam watches only the top of an ordinary pen, and PenTop reconstructs what was written from how the pen top moves.
 
 It started as a science project with one question: can a computer read handwritten sentences while the paper is hidden from view?
-
-![PenTop's dark optical workbench. On the left, a simulated 3D finger-pivot pen moves strictly above the Optical Exclusion Zone (0 paper pixels inspected). On the right, the local PenTop v4 neural model decodes the blindfolded trace in ~85 ms.](docs/images/demo.png)
-
-*The built-in 3D finger-pivot demo using the local PenTop v4 neural reader.*
 
 - **No special pen.** It tracks the cap and upper barrel of a plain pen, with no markers or sensors.
 - **Runs in the browser.** Tracking and the neural decoder run locally, and the server has no npm dependencies.
@@ -24,7 +24,11 @@ node server.mjs
 
 Open <http://localhost:4173>. To use another port, run `PORT=5000 node server.mjs`.
 
-To try it without a camera, switch the input to **Demo** and press **Write Blind Demo**. The passage is read automatically at the end. The local reader gets the two-line sample right, but makes some mistakes on the three-line one.
+To try it without a camera, switch the input to **Demo** and press **Write Blind Demo**. The passage is read automatically at the end. This one-camera demo still makes mistakes, even on the two-line sample.
+
+![PenTop's dark optical workbench. On the left, a simulated 3D finger-pivot pen moves strictly above the Optical Exclusion Zone (0 paper pixels inspected). On the right, the local PenTop v4 neural model decodes the blindfolded trace in ~85 ms.](docs/images/demo.png)
+
+*The built-in one-camera demo, using the local PenTop v4 neural reader.*
 
 To use your own pen:
 
