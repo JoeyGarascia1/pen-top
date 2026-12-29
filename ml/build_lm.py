@@ -16,7 +16,7 @@ or is itself listed. Always pass evaluation text here.
 import argparse, collections, html, json, math, re
 from pathlib import Path
 
-from build_lexicon import load_clean_lexicon
+from build_lexicon import extract_app_practice_prompts, load_clean_lexicon
 from model import normalize_target_text
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -138,6 +138,7 @@ def main():
         import torch
         for f, k in (("v2_dataset.pt", "val_phrases"), ("penpal_prepared.pt", "val")):
             ex += [norm(t) for _, t, _ in torch.load(DATA / f, weights_only=False)[k]]
+        ex += [norm(p) for p in extract_app_practice_prompts()]
     ex_full, ex_runs = set(ex), set().union(*(runs(x) for x in ex)) if ex else set()
     kept = [x for x in lines if x and x not in ex_full and not (runs(x) & ex_runs)]
     print(f"text: {len(kept)} lines, {sum(len(x.split()) for x in kept)} words ({len(lines) - len(kept)} lines excluded or empty)")

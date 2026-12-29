@@ -20,9 +20,42 @@ def med(a):
     return float(np.median(a)) if len(a) else float("nan")
 
 
+def open_video(path):
+    """Open video via OpenCV FFmpeg backend explicitly (better H.264/MP4 handling), falling back to default if needed."""
+    cap = cv2.VideoCapture(str(path), cv2.CAP_FFMPEG)
+    if not cap.isOpened():
+        cap.release()
+        cap = cv2.VideoCapture(str(path))
+    return cap
+
+
+def fix_monotonic_pts(times, default_dt_ms=33.33):
+    """Guard against H.264 FFmpeg AV_NOPTS_VALUE trailing/flushed 0.0 or non-monotonic timestamps.
+    Leaves normal strictly-increasing WebM/MP4 timestamps 100% untouched."""
+    arr = np.asarray(times, dtype=float).copy()
+    n = len(arr)
+    if n < 2:
+        return arr
+    diffs = np.diff(arr)
+    if np.all(np.isfinite(arr)) and np.all(diffs > 0):
+        return arr
+    pos = diffs[np.isfinite(diffs) & (diffs > 0)]
+    med_dt = float(np.median(pos)) if len(pos) > 0 else float(default_dt_ms)
+    if not (math.isfinite(med_dt) and med_dt > 0):
+        med_dt = float(default_dt_ms)
+    if not math.isfinite(arr[0]):
+        arr[0] = 0.0
+    for i in range(1, n):
+        if not math.isfinite(arr[i]) or arr[i] <= arr[i - 1]:
+            arr[i] = arr[i - 1] + med_dt
+    return arr
+
+
 def read_clip(path, keep=None, sample_count=None):
     """Frame times (ms from the first frame), size, and gray frames (all, only those in `keep`, or ~`sample_count` evenly spaced in one pass)."""
-    cap, t, g, size = cv2.VideoCapture(str(path)), [], {}, None
+    cap, t, g, size = open_video(path), [], {}, None
+    fps = cap.get(cv2.CAP_PROP_FPS)
+    default_dt = (1000.0 / fps) if (math.isfinite(fps) and 10.0 <= fps <= 240.0) else 33.33
     stride = 1
     try:
         while True:
@@ -46,7 +79,7 @@ def read_clip(path, keep=None, sample_count=None):
         keys = sorted(g)
         pick = {keys[int(idx)] for idx in np.linspace(0, len(keys) - 1, sample_count)}
         g = {k: g[k] for k in keys if k in pick}
-    return np.array(t), size, g
+    return fix_monotonic_pts(t, default_dt_ms=default_dt), size, g
 
 
 def patch(g, x, y, r=20):

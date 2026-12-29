@@ -91,6 +91,7 @@ const MIME_TYPES = {
   '.wasm': 'application/wasm',
   '.woff2': 'font/woff2',
   '.onnx': 'application/octet-stream',
+  '.bin': 'application/octet-stream',
   '.webm': 'video/webm',
   '.mp4': 'video/mp4',
   '.mov': 'video/quicktime',
@@ -129,6 +130,84 @@ function isAuthorizedApiRequest(req) {
   const fetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase();
   if (fetchSite && fetchSite !== 'same-origin' && fetchSite !== 'none') return false;
   return true;
+}
+
+function streamRawBodyToFile(req, absPath, maxBytes = 256 * 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    const contentLen = Number(req.headers['content-length']);
+    if (Number.isFinite(contentLen) && contentLen > maxBytes) {
+      const err = new Error(`Clip too large (max ${Math.round(maxBytes / 1048576)} MB)`);
+      err.statusCode = 413;
+      req.pause();
+      reject(err);
+      return;
+    }
+
+    const tmpPath = `${absPath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const ws = fs.createWriteStream(tmpPath);
+    let total = 0;
+    let settled = false;
+
+    const cleanupTmp = () => {
+      fs.promises.unlink(tmpPath).catch(() => {});
+    };
+
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      req.pause();
+      ws.destroy();
+      cleanupTmp();
+      reject(err);
+    };
+
+    req.on('data', (chunk) => {
+      if (settled) return;
+      total += chunk.length;
+      if (total > maxBytes) {
+        const err = new Error(`Clip too large (max ${Math.round(maxBytes / 1048576)} MB)`);
+        err.statusCode = 413;
+        fail(err);
+        return;
+      }
+      if (!ws.write(chunk)) req.pause();
+    });
+
+    ws.on('drain', () => {
+      if (!settled) req.resume();
+    });
+
+    req.on('end', () => {
+      if (settled) return;
+      ws.end();
+    });
+
+    req.on('aborted', () => {
+      const err = new Error('Upload aborted');
+      err.statusCode = 400;
+      fail(err);
+    });
+
+    req.on('error', fail);
+    ws.on('error', fail);
+
+    ws.on('finish', async () => {
+      if (settled) return;
+      if (total < 100) {
+        const err = new Error('Empty clip data');
+        err.statusCode = 400;
+        fail(err);
+        return;
+      }
+      try {
+        await fs.promises.rename(tmpPath, absPath);
+        settled = true;
+        resolve(total);
+      } catch (err) {
+        fail(err);
+      }
+    });
+  });
 }
 
 function readRawBody(req, maxBytes = 64 * 1024 * 1024) {
@@ -363,7 +442,7 @@ function resolveAllowedStaticPath(decodedPath) {
   }
   if (decodedPath.startsWith('/models/')) {
     const rel = decodedPath.slice('/models/'.length);
-    if (!/^[a-z0-9._-]+\.(onnx|json)$/i.test(rel)) return null;
+    if (!/^[a-z0-9._-]+\.(onnx|json|bin)$/i.test(rel)) return null;
     const candidate = path.resolve(MODELS_DIR, rel);
     return candidate.startsWith(MODELS_DIR + path.sep) ? candidate : null;
   }
@@ -484,11 +563,6 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === 'POST' && cleanUrl === '/api/clips') {
       try {
-        const buf = await readRawBody(req, 256 * 1024 * 1024);
-        if (!buf || buf.length < 100) {
-          sendJson(res, 400, { ok: false, error: 'Empty clip data' });
-          return;
-        }
         const ctype = String(req.headers['content-type'] || 'video/webm').toLowerCase();
         const ext = ctype.includes('mp4') ? '.mp4' : '.webm';
         const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
@@ -508,12 +582,12 @@ const server = http.createServer(async (req, res) => {
           sendJson(res, 400, { ok: false, error: 'Invalid clip name' });
           return;
         }
-        await writeFileAtomic(absPath, buf);
+        const sizeBytes = await streamRawBodyToFile(req, absPath, 256 * 1024 * 1024);
         sendJson(res, 200, {
           ok: true,
           name,
           url: `/clips/${encodeURIComponent(name)}`,
-          sizeBytes: buf.length,
+          sizeBytes,
         });
       } catch (err) {
         sendApiError(res, err);
@@ -681,7 +755,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     const acceptEnc = String(req.headers['accept-encoding'] || '');
-    const compressible = /\.(wasm|json|js|mjs|css|html)$/i.test(ext);
+    const compressible = /\.(wasm|json|js|mjs|css|html|bin)$/i.test(ext);
     if (compressible && acceptEnc.includes('gzip') && req.method !== 'HEAD') {
       res.writeHead(200, {
         ...baseHeaders,

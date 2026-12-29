@@ -1624,7 +1624,11 @@ export class PassageKinematicsRecorder {
       const ctx = out.getContext('2d');
       ctx.drawImage(topCanvas, 0, 0);
       ctx.drawImage(botCanvas, 0, topCanvas.height);
-      return out.toDataURL('image/png');
+      const url = out.toDataURL('image/png');
+      topCanvas.width = 0; topCanvas.height = 0;
+      botCanvas.width = 0; botCanvas.height = 0;
+      out.width = 0; out.height = 0;
+      return url;
     }
 
     this.renderPassageToCanvas(out, {
@@ -1641,6 +1645,8 @@ export class PassageKinematicsRecorder {
       headerText: `Blind Pen-Top Passage (${this.calibration.isCalibrated ? 'Calibrated Affine' : 'Estimated Tip'})  ·  ${stats.lineCount} line${stats.lineCount === 1 ? '' : 's'}  ·  Paper blocked`,
     });
 
-    return out.toDataURL('image/png');
+    const url = out.toDataURL('image/png');
+    out.width = 0; out.height = 0;
+    return url;
   }
 }

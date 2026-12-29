@@ -593,11 +593,12 @@ def widths(max_steps):
     return [int(np.ceil(max_steps * w / 16) * 16) for w in WIDTHS]
 
 
-def batches(sim, gen, seed, frames):
+def batches(sim, gen, seed, frames, min_batch=4):
     """Endless stream of (features, lengths, pen_down at half rate, targets, target_lengths)."""
     rng = np.random.default_rng(seed)
     W = widths(sim.MAX_STEPS)
-    size = {w: max(4, frames // w // 2 * 2) for w in W}
+    mb = max(1, int(min_batch))
+    size = {w: max(mb, frames // w // 2 * 2) for w in W}
     wait = {w: [] for w in W}
     while True:
         s = gen.sample(rng)
@@ -624,9 +625,10 @@ def batches(sim, gen, seed, frames):
 class Stream:
     """Reads worker processes in turn, so the order does not depend on timing."""
 
-    def __init__(self, sim, data, seed, frames, workers):
+    def __init__(self, sim, data, seed, frames, workers, min_batch=4):
         self.procs = [subprocess.Popen([sys.executable, str(ML / "loader_v4.py"), "--worker", "--sim", sim, "--data", data,
-                                        "--seed", str(seed * 1000 + k), "--frames", str(frames)], stdout=subprocess.PIPE,
+                                        "--seed", str(seed * 1000 + k), "--frames", str(frames),
+                                        "--min-batch", str(max(1, int(min_batch)))], stdout=subprocess.PIPE,
                                        env={**os.environ, "OMP_NUM_THREADS": "1", "VECLIB_MAXIMUM_THREADS": "1"})
                       for k in range(workers)]
         self.qs = [queue.Queue(maxsize=6) for _ in self.procs]
@@ -662,13 +664,14 @@ if __name__ == "__main__":
     a.add_argument("--data", default="loader_v4")
     a.add_argument("--seed", type=int, default=0)
     a.add_argument("--frames", type=int, default=13824)
+    a.add_argument("--min-batch", type=int, default=4)
     a = a.parse_args()
     sys.path.insert(0, str(ML))
     if a.prepare:
         prepare()
         sys.exit()
     sim, gen = importlib.import_module(a.sim), importlib.import_module(a.data).Generator(PACKED)
-    stream = batches(sim, gen, a.seed, a.frames)
+    stream = batches(sim, gen, a.seed, a.frames, a.min_batch)
     if a.worker:
         out = sys.stdout.buffer
         try:

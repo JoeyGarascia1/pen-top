@@ -78,7 +78,9 @@ def lr_at(p, warm, final):
 
 
 def time_mask(x, lengths, share, span):
-    """Blank random spans (input frames). Used to make the two copies of a line differ for --cr."""
+    """Blank random spans (input frames). Used to make the two copies of a line differ for --cr (or with --always-mask)."""
+    if share <= 0.0 or span <= 0:
+        return x
     B, T, _ = x.shape
     n = max(1, int(T * share / span))
     start = (torch.rand(B, n) * lengths[:, None].cpu()).long()
@@ -114,12 +116,17 @@ def main():
     a = argparse.ArgumentParser()
     a.add_argument("--out", required=True); a.add_argument("--minutes", type=float, default=0); a.add_argument("--samples", type=int, default=0)
     a.add_argument("--epoch-samples", type=int, default=20000); a.add_argument("--frames", type=int, default=13824, help="frames per batch (lines x width)")
+    a.add_argument("--accum", type=int, default=1, help="gradient accumulation micro-batches per optimizer step")
+    a.add_argument("--min-batch", type=int, default=4, help="minimum batch size per length bucket (forwarded to loader_v4.Stream)")
     a.add_argument("--workers", type=int, default=2); a.add_argument("--sim", default="sim_live"); a.add_argument("--data", default="loader_v4")
     a.add_argument("--lr", type=float, default=1e-3); a.add_argument("--wd", type=float, default=1e-2); a.add_argument("--warmup", type=float, default=0.08)
     a.add_argument("--final-lr", type=float, default=0.02); a.add_argument("--clip", type=float, default=1.5); a.add_argument("--ema", type=float, default=0.999)
     a.add_argument("--inter", type=float, default=0.3); a.add_argument("--pen", type=float, default=0.3)
     a.add_argument("--smooth", type=float, default=0.0, help="label smoothing: KL to uniform over characters")
     a.add_argument("--cr", type=float, default=0.0, help="consistency weight (CR-CTC uses 0.2); doubles the cost of a line")
+    a.add_argument("--mask-share", type=float, default=0.16, help="fraction of input frames masked by time_mask")
+    a.add_argument("--mask-span", type=int, default=8, help="span width in input frames for time_mask")
+    a.add_argument("--always-mask", action="store_true", help="apply time_mask even when --cr 0")
     a.add_argument("--model", default="{}", help="JSON overrides for ConfigV4"); a.add_argument("--warm", default=str(ML / "checkpoints/pentop_ctc_v3_best.pt"))
     a.add_argument("--dev-lines", type=int, default=0, help="score at most this many dev lines per set and view (0 = all)")
     a.add_argument("--stretch", type=float, default=0, help="stop cleanly after this many minutes; run the same command again to continue")
@@ -129,6 +136,10 @@ def main():
     a.add_argument("--seed", type=int, default=1); a.add_argument("--fresh", action="store_true"); a.add_argument("--eval-epochs", type=int, default=1)
     a = a.parse_args()
     assert a.minutes or a.samples, "give --minutes or --samples"
+    assert a.accum >= 1, "--accum must be >= 1"
+    assert a.min_batch >= 1, "--min-batch must be >= 1"
+    assert 0.0 <= a.mask_share < 1.0, "--mask-share must be in [0, 1)"
+    assert a.mask_span >= 1, "--mask-span must be >= 1"
     assert CHARS == loader_v4.CHARS
     out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
     device = torch.device(a.device)
@@ -165,23 +176,52 @@ def main():
 
     dev = dev_features(sim, a.dev_lines); chosen = [v for v, _, use in sim.EVAL_VIEWS if use]
     print(f"{device} params={sum(p.numel() for p in net.parameters()):,} cfg={net.cfg}\nargs={vars(a)}", flush=True)
-    data = loader_v4.Stream(a.sim, a.data, a.seed + 7919 * st["step"], a.frames, a.workers)
+    data = loader_v4.Stream(a.sim, a.data, a.seed + 7919 * st["step"], a.frames, a.workers, min_batch=a.min_batch)
     base, t0, t_save = st["elapsed"], clock(), clock()
     ep_t, ep_n, wait, losses = clock(), 0, 0.0, []
     per_width, t_log = {}, clock()                         # step time by batch width, to spot swapping or slow shapes
     progress = lambda: max(st["elapsed"] / 60 / a.minutes if a.minutes else 0.0, st["samples"] / a.samples if a.samples else 0.0)
+    micro, accum_finite = 0, True
+
+    def finish_step(n_micro):
+        nonlocal micro, accum_finite
+        if n_micro <= 0:
+            return
+        if accum_finite:
+            if n_micro != a.accum:
+                scale = a.accum / n_micro
+                with torch.no_grad():
+                    for p in net.parameters():
+                        if p.grad is not None:
+                            p.grad.mul_(scale)
+            for g in opt.param_groups:
+                g["lr"] = a.lr * lr_at(progress(), a.warmup, a.final_lr)
+            gn = torch.nn.utils.clip_grad_norm_(net.parameters(), a.clip)
+            if math.isfinite(float(gn)):
+                opt.step()
+                d = min(a.ema, (1 + st["step"]) / (10 + st["step"]))
+                with torch.no_grad():
+                    torch._foreach_lerp_(e_f, n_f, 1 - d)
+        opt.zero_grad(set_to_none=True)
+        st["step"] += 1
+        micro = 0
+        accum_finite = True
+        if device.type == "mps" and st["step"] % 25 == 0:
+            torch.mps.empty_cache()
+
     try:
         while progress() < 1.0 and not (a.stretch and clock() - t0 > a.stretch * 60):
             w0 = clock(); x, n, pen, tg, tl = data.next(); wait += clock() - w0
             net.train()
-            for g in opt.param_groups:
-                g["lr"] = a.lr * lr_at(progress(), a.warmup, a.final_lr)
+            if micro == 0:
+                opt.zero_grad(set_to_none=True)
+                accum_finite = True
             x, n, pen, tg, tl = map(torch.from_numpy, (x, n, pen, tg, tl))
             ol, B = (n + 1) // 2, len(n)
             xd, nd = x.to(device), n.to(device)
             if a.cr:
-                v1 = time_mask(xd, n, 0.16, 8)
-                v2 = time_mask(xd, n, 0.16, 8)
+                v1 = time_mask(xd, n, a.mask_share, a.mask_span)
+                v2 = time_mask(xd, n, a.mask_share, a.mask_span)
                 if xd.shape[-1] >= 12:
                     if torch.rand(1).item() < 0.5:
                         v1 = stereo_cam_occlude(v1, n, p=0.5)
@@ -189,6 +229,8 @@ def main():
                         v2 = stereo_cam_occlude(v2, n, p=0.5)
                 xd = torch.cat([v1, v2]); nd = nd.repeat(2)
                 pen, ol, tl, tg = pen.repeat(2, 1), ol.repeat(2), tl.repeat(2), tg.repeat(2)
+            elif a.always_mask and a.mask_share > 0.0:
+                xd = time_mask(xd, n, a.mask_share, a.mask_span)
             out_net = net(xd, nd, True)
             aux_dict = None
             if len(out_net) == 4:
@@ -218,28 +260,33 @@ def main():
                 p, q = lp[:B], lp[B:]
                 kl = (q.detach().exp() * (q.detach() - p) + p.detach().exp() * (p.detach() - q)).sum(-1)
                 loss = loss + a.cr * 0.5 * (kl * mask[:B]).sum() / tl[:B].sum().clamp(min=1).to(device)
-            opt.zero_grad(set_to_none=True); loss.backward()
-            gn = torch.nn.utils.clip_grad_norm_(net.parameters(), a.clip)
             v = float(main_ctc.detach())
-            if math.isfinite(v) and math.isfinite(float(gn)):
-                opt.step(); losses.append(v)
-                d = min(a.ema, (1 + st["step"]) / (10 + st["step"]))
-                with torch.no_grad():
-                    torch._foreach_lerp_(e_f, n_f, 1 - d)
+            lv = float(loss.detach())
+            if math.isfinite(v) and math.isfinite(lv):
+                (loss if a.accum == 1 else loss / a.accum).backward()
+                losses.append(v)
+            else:
+                accum_finite = False
+            del xd, nd, out_net, lp, pp, inter, aux_dict, loss, main_ctc
+            micro += 1
+            st["samples"] += B; ep_n += B; st["elapsed"] = base + clock() - t0
             q = per_width.setdefault(x.shape[1], []); q.append(clock() - w0)
+            done = progress() >= 1.0
+            stop_stretch = bool(a.stretch and clock() - t0 > a.stretch * 60)
+            if micro >= a.accum or done or stop_stretch:
+                finish_step(micro)
             if clock() - t_log > a.log_every:
                 gb = f" metal {torch.mps.driver_allocated_memory() / 1e9:.2f} GB" if device.type == "mps" else ""
-                print(f"  {st['elapsed'] / 60:5.1f} min, {st['samples']} lines, ctc {np.mean(losses[-40:]):.2f}, ms/step by width "
+                ctc_m = float(np.mean(losses[-40:])) if losses else float("nan")
+                lbl = "ms/step" if a.accum == 1 else f"ms/micro(x{a.accum})"
+                print(f"  {st['elapsed'] / 60:5.1f} min, {st['samples']} lines, step {st['step']}, ctc {ctc_m:.2f}, {lbl} by width "
                       + str({k: round(1000 * float(np.median(v))) for k, v in sorted(per_width.items())}) + gb, flush=True)
                 per_width, t_log = {}, clock()
-            st["step"] += 1; st["samples"] += B; ep_n += B; st["elapsed"] = base + clock() - t0
-            if device.type == "mps" and st["step"] % 25 == 0:
-                torch.mps.empty_cache()
-            done = progress() >= 1.0
-            if st["samples"] >= (st["epoch"] + 1) * a.epoch_samples or done:
+            if micro == 0 and (st["samples"] >= (st["epoch"] + 1) * a.epoch_samples or done):
                 st["epoch"] += 1
-                sec = clock() - ep_t
-                row = dict(epoch=st["epoch"], samples=st["samples"], min=round(st["elapsed"] / 60, 2), ctc=round(float(np.mean(losses)), 3),
+                sec = max(1e-6, clock() - ep_t)
+                ctc_ep = round(float(np.mean(losses)), 3) if losses else float("nan")
+                row = dict(epoch=st["epoch"], step=st["step"], samples=st["samples"], min=round(st["elapsed"] / 60, 2), ctc=ctc_ep,
                            lines_per_s=round(ep_n / sec, 1), data_wait_s=round(wait, 1))
                 if done or st["epoch"] % a.eval_epochs == 0:
                     if device.type == "mps":
@@ -254,9 +301,10 @@ def main():
                 (out / "history.json").write_text(json.dumps(st["history"], indent=1))
                 checkpoint(); t_save = clock()
                 ep_t, ep_n, wait, losses = clock(), 0, 0.0, []
-            elif clock() - t_save > a.save_every * 60:
+            elif micro == 0 and clock() - t_save > a.save_every * 60:
                 checkpoint(); t_save = clock()
-            st["elapsed"] = base + clock() - t0
+        if micro > 0:
+            finish_step(micro)
         if progress() < 1.0:
             checkpoint(); print(f"paused at {st['elapsed'] / 60:.1f} of {a.minutes:g} min; run again to continue", flush=True)
     finally:

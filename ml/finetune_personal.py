@@ -38,11 +38,12 @@ from pathlib import Path
 
 import numpy as np
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import Dataset, DataLoader
 
 from model import PenTopCTCNet, IN_FEATURES, NUM_CLASSES, encode_text, greedy_ctc_decode, normalize_target_text
-from model_v4 import PenTopV4
+from model_v4 import PenTopV4, ChannelLayerNorm
 from features_v4 import extract_v4
 from features_stereo import (
     F_STEREO,
@@ -847,10 +848,157 @@ def build_discriminative_groups(model, base_lr: float, is_v4: bool):
     return groups
 
 
+class FiLMNorm(nn.Module):
+    """Zero-initialized Feature-wise Linear Modulation around a normalization layer.
+
+    Computes ``(1 + gamma) * norm(x) + beta`` (preserving padding masks on ChannelLayerNorm)
+    and folds algebraically into ``norm.(weight, bias)`` at export for 0.0 ms extra latency.
+    """
+
+    def __init__(self, norm: nn.Module):
+        super().__init__()
+        self.norm = norm
+        if isinstance(norm, ChannelLayerNorm):
+            ch = int(norm.ch)
+            self.channel_first = True
+            self.applies_mask = True
+            self.accepts_mask = True
+        elif isinstance(norm, nn.LayerNorm):
+            ch = int(norm.normalized_shape[0])
+            self.channel_first = False
+            self.applies_mask = False
+            self.accepts_mask = False
+        elif isinstance(norm, nn.BatchNorm1d):
+            ch = int(norm.num_features)
+            self.channel_first = True
+            self.applies_mask = False
+            self.accepts_mask = hasattr(norm, "kind")
+        else:
+            raise TypeError(f"FiLMNorm does not support norm type {type(norm).__name__}")
+        self.gamma = nn.Parameter(torch.zeros(ch, dtype=norm.weight.dtype, device=norm.weight.device))
+        self.beta = nn.Parameter(torch.zeros(ch, dtype=norm.bias.dtype, device=norm.bias.device))
+
+    def forward(self, x, mask=None):
+        y = self.norm(x, mask) if self.accepts_mask else self.norm(x)
+        if self.channel_first:
+            out = y * (1.0 + self.gamma[None, :, None]) + self.beta[None, :, None]
+        else:
+            out = y * (1.0 + self.gamma) + self.beta
+        if self.applies_mask and mask is not None:
+            out = out * mask
+        return out
+
+
+def _set_child_module(parent: nn.Module, name: str, module: nn.Module):
+    if isinstance(parent, (nn.ModuleList, nn.Sequential)):
+        parent[int(name)] = module
+    elif isinstance(parent, nn.ModuleDict):
+        parent[name] = module
+    else:
+        setattr(parent, name, module)
+
+
+def attach_film_adapters(model: nn.Module, include_stem: bool = False) -> dict:
+    """Freeze all base weights and wrap every ChannelLayerNorm / nn.LayerNorm (/ affine BatchNorm1d)
+    in a zero-initialized FiLMNorm adapter. Optionally also unfreezes ``stem.0`` conv (film+stem).
+    """
+    for p in model.parameters():
+        p.requires_grad_(False)
+
+    n_norms = 0
+    film_params = 0
+
+    def _wrap(module: nn.Module):
+        nonlocal n_norms, film_params
+        for name, child in list(module.named_children()):
+            if isinstance(child, FiLMNorm):
+                for p in child.norm.parameters():
+                    p.requires_grad_(False)
+                child.gamma.requires_grad_(True)
+                child.beta.requires_grad_(True)
+                n_norms += 1
+                film_params += child.gamma.numel() + child.beta.numel()
+            elif (
+                isinstance(child, (ChannelLayerNorm, nn.LayerNorm, nn.BatchNorm1d))
+                and getattr(child, "weight", None) is not None
+                and getattr(child, "bias", None) is not None
+            ):
+                wrapped = FiLMNorm(child)
+                _set_child_module(module, name, wrapped)
+                n_norms += 1
+                film_params += wrapped.gamma.numel() + wrapped.beta.numel()
+            else:
+                _wrap(child)
+
+    _wrap(model)
+
+    stem_params = 0
+    if include_stem and hasattr(model, "stem") and len(model.stem) > 0:
+        for p in model.stem[0].parameters():
+            p.requires_grad_(True)
+            stem_params += p.numel()
+
+    trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    total_params = sum(p.numel() for p in model.parameters())
+    return {
+        "n_norms": n_norms,
+        "film_params": film_params,
+        "stem_params": stem_params,
+        "trainable_params": trainable_params,
+        "total_params": total_params,
+    }
+
+
+@torch.no_grad()
+def fold_film_into_base(model: nn.Module) -> nn.Module:
+    """Algebraically fold every FiLMNorm (gamma, beta) into its wrapped norm's (weight, bias):
+        new_weight = old_weight * (1 + gamma)
+        new_bias   = old_bias   * (1 + gamma) + beta
+    and unwrap back to the exact original architecture (zero extra ONNX ops / latency).
+    """
+    def _unwrap(module: nn.Module):
+        for name, child in list(module.named_children()):
+            if isinstance(child, FiLMNorm):
+                norm = child.norm
+                w64 = norm.weight.detach().to(torch.float64)
+                b64 = norm.bias.detach().to(torch.float64)
+                scale = 1.0 + child.gamma.detach().to(dtype=torch.float64, device=w64.device)
+                shift = child.beta.detach().to(dtype=torch.float64, device=b64.device)
+                norm.weight.copy_((w64 * scale).to(norm.weight.dtype))
+                norm.bias.copy_((b64 * scale + shift).to(norm.bias.dtype))
+                _set_child_module(module, name, norm)
+            else:
+                _unwrap(child)
+
+    _unwrap(model)
+    return model
+
+
+def build_film_param_groups(model: nn.Module, lr: float, film_wd: float = 1e-2):
+    """Parameter groups for FiLM adaptation: strong weight decay on (gamma, beta) toward identity (0),
+    plus optional unfrozen stem.0 anchored toward theta_0 via L2-SP.
+    """
+    film_p, other_p = [], []
+    for name, p in model.named_parameters():
+        if not p.requires_grad:
+            continue
+        if name.endswith(".gamma") or name.endswith(".beta"):
+            film_p.append(p)
+        else:
+            other_p.append(p)
+    groups = []
+    if film_p:
+        groups.append({"params": film_p, "lr": lr, "weight_decay": film_wd, "group_kind": "film"})
+    if other_p:
+        groups.append({"params": other_p, "lr": lr * 0.5, "weight_decay": 0.0, "group_kind": "stem"})
+    return groups
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--epochs", type=int, default=3)
-    parser.add_argument("--lr", type=float, default=3e-4)
+    parser.add_argument("--lr", type=float, default=None, help="learning rate (default: 3e-4 for full FT, 1e-3 for --adapter film/film+stem)")
+    parser.add_argument("--adapter", choices=["none", "film", "film+stem"], default="none", help="parameter-efficient adaptation: none (full FT), film (zero-init FiLM on all norms, folded into ONNX at export), or film+stem (FiLM + unfrozen stem.0)")
     parser.add_argument("--folds", type=int, default=0, help="first cross-validate: K times, train without 1/K of the prompts and read those. Every line is then both used and tested")
     parser.add_argument("--score-only", action="store_true", help="read ALL personal lines with the base checkpoint (see --base-ckpt), train nothing, change nothing")
     parser.add_argument("--dry-run", action="store_true", help="report only: never touch models/")
@@ -1139,11 +1287,18 @@ def main():
         print("Warning: ml/data/packed/ not found; run `python3 ml/loader_v4.py --prepare` for full multi-writer replay.")
 
     # Snapshot frozen base weights theta_0 for L2-SP anchor + EMA shadow model (0.992)
+    effective_lr = args.lr if args.lr is not None else (1e-3 if args.adapter != "none" else 3e-4)
     base_params = {n: p.detach().clone() for n, p in model.named_parameters()}
     ema_model = copy.deepcopy(model).to(device)
     ema_model.requires_grad_(False)
-    e_floats = [v for v in ema_model.state_dict().values() if v.is_floating_point()]
-    m_floats = [v for v in model.state_dict().values() if v.is_floating_point()]
+
+    def _make_base_net():
+        if is_v4:
+            net = PenTopV4(ckpt["config"])
+        else:
+            net = PenTopCTCNet(in_features=in_features, num_classes=NUM_CLASSES, hidden=hidden, num_blocks=num_blocks)
+        net.load_state_dict(ckpt["model_state"])
+        return net
 
     # The installed model's own label: the two-camera checkpoint calls itself just "v4", but the app knows a two-camera model by "stereo"
     raw_ver = (meta_obj.get("version") if meta_obj.get("inFeatures") == in_features else None) or ckpt.get("version")
@@ -1155,18 +1310,26 @@ def main():
         base_ver = "v4r" if is_v4 else "v3"
     mode_lbl = f"{base_ver} {in_features}ch"
     print(
-        f"Fine-tuning from {base_path.name} ({mode_lbl}) on {device} | personal train={len(train_items)}, personal val={len(val_items)} | epochs={args.epochs}",
+        f"Fine-tuning from {base_path.name} ({mode_lbl}) on {device} | personal train={len(train_items)}, personal val={len(val_items)} | epochs={args.epochs} | adapter={args.adapter} | lr={effective_lr:g}",
         flush=True,
     )
+    if args.adapter != "none":
+        probe = _make_base_net()
+        finfo = attach_film_adapters(probe, include_stem=(args.adapter == "film+stem"))
+        print(
+            f"Adapter [{args.adapter}]: wrapped {finfo['n_norms']} norm layers | trainable={finfo['trainable_params']:,} / {finfo['total_params']:,} "
+            f"(film={finfo['film_params']:,}, stem.0={finfo['stem_params']:,}) | film_wd=1e-2 (folds algebraically into base at export)",
+            flush=True,
+        )
+        del probe
     pre_g, _, pre_b, _ = eval_personal(ema_model)
     pre_base = eval_base_dev(ema_model)
     base_str = f" | Base Dev CER={pre_base:.2f}%" if pre_base is not None else ""
     print(f"Before fine-tuning -> Personal Greedy CER={pre_g:.2f}% | Beam CER={pre_b:.2f}%{base_str}", flush=True)
 
     def fit(fit_items, verbose=True):
-        """Tune from the base weights on fit_items; the result is in ema_model. No held-out line is looked at while training."""
+        """Tune from the base weights on fit_items; the result is in ema_model (already folded back to base arch when --adapter != none). No held-out line is looked at while training."""
         model.load_state_dict(ckpt["model_state"])
-        ema_model.load_state_dict(ckpt["model_state"])
         bank = slice_personal_stereo_words(model, fit_items, device, in_features=in_features, max_steps=max_steps) if use_stereo else []
         if use_stereo and verbose:
             print(f"CTC forced-aligned {len(bank)} personal stereo words for sentence remixing.", flush=True)
@@ -1179,16 +1342,32 @@ def main():
             ds = PersonalFineTuneDataset(fit_items, replay_gen, in_features=in_features, samples_per_epoch=spe)
         loader = DataLoader(ds, batch_size=16 if is_v4 else 24, shuffle=True, num_workers=0, collate_fn=collate, drop_last=True)
 
-        param_groups = build_discriminative_groups(model, args.lr, is_v4)
+        if args.adapter == "none":
+            work_model = model
+            work_ema = ema_model
+            work_ema.load_state_dict(ckpt["model_state"])
+            param_groups = build_discriminative_groups(work_model, effective_lr, is_v4)
+        else:
+            work_model = _make_base_net()
+            attach_film_adapters(work_model, include_stem=(args.adapter == "film+stem"))
+            work_model = work_model.to(device)
+            work_ema = copy.deepcopy(work_model).to(device)
+            work_ema.requires_grad_(False)
+            param_groups = build_film_param_groups(work_model, effective_lr, film_wd=1e-2)
+
+        e_floats = [v for v in work_ema.state_dict().values() if v.is_floating_point()]
+        m_floats = [v for v in work_model.state_dict().values() if v.is_floating_point()]
+        trainable_params = [p for p in work_model.parameters() if p.requires_grad]
+
         opt = torch.optim.AdamW(param_groups, weight_decay=0.0)
         sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, args.epochs * len(loader)))
 
         step_idx = 0
         for ep in range(1, args.epochs + 1):
             ds.set_epoch(ep)
-            model.train()
+            work_model.train()
             # Keep BatchNorm1d frozen to base stats (LayerNorm in v5 trains safely!)
-            for m in model.modules():
+            for m in work_model.modules():
                 if isinstance(m, torch.nn.BatchNorm1d):
                     m.eval()
             tot_loss = 0.0
@@ -1200,9 +1379,9 @@ def main():
                 out_lens = (feat_lens + 1) // 2
                 opt.zero_grad(set_to_none=True)
                 if is_v4:
-                    lp, pp, inter = model(feats.to(device), feat_lens.to(device), return_inter=True)
+                    lp, pp, inter = work_model(feats.to(device), feat_lens.to(device), return_inter=True)
                 else:
-                    lp, pp = model(feats.to(device))
+                    lp, pp = work_model(feats.to(device))
                     inter = None
 
                 ctc = lambda p: F.ctc_loss(p.transpose(0, 1).to("cpu"), targets, out_lens, target_lens, blank=0, zero_infinity=True).to(device)
@@ -1222,11 +1401,12 @@ def main():
                     pen_loss = (F.binary_cross_entropy_with_logits(pp, pd.clamp(min=0), reduction="none") * pm).sum() / pm.sum().clamp(min=1)
                     loss = loss + 0.25 * pen_loss
 
-                # L2-SP anchor regularization pulling weights toward base checkpoint theta_0
+                # L2-SP anchor regularization pulling base weights (full FT or film+stem stem.0) toward theta_0
+                # (FiLM gamma/beta shrink toward identity 0 via AdamW weight_decay=1e-2)
                 l2_conv = torch.zeros((), device=device)
                 l2_tail = torch.zeros((), device=device)
-                for name, p in model.named_parameters():
-                    if not p.requires_grad:
+                for name, p in work_model.named_parameters():
+                    if not p.requires_grad or name not in base_params:
                         continue
                     diff_sq = (p - base_params[name]).pow(2).sum()
                     if name.startswith(("tail.", "ctc_head.", "pen_head.", "inter_head", "sc_projs.")):
@@ -1238,7 +1418,7 @@ def main():
                 if not torch.isfinite(loss):
                     continue
                 loss.backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)
                 opt.step()
                 sched.step()
                 step_idx += 1
@@ -1252,6 +1432,13 @@ def main():
                 torch.mps.empty_cache()
             if verbose:
                 print(f"Epoch {ep:02d}/{args.epochs} | loss={tot_loss/max(1,steps):.3f}", flush=True)
+
+        if args.adapter != "none":
+            fold_film_into_base(work_ema)
+            ema_model.load_state_dict(work_ema.state_dict())
+            del work_model, work_ema, e_floats, m_floats
+            if device.type == "mps":
+                torch.mps.empty_cache()
 
     t0 = time.time()
     if args.folds > 1:
@@ -1334,6 +1521,7 @@ def main():
         "val_noisy_cer": ckpt.get("val_noisy_cer", 0),
         "pen_f1": ckpt.get("pen_f1", 0),
         "version": f"{base_ver}-personal",
+        "adapter": args.adapter,
     }
     if dev_meta is not None:
         save_obj["dev"] = dev_meta

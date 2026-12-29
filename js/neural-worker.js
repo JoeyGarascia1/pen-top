@@ -23,6 +23,7 @@ const META_URLS = {
 };
 const LEXICON_URL = '/models/lexicon-50k.json';
 const CHAR_LM_URL = '/models/charlm.json';
+const WORD_LM_URL = '/models/wordlm.bin';
 
 let ort = null;
 let session = null;
@@ -316,17 +317,113 @@ class IntTable {
 
 const N_SYM = 39; // blank + 38 characters
 const SPACE = 1;
+const DIGIT_LO = 28; // '0'
+const DIGIT_HI = 37; // '9'
+const BOS_WID = 0; // <s>
+const NUM_WID = 1; // <NUM>
+const P_NUM = 0.015; // Total IV prior mass for 1-6 digit numbers
+const Q_NUM = 0.62; // Geometric continuation ratio per extra digit
+const NUM_MAX_LEN = 6; // Max digits modeled by <NUM> (7+ falls back to char n-gram)
+const ONE_MINUS_P_NUM = 1.0 - P_NUM;
+
+const NUM_PREF_MASS = new Float64Array(NUM_MAX_LEN + 1);
+const NUM_SUB_LOGP = new Float64Array(NUM_MAX_LEN + 1).fill(-Infinity);
+const NUM_UNI_LOGP = new Float64Array(NUM_MAX_LEN + 1).fill(-Infinity);
+for (let k = 1; k <= NUM_MAX_LEN; k++) {
+  NUM_PREF_MASS[k] = P_NUM * Math.pow(Q_NUM, k - 1) * Math.pow(0.1, k);
+  NUM_SUB_LOGP[k] = Math.log((1.0 - Q_NUM) * Math.pow(Q_NUM, k - 1) * Math.pow(0.1, k));
+  NUM_UNI_LOGP[k] = Math.log(P_NUM) + NUM_SUB_LOGP[k];
+}
+
 const DECODER_DEFAULTS = {
-  width: 48, alpha: 0.6, beta: 0, gamma: 1.5, temperature: 1.15, topK: 8, minLogProb: -6, blankSkip: -0.02, wordShare: 0.8, floor: 0.08,
+  width: 48, alpha: 0.6, beta: 0, gamma: 1.5, temperature: 1.15, topK: 8, minLogProb: -6, blankSkip: -0.02,
+  wordShare: 0.8, floor: 0.08, bigramWeight: 0.0,
   nbest: 8, leverSharpness: 4, entropyGateMin: 1.0, entropyRef: 0.75,
 };
 
 /**
- * Word list + character n-gram as one model that gives a probability to every character:
- *   P(word so far) = w * share of the word list that starts this way + (1 - w) * character n-gram (with a floor)
+ * Browser-native CSR Modified Kneser-Ney word bigram LM (`models/wordlm.bin`, magic `PTWLM001`).
+ *
+ * Binary little-endian layout (mirrors `ml/build_wordlm.py` and `ml/beam_search.py` exactly):
+ *   [0..7]   magic "PTWLM001"
+ *   [8..11]  uint32 vocabSize (V; 0=<s>, 1=<NUM>, 2..V-1=lexicon words)
+ *   [12..15] uint32 numBigrams (M)
+ *   [16..19] float32 quantStep
+ *   [20..23] uint32 strBytes
+ *   [24..]   uint8[V] uniLogP | uint8[V] bow | 0..3B pad (4B align)
+ *            uint32[V+1] rowPtr | uint16[M] colWid | uint8[M] biLogP | utf8[strBytes] vocabStrings
+ *
+ * `vocabStrings` is decoded once at init to build `nodeToWid` and immediately dropped so only
+ * the compact typed arrays stay in worker RAM.
+ */
+class WordBigramLM {
+  constructor(rawBuf) {
+    if (!rawBuf || rawBuf.byteLength < 24) throw new Error('Invalid wordlm.bin buffer');
+    const dv = new DataView(rawBuf);
+    let magic = '';
+    for (let i = 0; i < 8; i++) magic += String.fromCharCode(dv.getUint8(i));
+    if (magic !== 'PTWLM001') throw new Error(`Invalid wordlm.bin magic: ${magic}`);
+    const vocabSize = dv.getUint32(8, true);
+    const numBigrams = dv.getUint32(12, true);
+    const step = dv.getFloat32(16, true);
+    const strBytes = dv.getUint32(20, true);
+
+    const uniOff = 24;
+    const bowOff = uniOff + vocabSize;
+    const rowPtrOff = (bowOff + vocabSize + 3) & ~3;
+    const colWidOff = rowPtrOff + 4 * (vocabSize + 1);
+    const biOff = colWidOff + 2 * numBigrams;
+    const strOff = biOff + numBigrams;
+    if (strOff + strBytes > rawBuf.byteLength) throw new Error('Truncated wordlm.bin payload');
+
+    this.vocabSize = vocabSize;
+    this.numBigrams = numBigrams;
+    this.step = step;
+
+    const strView = new Uint8Array(rawBuf, strOff, strBytes);
+    this._vocabTmp = new TextDecoder('utf-8').decode(strView).split('\n');
+
+    // Copy only the numeric CSR prefix so the trailing vocab string table can be GC'd right away
+    const keepBuf = rawBuf.slice(0, strOff);
+    this.uniQ = new Uint8Array(keepBuf, uniOff, vocabSize);
+    this.bowQ = new Uint8Array(keepBuf, bowOff, vocabSize);
+    this.rowPtr = new Uint32Array(keepBuf, rowPtrOff, vocabSize + 1);
+    this.colWid = new Uint16Array(keepBuf, colWidOff, numBigrams);
+    this.biQ = new Uint8Array(keepBuf, biOff, numBigrams);
+  }
+
+  popVocab() {
+    const v = this._vocabTmp || [];
+    this._vocabTmp = null;
+    return v;
+  }
+
+  logProb(prevWid, curWid) {
+    if (curWid < 1 || curWid >= this.vocabSize) return -Infinity;
+    if (prevWid < 0 || prevWid >= this.vocabSize) {
+      return -this.step * this.uniQ[curWid];
+    }
+    let lo = this.rowPtr[prevWid];
+    let hi = this.rowPtr[prevWid + 1] - 1;
+    const colWid = this.colWid;
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1;
+      const w = colWid[mid];
+      if (w === curWid) return -this.step * this.biQ[mid];
+      if (w < curWid) lo = mid + 1;
+      else hi = mid - 1;
+    }
+    return -this.step * (this.bowQ[prevWid] + this.uniQ[curWid]);
+  }
+}
+
+/**
+ * Word list + 0-KB geometric <NUM> + character n-gram + optional CSR word bigram LM:
+ *   P(word so far) = w * (lexicon trie + <NUM>) + (1 - w) * character n-gram (with a floor)
+ * Mirrors `ml/beam_search.py:WordLexicon` bit-for-bit.
  */
 class LineLanguageModel {
-  constructor(lex, lm) {
+  constructor(lex, lm, wordlmBuf = null) {
     this.opts = { ...DECODER_DEFAULTS, ...(lm.decoder || {}) };
     this.order = lm.order;
     this.pow = Array.from({ length: 8 }, (_, i) => N_SYM ** i);
@@ -341,21 +438,28 @@ class LineLanguageModel {
     const mass = [0];
     const wordP = [0];
     lex.words.forEach((w, i) => {
+      if (/^[0-9]+$/.test(w)) return; // disjoint from geometric <NUM> state
       const p = Math.exp(lex.logp100[i] / 100);
       let n = 0;
       mass[0] += p;
       for (let j = 0; j < w.length; j++) {
-        const k = n * N_SYM + sym[w[j]];
-        n = this.kid.get(k);
-        if (n === undefined) {
-          n = mass.length;
-          this.kid.set(k, n);
+        const cid = sym[w[j]];
+        if (cid === undefined) {
+          n = -1;
+          break;
+        }
+        const k = n * N_SYM + cid;
+        let nxt = this.kid.get(k);
+        if (nxt === undefined) {
+          nxt = mass.length;
+          this.kid.set(k, nxt);
           mass.push(0);
           wordP.push(0);
         }
+        n = nxt;
         mass[n] += p;
       }
-      wordP[n] += p;
+      if (n >= 0) wordP[n] += p;
     });
     this.mass = Float64Array.from(mass);
     this.wordP = Float64Array.from(wordP);
@@ -383,15 +487,50 @@ class LineLanguageModel {
         i++;
       }
     }
-    this.setMix(this.opts.wordShare, this.opts.floor);
+
+    this.wordlm = null;
+    this.bigramSize = 0;
+    this.nodeToWid = new Int32Array(this.mass.length).fill(-1);
+    if (wordlmBuf) {
+      try {
+        const wlm = new WordBigramLM(wordlmBuf);
+        const vocabList = wlm.popVocab();
+        for (let wid = 2; wid < vocabList.length; wid++) {
+          const w = vocabList[wid];
+          let n = 0;
+          for (let j = 0; j < w.length; j++) {
+            const cid = sym[w[j]];
+            if (cid === undefined) {
+              n = -1;
+              break;
+            }
+            const nxt = this.kid.get(n * N_SYM + cid);
+            if (nxt === undefined) {
+              n = -1;
+              break;
+            }
+            n = nxt;
+          }
+          if (n >= 0 && this.wordP[n] > 0) this.nodeToWid[n] = wid;
+        }
+        this.wordlm = wlm;
+        this.bigramSize = wlm.numBigrams;
+      } catch (err) {
+        console.warn('Failed to parse wordlm.bin, falling back to unigram LM:', err?.message || err);
+      }
+    }
+
+    this.setMix(this.opts.wordShare, this.opts.floor, this.opts.bigramWeight ?? 0);
   }
 
   /** floor = share of plain "any character is possible", so names and odd spellings stay affordable */
-  setMix(wordShare, floor) {
+  setMix(wordShare, floor, bigramWeight = 0) {
     this.w = wordShare;
+    this.logW = wordShare > 0 ? Math.log(wordShare) : -Infinity;
     this.floor = floor;
-    this.logRest = Math.log(1 - wordShare);
+    this.logRest = wordShare < 1 ? Math.log(1 - wordShare) : -Infinity;
     this.lift = floor / (N_SYM - 1);
+    this.biW = this.wordlm && bigramWeight > 0 ? Math.min(1.0, bigramWeight) : 0.0;
   }
 
   char(ctx, n, c) {
@@ -410,8 +549,21 @@ class LineLanguageModel {
     }
   }
 
-  start() {
-    return { ctx: SPACE, n: 1, node: 0, rest: this.logRest, paid: 0, d: 0 };
+  wordId(word) {
+    if (/^[0-9]{1,6}$/.test(word)) return NUM_WID;
+    let n = 0;
+    for (let j = 0; j < word.length; j++) {
+      const cid = this.sym[word[j]];
+      if (cid === undefined) return -1;
+      const nxt = this.kid.get(n * N_SYM + cid);
+      if (nxt === undefined) return -1;
+      n = nxt;
+    }
+    return n >= 0 && this.wordP[n] > 0 ? this.nodeToWid[n] : -1;
+  }
+
+  start(initPrevWid = BOS_WID) {
+    return { ctx: SPACE, n: 1, node: 0, numLen: 0, prevWid: initPrevWid, rest: this.logRest, paid: 0, d: 0 };
   }
 
   /** State after character c; `.d` is that character's log-probability. */
@@ -424,24 +576,64 @@ class LineLanguageModel {
       ctx %= this.pow[n];
     }
     let node = st.node;
+    let numLen = st.numLen;
+    const prevWid = st.prevWid;
+
     if (c === SPACE) {
-      const m = node >= 0 ? this.wordP[node] : 0;
-      const tot = logSumExp2(m > 0 ? Math.log((this.w * m) / this.mass[0]) : -Infinity, rest);
-      return { ctx, n, node: 0, rest: this.logRest, paid: 0, d: tot - st.paid };
+      let lexBranch = -Infinity;
+      let curWid = -1;
+      if (numLen >= 1) {
+        curWid = NUM_WID;
+        const logpUni = NUM_UNI_LOGP[numLen];
+        let logpWord = logpUni;
+        if (this.biW >= 1.0) {
+          logpWord = this.wordlm.logProb(prevWid, NUM_WID) + NUM_SUB_LOGP[numLen];
+        } else if (this.biW > 0.0) {
+          const logpBi = this.wordlm.logProb(prevWid, NUM_WID) + NUM_SUB_LOGP[numLen];
+          logpWord = (1.0 - this.biW) * logpUni + this.biW * logpBi;
+        }
+        if (this.logW > -Infinity) lexBranch = this.logW + logpWord;
+      } else if (node >= 0 && this.wordP[node] > 0) {
+        curWid = this.nodeToWid[node];
+        const logpUni = Math.log((ONE_MINUS_P_NUM * this.wordP[node]) / this.mass[0]);
+        let logpWord = logpUni;
+        if (this.biW >= 1.0 && curWid >= 2) {
+          logpWord = this.wordlm.logProb(prevWid, curWid);
+        } else if (this.biW > 0.0 && curWid >= 2) {
+          const logpBi = this.wordlm.logProb(prevWid, curWid);
+          logpWord = (1.0 - this.biW) * logpUni + this.biW * logpBi;
+        }
+        if (this.logW > -Infinity) lexBranch = this.logW + logpWord;
+      }
+      const tot = logSumExp2(lexBranch, rest);
+      return { ctx, n, node: 0, numLen: 0, prevWid: curWid, rest: this.logRest, paid: 0, d: tot - st.paid };
+    }
+
+    // Non-space character
+    if (c >= DIGIT_LO && c <= DIGIT_HI && numLen >= 0 && numLen < NUM_MAX_LEN) {
+      numLen = numLen + 1;
+    } else {
+      numLen = -1;
     }
     if (node >= 0) {
       const k = this.kid.get(node * N_SYM + c);
       node = k === undefined ? -1 : k;
     }
-    const tot = logSumExp2(node >= 0 ? Math.log((this.w * this.mass[node]) / this.mass[0]) : -Infinity, rest);
-    return { ctx, n, node, rest, paid: tot, d: tot - st.paid };
+    let ivMass = 0.0;
+    if (node >= 0) ivMass += (ONE_MINUS_P_NUM * this.mass[node]) / this.mass[0];
+    if (numLen >= 1) ivMass += NUM_PREF_MASS[numLen];
+    const lexBranch = ivMass > 0.0 && this.logW > -Infinity ? this.logW + Math.log(ivMass) : -Infinity;
+    const tot = logSumExp2(lexBranch, rest);
+    return { ctx, n, node, numLen, prevWid, rest, paid: tot, d: tot - st.paid };
   }
 
   textLogProb(text) {
     let st = this.start();
     let tot = 0;
     for (const ch of `${text} `) {
-      st = this.step(st, this.sym[ch]);
+      const id = this.sym[ch];
+      if (id === undefined) continue;
+      st = this.step(st, id);
       tot += st.d;
     }
     return tot;
@@ -510,13 +702,14 @@ function ctcConfidenceScore(logProbs, T, C) {
 }
 
 /**
- * CTC prefix beam search over a tree of prefixes. Returns [{score, text}], best first.
+ * CTC prefix beam search over a tree of prefixes. Returns [{score, text}], deduplicated by trimmed text, best first.
  * Each prefix is one node, so paths that spell the same text always merge and share one language-model score.
  */
 function beamNBest(logProbs, T, C, lm, over = {}) {
   const o = { ...(lm ? lm.opts : { ...DECODER_DEFAULTS, alpha: 0, gamma: 0 }), ...over };
-  if (lm) lm.setMix(o.wordShare, o.floor);
+  if (lm) lm.setMix(o.wordShare, o.floor, o.bigramWeight ?? 0);
   const { alpha, beta, gamma, width, entropyGateMin: entMin, entropyRef: entRef } = o;
+  const initPrevWid = o.initPrevWid ?? BOS_WID;
 
   const x = new Float64Array(T * C);
   const frames = []; // skip near-certain blanks, but keep one before each group so double letters survive
@@ -543,7 +736,7 @@ function beamNBest(logProbs, T, C, lm, over = {}) {
   const node = (par, c, st, lmSum, nw, nc, gsum = 0) => ({
     par, c, st, lm: lmSum, nw, nc, gsum, pb: -Infinity, pn: -Infinity, qb: -Infinity, qn: -Infinity, t: -1, kids: null, tot: 0,
   });
-  const root = node(null, 0, lm ? lm.start() : null, 0, 0, 0, 0);
+  const root = node(null, 0, lm ? lm.start(initPrevWid) : null, 0, 0, 0, 0);
   root.pb = 0;
   let beams = [root];
 
@@ -611,7 +804,8 @@ function beamNBest(logProbs, T, C, lm, over = {}) {
     beams = next.slice(0, width);
   }
 
-  const out = beams.map((n) => {
+  const bestByText = new Map();
+  for (const n of beams) {
     let lmSum = n.lm;
     let nw = n.nw;
     if (n.c > SPACE) {
@@ -621,11 +815,18 @@ function beamNBest(logProbs, T, C, lm, over = {}) {
         lmSum += lm.step(n.st, SPACE).d * cg;
       }
     }
+    // Exclude trailing SPACE from character bonus so "hello " never earns +gamma over "hello"
+    const effNc = n.c === SPACE ? n.nc - 1 : n.nc;
     let text = '';
     for (let y = n; y.par; y = y.par) text = vocab[y.c] + text;
-    return { score: logSumExp2(n.pb, n.pn) + alpha * lmSum + beta * nw + gamma * n.nc, text: text.trim() };
-  });
-  return out.sort((a, b) => b.score - a.score);
+    text = text.trim();
+    const score = logSumExp2(n.pb, n.pn) + alpha * lmSum + beta * nw + gamma * effNc;
+    const prevBest = bestByText.get(text);
+    if (prevBest === undefined || score > prevBest) bestByText.set(text, score);
+  }
+  const out = [];
+  for (const [text, score] of bestByText.entries()) out.push({ score, text });
+  return out.sort((a, b) => (b.score - a.score) || (a.text < b.text ? -1 : a.text > b.text ? 1 : 0));
 }
 
 function prefixBeamSearch(logProbs, T, C, lm, over) {
@@ -635,7 +836,11 @@ function prefixBeamSearch(logProbs, T, C, lm, over) {
 /** log P(text | reading), summed over every alignment (CTC forward algorithm). */
 function ctcTextLogProb(logProbs, T, C, text, lm) {
   const lab = [0];
-  for (const ch of text) lab.push(lm.sym[ch], 0);
+  for (const ch of text) {
+    const id = lm.sym[ch];
+    if (id === undefined) continue;
+    lab.push(id, 0);
+  }
   const S = lab.length;
   if (T === 0 || S > 2 * T + 1) return -Infinity;
   let a = new Float64Array(S).fill(-Infinity);
@@ -658,27 +863,32 @@ function ctcTextLogProb(logProbs, T, C, text, lm) {
   return S > 1 ? logSumExp2(a[S - 1], a[S - 2]) : a[0];
 }
 
-/** Best text + beam score for one line: each candidate is scored by the LM plus weighted CTC score of every reading. */
+/** Best text + beam score + scored N-best list for one line. */
 function combineNBestWithScore(readings, nbests, weights, lm, o) {
   const use = weights.map((w, i) => (w > 0 ? i : -1)).filter((i) => i >= 0);
-  if (use.length === 0) return { text: '', score: -Infinity };
+  if (use.length === 0) return { text: '', score: -Infinity, nbest: [] };
   if (use.length === 1) {
-    const top = nbests[use[0]][0];
-    return { text: top.text, score: top.score };
+    const list = nbests[use[0]] || [];
+    const top = list[0] || { text: '', score: -Infinity };
+    return { text: top.text, score: top.score, nbest: list.slice(0, 24) };
   }
+  lm.setMix(o.wordShare, o.floor, o.bigramWeight ?? 0);
   const cands = new Set();
   for (const i of use) for (const c of nbests[i].slice(0, o.nbest)) if (c.text) cands.add(c.text);
   let best = '';
   let bestScore = -Infinity;
+  const scored = [];
   for (const text of cands) {
     let s = o.alpha * lm.textLogProb(text) + o.beta * text.split(' ').length + o.gamma * text.length;
     for (const i of use) s += weights[i] * ctcTextLogProb(readings[i].lpData, readings[i].T, readings[i].C, text, lm);
+    scored.push({ text, score: s });
     if (s > bestScore) {
       bestScore = s;
       best = text;
     }
   }
-  return { text: best, score: bestScore };
+  scored.sort((a, b) => (b.score - a.score) || (a.text < b.text ? -1 : a.text > b.text ? 1 : 0));
+  return { text: best, score: bestScore, nbest: scored.slice(0, 24) };
 }
 
 function combineNBest(readings, nbests, weights, lm, o) {
@@ -686,9 +896,8 @@ function combineNBest(readings, nbests, weights, lm, o) {
 }
 
 /**
- * lines[i][k] = reading {lpData, T, C} of line i with lever k (null if it failed). Returns {texts, weights, lineScores, gamma}.
- * A lever is judged on the whole passage by its beam score per character; the pen and camera are the same for every line.
- * Good levers then vote together on each line, poor ones get no weight.
+ * lines[i][k] = reading {lpData, T, C} of line i with lever k (null if it failed).
+ * Returns {texts, weights, lineScores, lineNbests, gamma}.
  */
 function readPassage(lines, lm, over = {}) {
   const o = { ...lm.opts, ...over };
@@ -713,13 +922,346 @@ function readPassage(lines, lm, over = {}) {
   const combined = lines.map((ln, i) => {
     const lw = w.map((x, k) => (nb[i][k] ? x : 0));
     const z = sum(lw);
-    return combineNBestWithScore(ln, nb[i], z ? lw.map((x) => x / z) : lw, lm, o);
+    const tLn = ln.map((r) => (r ? tempered(r, o.temperature) : null));
+    return combineNBestWithScore(tLn, nb[i], z ? lw.map((x) => x / z) : lw, lm, o);
   });
   const texts = combined.map((c) => c.text);
   const lineScores = combined.map((c) => (Number.isFinite(c.score) ? c.score / Math.max(1, c.text.length) : null));
+  const lineNbests = combined.map((c) => c.nbest || []);
   const total = sum(w);
   const weights = total > 0 ? w.map((x) => x / total) : w.map(() => 1 / Math.max(1, K));
-  return { texts, weights, lineScores, gamma: o.gamma };
+  return { texts, weights, lineScores, lineNbests, gamma: o.gamma };
+}
+
+/** Fast character Levenshtein edit distance for WCN word alignment. */
+function charEditDist(a, b) {
+  const m = a.length;
+  const n = b.length;
+  if (m === 0) return n;
+  if (n === 0) return m;
+  let prev = new Int32Array(n + 1);
+  let curr = new Int32Array(n + 1);
+  for (let j = 0; j <= n; j++) prev[j] = j;
+  for (let i = 1; i <= m; i++) {
+    curr[0] = i;
+    const ai = a.charCodeAt(i - 1);
+    for (let j = 1; j <= n; j++) {
+      const cost = ai === b.charCodeAt(j - 1) ? 0 : 1;
+      const d = prev[j] + 1;
+      const ins = curr[j - 1] + 1;
+      const sub = prev[j - 1] + cost;
+      curr[j] = d < ins ? (d < sub ? d : sub) : (ins < sub ? ins : sub);
+    }
+    const tmp = prev; prev = curr; curr = tmp;
+  }
+  return prev[n];
+}
+
+/**
+ * CTC Viterbi forced alignment of `text` against normalized log-probs `x` (T x C).
+ * Returns `{ fStart: Int32Array(L), fEnd: Int32Array(L) }` per character in `text` (O(T * 2L), < 0.1 ms).
+ */
+function ctcViterbiAlign(x, T, C, text, sym) {
+  const L = text.length;
+  const fStart = new Int32Array(L);
+  const fEnd = new Int32Array(L);
+  if (L === 0 || T === 0) return { fStart, fEnd };
+
+  const chars = new Int32Array(L);
+  let validL = 0;
+  const mapIdx = new Int32Array(L).fill(-1);
+  for (let i = 0; i < L; i++) {
+    const id = sym[text[i]];
+    if (id !== undefined && id > 0 && id < C) {
+      mapIdx[i] = validL;
+      chars[validL++] = id;
+    }
+  }
+  const fallbackSpan = () => {
+    for (let i = 0; i < L; i++) {
+      const s = Math.min(T - 1, Math.floor((i * T) / L));
+      const e = Math.min(T - 1, Math.max(s, Math.floor(((i + 1) * T) / L) - 1));
+      fStart[i] = s;
+      fEnd[i] = e;
+    }
+    return { fStart, fEnd };
+  };
+  if (validL === 0) return fallbackSpan();
+
+  const S = 2 * validL + 1;
+  const lab = new Int32Array(S);
+  for (let i = 0; i < validL; i++) lab[2 * i + 1] = chars[i];
+
+  let prev = new Float64Array(S).fill(-Infinity);
+  let curr = new Float64Array(S).fill(-Infinity);
+  const bp = new Uint8Array(T * S);
+  prev[0] = x[0];
+  if (S > 1) prev[1] = x[lab[1]];
+
+  for (let t = 1; t < T; t++) {
+    const off = t * C;
+    const bpOff = t * S;
+    curr.fill(-Infinity);
+    for (let s = 0; s < S; s++) {
+      let best = prev[s];
+      let step = 0;
+      if (s > 0 && prev[s - 1] > best) {
+        best = prev[s - 1];
+        step = 1;
+      }
+      if (s > 1 && (s & 1) === 1 && lab[s] !== lab[s - 2] && prev[s - 2] > best) {
+        best = prev[s - 2];
+        step = 2;
+      }
+      if (best > -Infinity) {
+        curr[s] = best + x[off + lab[s]];
+        bp[bpOff + s] = step;
+      }
+    }
+    const tmp = prev; prev = curr; curr = tmp;
+  }
+
+  let s = S > 1 && prev[S - 2] > prev[S - 1] ? S - 2 : S - 1;
+  if (prev[s] === -Infinity) return fallbackSpan();
+
+  const vStart = new Int32Array(validL).fill(T);
+  const vEnd = new Int32Array(validL).fill(-1);
+  for (let t = T - 1; t >= 0; t--) {
+    if ((s & 1) === 1) {
+      const ci = (s - 1) >> 1;
+      if (t < vStart[ci]) vStart[ci] = t;
+      if (t > vEnd[ci]) vEnd[ci] = t;
+    }
+    if (t > 0) s -= bp[t * S + s];
+  }
+  for (let i = 0; i < L; i++) {
+    const vi = mapIdx[i];
+    if (vi >= 0 && vEnd[vi] >= vStart[vi]) {
+      fStart[i] = vStart[vi];
+      fEnd[i] = vEnd[vi];
+    } else {
+      const fb = Math.min(T - 1, Math.floor((i * T) / L));
+      fStart[i] = fb;
+      fEnd[i] = fb;
+    }
+  }
+  return { fStart, fEnd };
+}
+
+/**
+ * Word-level Tsallis entropy (alpha = 1/3) confidence + Word Confusion Network (WCN) top-5 alternatives
+ * with fast local beam fallback (width = 16) for flagged low-diversity words.
+ *
+ * Returns `[{ text, conf, wcnProb, flagged, alts: [{ text, prob }] }]` with uppercase `text`
+ * matching `lineResults[i].text`.
+ */
+function analyzeLineUncertainty(reading, bestText, nbest, lm, o = {}) {
+  const normText = String(bestText || '').trim().toLowerCase().replace(/\s+/g, ' ');
+  if (!normText || !reading || reading.T <= 0) return [];
+  const refWords = normText.split(' ').filter(Boolean);
+  const N = refWords.length;
+  if (N === 0) return [];
+
+  const temp = Number.isFinite(o.temperature) ? o.temperature : 1.0;
+  const { lpData: x, T, C } = tempered(reading, temp);
+
+  // 1. Per-frame Tsallis confidence (alpha = 1/3, C = 39):
+  //    H = 1.5 * (sum_c exp(x[off+c]/3) - 1),  c_t = 1 - H / (1.5 * (C^(2/3) - 1))
+  const invMaxH = 1.0 / (1.5 * (Math.pow(C, 2 / 3) - 1));
+  const frameConf = new Float64Array(T);
+  for (let t = 0; t < T; t++) {
+    const off = t * C;
+    let sumP13 = 0;
+    for (let c = 0; c < C; c++) sumP13 += Math.exp(x[off + c] / 3);
+    const H = 1.5 * (sumP13 - 1);
+    const ct = 1 - H * invMaxH;
+    frameConf[t] = Number.isFinite(ct) ? Math.max(0, Math.min(1, ct)) : 0;
+  }
+
+  // 2. CTC Viterbi forced alignment -> per-word worst-letter confidence & frame spans
+  let sym = lm?.sym;
+  if (!sym) {
+    sym = {};
+    if (vocab) for (let i = 1; i < vocab.length; i++) sym[vocab[i]] = i;
+  }
+  const { fStart, fEnd } = ctcViterbiAlign(x, T, C, normText, sym);
+  const wordConfs = new Float64Array(N);
+  const wordStart = new Int32Array(N);
+  const wordEnd = new Int32Array(N);
+  let pos = 0;
+  for (let wi = 0; wi < N; wi++) {
+    const w = refWords[wi];
+    const c0 = pos;
+    const c1 = pos + w.length;
+    let wConf = 1.0;
+    let ws = T - 1;
+    let we = 0;
+    for (let ci = c0; ci < c1; ci++) {
+      const fs = fStart[ci];
+      const fe = fEnd[ci];
+      if (fs < ws) ws = fs;
+      if (fe > we) we = fe;
+      let charPeak = 0;
+      for (let t = fs; t <= fe; t++) {
+        if (frameConf[t] > charPeak) charPeak = frameConf[t];
+      }
+      if (charPeak < wConf) wConf = charPeak;
+    }
+    wordConfs[wi] = Number.isFinite(wConf) ? Math.max(0, Math.min(1, wConf)) : 0;
+    wordStart[wi] = Math.min(ws, we);
+    wordEnd[wi] = Math.max(ws, we);
+    pos = c1 + 1; // skip separating space
+  }
+
+  // 3. Word Confusion Network (WCN) over top M = 24 deduplicated N-best hypotheses
+  const hyps = [];
+  const seenH = new Set();
+  if (Array.isArray(nbest)) {
+    for (const h of nbest) {
+      if (!h || !Number.isFinite(h.score)) continue;
+      const t = String(h.text || '').trim().toLowerCase().replace(/\s+/g, ' ');
+      if (!t || seenH.has(t)) continue;
+      seenH.add(t);
+      hyps.push({ text: t, score: h.score });
+      if (hyps.length >= 24) break;
+    }
+  }
+  if (!seenH.has(normText)) {
+    const topS = hyps.length ? hyps[0].score : 0;
+    hyps.unshift({ text: normText, score: topS });
+  }
+
+  const slotMass = Array.from({ length: N }, () => new Map());
+  const s0 = hyps[0].score;
+  const hProbs = new Float64Array(hyps.length);
+  let pSum = 0;
+  for (let m = 0; m < hyps.length; m++) {
+    const p = Math.exp(Math.max(-60, (hyps[m].score - s0) / 1.5));
+    hProbs[m] = p;
+    pSum += p;
+  }
+  const invPSum = pSum > 0 ? 1.0 / pSum : 1.0;
+
+  // Align each hypothesis's words to `refWords` with char-edit-weighted Levenshtein DP
+  for (let m = 0; m < hyps.length; m++) {
+    const pm = hProbs[m] * invPSum;
+    const hWords = hyps[m].text.split(' ').filter(Boolean);
+    const K = hWords.length;
+    if (K === 0) continue;
+    if (hyps[m].text === normText) {
+      for (let i = 0; i < N; i++) {
+        slotMass[i].set(refWords[i], (slotMass[i].get(refWords[i]) || 0) + pm);
+      }
+      continue;
+    }
+    const stride = K + 1;
+    const dp = new Float64Array((N + 1) * stride);
+    const op = new Uint8Array((N + 1) * stride); // 1=diag(sub/match), 2=up(del ref), 3=left(ins hyp)
+    for (let i = 1; i <= N; i++) { dp[i * stride] = i * 1.05; op[i * stride] = 2; }
+    for (let j = 1; j <= K; j++) { dp[j] = j * 1.05; op[j] = 3; }
+    for (let i = 1; i <= N; i++) {
+      const rw = refWords[i - 1];
+      for (let j = 1; j <= K; j++) {
+        const hw = hWords[j - 1];
+        const subCost = rw === hw ? 0 : charEditDist(rw, hw) / Math.max(rw.length, hw.length, 1);
+        const cDiag = dp[(i - 1) * stride + (j - 1)] + subCost;
+        const cUp = dp[(i - 1) * stride + j] + 1.05;
+        const cLeft = dp[i * stride + (j - 1)] + 1.05;
+        if (cDiag <= cUp && cDiag <= cLeft) {
+          dp[i * stride + j] = cDiag;
+          op[i * stride + j] = 1;
+        } else if (cUp <= cLeft) {
+          dp[i * stride + j] = cUp;
+          op[i * stride + j] = 2;
+        } else {
+          dp[i * stride + j] = cLeft;
+          op[i * stride + j] = 3;
+        }
+      }
+    }
+    let i = N;
+    let j = K;
+    while (i > 0 || j > 0) {
+      const code = op[i * stride + j];
+      if (code === 1) {
+        const hw = hWords[j - 1];
+        slotMass[i - 1].set(hw, (slotMass[i - 1].get(hw) || 0) + pm);
+        i--;
+        j--;
+      } else if (code === 2) {
+        i--;
+      } else {
+        j--;
+      }
+    }
+  }
+
+  // 4. Flag low-confidence words & run fast local fallback beam (width = 16) when < 5 alternatives
+  const out = [];
+  for (let wi = 0; wi < N; wi++) {
+    const rw = refWords[wi];
+    const conf = wordConfs[wi];
+    const wcnProb = Math.max(0, Math.min(1, slotMass[wi].get(rw) || 0));
+    const flagged = conf < 0.72 || wcnProb < 0.70;
+    const candMap = new Map(slotMass[wi]);
+    if (!candMap.has(rw)) candMap.set(rw, Math.max(wcnProb, 1e-6));
+
+    if (flagged && lm && candMap.size < 5) {
+      const f0 = Math.max(0, wordStart[wi] - 2);
+      const f1 = Math.min(T, wordEnd[wi] + 3);
+      const locT = f1 - f0;
+      if (locT >= 2) {
+        const sliceLp = reading.lpData.subarray(f0 * C, f1 * C);
+        const prevWid = wi === 0 ? BOS_WID : lm.wordId(refWords[wi - 1]);
+        const locNb = beamNBest(sliceLp, locT, C, lm, { ...o, width: 16, initPrevWid: prevWid });
+        if (locNb.length > 0 && Number.isFinite(locNb[0].score)) {
+          const ls0 = locNb[0].score;
+          const locP = locNb.map((c) => (Number.isFinite(c.score) ? Math.exp(Math.max(-60, (c.score - ls0) / 1.5)) : 0));
+          const locSum = locP.reduce((a, b) => a + b, 0) || 1;
+          const tailScale = Math.max(0.05, 1 - wcnProb) * 0.5;
+          for (let k = 0; k < locNb.length && candMap.size < 5; k++) {
+            const cand = locNb[k].text.trim().toLowerCase();
+            if (!cand || cand.includes(' ') || candMap.has(cand)) continue;
+            candMap.set(cand, (locP[k] / locSum) * tailScale);
+          }
+          // If still < 5, allow short multi-word split hypotheses from the local beam
+          for (let k = 0; k < locNb.length && candMap.size < 5; k++) {
+            const cand = locNb[k].text.trim().toLowerCase();
+            if (!cand || candMap.has(cand)) continue;
+            candMap.set(cand, (locP[k] / locSum) * tailScale * 0.8);
+          }
+        }
+      }
+    }
+
+    // Place 1-best first, followed by top 4 distinct alternatives descending by mass, then sum-normalize
+    const bestMass = Math.max(candMap.get(rw) || 0, 1e-6);
+    const others = [];
+    for (const [text, mass] of candMap.entries()) {
+      if (text !== rw && Number.isFinite(mass) && mass > 0) others.push({ text, mass });
+    }
+    others.sort((a, b) => (b.mass - a.mass) || (a.text < b.text ? -1 : a.text > b.text ? 1 : 0));
+    const top = [{ text: rw, mass: bestMass }, ...others.slice(0, 4)];
+    const normZ = top.reduce((a, b) => a + b.mass, 0) || 1;
+    const alts = top.map((item) => ({
+      text: item.text.toUpperCase(),
+      prob: Number((item.mass / normZ).toFixed(4)),
+    }));
+    // Adjust first entry slightly if rounding drifted sum away from 1.0
+    if (alts.length > 0) {
+      const restSum = alts.slice(1).reduce((a, b) => a + b.prob, 0);
+      alts[0].prob = Number(Math.max(0, 1 - restSum).toFixed(4));
+    }
+
+    out.push({
+      text: rw.toUpperCase(),
+      conf: Number(conf.toFixed(4)),
+      wcnProb: Number(wcnProb.toFixed(4)),
+      flagged,
+      alts,
+    });
+  }
+  return out;
 }
 
 // How the two models are read together (chosen on simulated dev lines). "both" in models/pentop-v4-stereo-meta.json overrides it; false turns it off.
@@ -771,12 +1313,18 @@ function ensureLexiconLoaded() {
   if (!lexLoadingPromise) {
     lexLoadingPromise = (async () => {
       try {
-        const [lexRes, lmRes] = await Promise.all([
+        const [lexRes, lmRes, wordlmRes] = await Promise.all([
           fetch(LEXICON_URL).catch(() => null),
           fetch(CHAR_LM_URL).catch(() => null),
+          fetch(WORD_LM_URL).catch(() => null),
         ]);
         if (lexRes?.ok && lmRes?.ok) {
-          languageModel = new LineLanguageModel(await lexRes.json(), await lmRes.json());
+          const [lexJson, lmJson, wordlmBuf] = await Promise.all([
+            lexRes.json(),
+            lmRes.json(),
+            wordlmRes?.ok && typeof wordlmRes.arrayBuffer === 'function' ? wordlmRes.arrayBuffer().catch(() => null) : null,
+          ]);
+          languageModel = new LineLanguageModel(lexJson, lmJson, wordlmBuf);
         } else {
           lexLoadingPromise = null;
         }
@@ -856,6 +1404,7 @@ async function initEngine({ loadLexicon = false, mode = 'mono' } = {}) {
           threads: ort?.env?.wasm?.numThreads || 1,
           crossOriginIsolated: Boolean(self.crossOriginIsolated),
           lexiconSize: languageModel?.size || 0,
+          bigramSize: languageModel?.bigramSize || 0,
         };
       }
       metaRes = await fetch(META_URLS.mono);
@@ -895,6 +1444,7 @@ async function initEngine({ loadLexicon = false, mode = 'mono' } = {}) {
     threads: ort?.env?.wasm?.numThreads || 1,
     crossOriginIsolated: Boolean(self.crossOriginIsolated),
     lexiconSize: languageModel?.size || 0,
+    bigramSize: languageModel?.bigramSize || 0,
   };
 }
 
@@ -994,16 +1544,22 @@ async function decodeLines({ lineCandidates, useLexicon, yGain = 1.41, flat = fa
   let weights = levers.map(() => 1 / levers.length);
   let texts = null;
   let lineScores = null;
+  let lineNbests = null;
   const decoderOver = meta?.decoder || {};
   if (useLexicon && languageModel) {
     // With one lever, lines that both models read are decided below; with several, the levers are judged on the whole passage first
     const alone = readings.map((_, i) => i).filter((i) => readings[i].some(Boolean) && (levers.length > 1 || !second[i]));
     texts = [];
     lineScores = [];
+    lineNbests = [];
     if (alone.length) {
       const r = readPassage(alone.map((i) => readings[i]), languageModel, decoderOver);
       weights = r.weights;
-      alone.forEach((i, k) => { texts[i] = r.texts[k]; lineScores[i] = r.lineScores[k]; });
+      alone.forEach((i, k) => {
+        texts[i] = r.texts[k];
+        lineScores[i] = r.lineScores[k];
+        lineNbests[i] = r.lineNbests[k];
+      });
     }
   } else if (levers.length > 1) {
     // Greedy mode has no beam score: use the network's own confidence, summed over the passage
@@ -1017,13 +1573,14 @@ async function decodeLines({ lineCandidates, useLexicon, yGain = 1.41, flat = fa
     if (!second[i]) continue;
     if (!main) {
       readings[i][bestLever] = second[i]; // the two-camera reading failed: camera 1 alone
-      const nb = beamNBest(second[i].lpData, second[i].T, second[i].C, languageModel, both)[0];
-      texts[i] = nb.text; lineScores[i] = nb.text ? nb.score / nb.text.length : null; shares[i] = [0, 1];
+      const nbList = beamNBest(second[i].lpData, second[i].T, second[i].C, languageModel, both);
+      const nb = nbList[0];
+      texts[i] = nb.text; lineScores[i] = nb.text ? nb.score / nb.text.length : null; lineNbests[i] = nbList.slice(0, 24); shares[i] = [0, 1];
       continue;
     }
     const r = combineReadings([main, second[i]], languageModel, both);
     if (!r.text) continue;
-    texts[i] = r.text; lineScores[i] = r.score / r.text.length; shares[i] = r.weights;
+    texts[i] = r.text; lineScores[i] = r.score / r.text.length; lineNbests[i] = r.nbest || []; shares[i] = r.weights;
   }
 
   const lineResults = [];
@@ -1039,17 +1596,22 @@ async function decodeLines({ lineCandidates, useLexicon, yGain = 1.41, flat = fa
     if (!out) continue;
     if (shares[i] && shares[i][1] > 0.5) out = second[i]; // "raw" and confidence come from the reading with more say
     const greedy = greedyDecode(out.lpData, out.T, out.C);
-    const textOut = ((texts && texts[i]) || greedy.text).toUpperCase();
+    const winLower = (texts && texts[i]) || greedy.text;
+    const textOut = winLower.toUpperCase();
     const rawOut = greedy.text.toUpperCase();
     const bScore = lineScores && Number.isFinite(lineScores[i]) ? Number(lineScores[i].toFixed(3)) : null;
 
     if (textOut) {
+      const effLm = useLexicon && languageModel ? languageModel : null;
+      const effOpts = shares[i] ? both : { ...(effLm ? effLm.opts : DECODER_DEFAULTS), ...decoderOver };
+      const lineWords = analyzeLineUncertainty(out, winLower, lineNbests ? lineNbests[i] : [], effLm, effOpts);
       lineResults.push({
         lineNumber: lineCandidates[i].lineNumber,
         text: textOut,
         rawText: rawOut,
         confidence: greedy.confidence,
         beamScorePerChar: bScore,
+        words: lineWords,
         ...(shares[i] ? { modelShares: { stereo: Number(shares[i][0].toFixed(3)), mono: Number(shares[i][1].toFixed(3)) } } : {}),
       });
       confSum += greedy.confidence;
@@ -1084,6 +1646,7 @@ async function decodeLines({ lineCandidates, useLexicon, yGain = 1.41, flat = fa
     workerOffloaded: true,
     threads: ort?.env?.wasm?.numThreads || 1,
     lexiconSize: languageModel?.size || 0,
+    bigramSize: languageModel?.bigramSize || 0,
     text: fullText,
     rawText: fullRaw,
     confidence: meanConf,

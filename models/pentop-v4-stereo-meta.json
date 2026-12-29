@@ -124,14 +124,15 @@
     "score": 8.12
   },
   "decoder": {
-    "temperature": 1.0,
-    "alpha": 0.75,
-    "beta": 0.6,
-    "gamma": 1.8,
-    "wordShare": 0.3,
-    "floor": 0.9,
-    "entropyGateMin": 1,
-    "entropyRef": 0.75
+    "temperature": 1.15,
+    "alpha": 0.62,
+    "beta": 0.0,
+    "gamma": 1.5,
+    "wordShare": 0.82,
+    "floor": 0.85,
+    "bigramWeight": 0.6,
+    "entropyGateMin": 0.85,
+    "entropyRef": 1.0
   },
   "both": {
     "temperature": 1.0,
@@ -146,5 +147,5 @@
     "sharpness": 2,
     "minScorePerChar": -0.3
   },
-  "minScorePerChar": -0.55
+  "minScorePerChar": -0.25
 }

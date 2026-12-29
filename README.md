@@ -54,13 +54,13 @@ PenTop ships with two local continuous-ink neural CTC models (in Stereo 3D mode,
 
 - **Single-camera (`PenTop v4r`, `models/pentop-ctc.onnx`, `4.94M` params, `9.47 MB` FP16, `19` features):** `12-Conv SE + 2-Attention` (`maxSteps=448`), retrained on realistic hand motion (`ml/hand_motion.py`, `ml/plug_v4r.py`) over BRUSH, PenPal, and PluColl. Reads raw lever-0 pen-top trajectories, adaptive planted-wrist finger-pivot reconstruction, unit 2D barrel tilt and angular velocity, timing dwell, polarity correlation, and page pose (propped 45° vs. flat desk). Runs locally in `4.6–11.3 ms` per line in 4-thread CPU ORT.
 - **Dual-camera Stereo 3D (`PenTop v6-Stereo`, `models/pentop-v4-stereo.onnx`, `6.14M` params, `12.14 MB` FP16, `18` features):** `12-Conv SE + SC-CTC(4,8) + 3-RoPE-Attention + SwiGLU + LayerNorm` (`maxSteps=640`, retrained on realistic hand motion via `ml/hand_motion.py` + `ml/sim_stereo_v6.py`). Built on **469,454 drawings (98.56M points)** across deduplicated BRUSH, 50k PenPal, PluColl (real recorded in-air strokes), UNIPEN `train_r01_v07` (804 writers with real `.PEN_UP` air strokes), MathWriting 2024 digits/symbols, and UJIpenchars2 (60 writers). Automatically activates when **+ 2nd Cam (3D)** is calibrated (MacBook webcam + iPhone Continuity Camera over USB-C in Chrome, 10 s 3D wave + live slip warning). Consumes triangulated metric `(x_mm, y_mm, z_mm)` nib trajectories, median-centered 3D barrel orientation & angular velocity, soft geometric pen-down height, and continuous triangulation quality directly (`7.9–23.6 ms` per line in 4-thread CPU ORT), roughly halving errors on unseen realistic hand motion (`16.4% → 7.9%` CER) vs. `v5-Stereo`.
-- **Decoding & confidence guard:** Output CTC log-probabilities are decoded by a unified prefix beam search fusing a scrubbed **35.1k-word lexicon** (`models/lexicon-50k.json`) with a 5-gram character LM (`models/charlm.json`) and frame-entropy confidence-gated LM scaling, plus a beam-score-per-character low-confidence warning (`< -0.4`) to flag unreadable lines. Neither model distinguishes capital letters from lowercase. See [ML_PIPELINE.md](docs/ML_PIPELINE.md) for full details.
+- **Decoding, word bigrams & interactive uncertainty:** Output CTC log-probabilities are decoded by a unified prefix beam search fusing a clean **30k-word written-English lexicon** (`models/lexicon-50k.json`), a **450k-entry CSR Modified Kneser-Ney word bigram LM** (`models/wordlm.bin`, `1.70 MB` raw / `1.46 MB` worker RAM), a 0-KB geometric `<NUM>` digit class, and a 5-gram character backoff LM (`models/charlm.json`) with frame-entropy confidence-gated LM scaling, plus a recalibrated low-confidence guard (`< -0.25`) and per-word Tsallis ($\alpha=1/3$) uncertainty + clickable Top-5 Word Confusion Network picker. Neither model distinguishes capital letters from lowercase. See [ML_PIPELINE.md](docs/ML_PIPELINE.md) for full details.
 
 ## Simulated benchmarks
 
 > **Important:** Every number in the table below is measured on **simulated** camera trajectories (recorded or synthetic tablet strokes passed through our 3D camera / stereo simulators). **Real-world dual-camera handwriting has not been scored yet**, and on 4 real single-camera clips, the new unadapted `PenTop v4r` one-camera model still gets **66–75% CER** (improved from `79–84%` on `v4`, with weak rank signal above chance, but not yet reliably readable from one camera without real two-camera capture and fine-tuning).
 
-Results below use the app's unified 35.1k-word + 5-gram entropy-gated beam search across unseen-writer subsets (BRUSH writers `150–159` = **dev**, `388` lines; BRUSH writers `160–169` = **sealed test**, `381` lines; plus held-out PenPal styles and a 60-line unseen realistic hand-motion test). Both splits are quoted because writer difficulty varies substantially across splits. CER and WER are character and word error rates (lower is better).
+Results below use the app's unified 30k-word + 450k CSR word bigram + `<NUM>` + 5-gram entropy-gated beam search (verified 100% bit-identical between Python and browser JS across 395/395 readings). Rows marked *(pre-bigram)* are from the earlier 35.1k unigram benchmark sweep; the new clean lexicon + word bigram decoder further reduced sealed-test `penpal` WER (`v6-Stereo` `4.82% → 4.18%` mean across std/wild/motion; `v4r` `29.83% → 27.12%`) and `oov_digits` WER (`v6-Stereo` `23.07% → 22.42%`; `v4r` `70.85% → 67.58%`). Both splits are quoted because writer difficulty varies substantially across splits. CER and WER are character and word error rates (lower is better).
 
 | Condition (Simulated, Unseen Writers) | Model | Dev CER / WER | **Test CER / WER** |
 | :--- | :--- | ---: | ---: |
@@ -85,24 +85,25 @@ Results below use the app's unified 35.1k-word + 5-gram entropy-gated beam searc
 index.html, styles.css   App interface
 server.mjs               Local web server and Gemini bridge
 js/
-  app.js                 Main controller
+  app.js                 Main controller (HW H.264 capture, lens intrinsics, Top-5 word picker, bump recovery)
+  cam2-tracker-worker.js Dedicated Cam-2 Web Worker (MediaStreamTrackProcessor + OffscreenCanvas offload)
   pen-pose-tracker.js    Barrel-patch (x, y, angle) pen-top tracker
   direct-hd-tracker.js   Legacy 15x15 spot + barrel-edge tracker
   line-splitter.js       Post-recording multi-line return-sweep splitter
   vision-engine.js       Fallback tracker
   kinematics.js          Calibration, adaptive 3D rebuild, HMM lifts and sheet rendering
-  stereo-engine.js       Dual-camera 3D Stereo calibration, RS de-skew, 11-state IEKF+RTS & epipolar re-lock
+  stereo-engine.js       Dual-camera 3D Stereo calibration, (k1,k2) undistortion, RS de-skew, 11-state IEKF+RTS, online clock-drift & 3-DOF bump recovery
   features-v4.js         19-channel monocular feature extractor (mirrors ml/features_v4.py)
   features-stereo.js     12/18-channel metric Stereo 3D feature extractor (mirrors ml/features_stereo.py)
   neural-recognizer.js   Client for the decoder worker (auto-swaps mono/stereo ONNX + Stereo Deep Read)
-  neural-worker.js       Neural models and word + char 5-gram entropy-gated beam search, in a Web Worker
+  neural-worker.js       Neural models, 450k CSR word bigram + <NUM> + char 5-gram beam search & Tsallis WCN uncertainty
   recognizer.js          Template-matching fallback and Gemini client
   experiment-log.js      Accuracy log for your own tests
   simulator.js           3D rigid-rod finger-pivot demo mode
-models/                  Trained v4r & v6-Stereo ONNX models, scrubbed 35.1k word list and char 5-gram LM
+models/                  Trained v4r & v6-Stereo ONNX models, clean 30k prose lexicon, 450k CSR word bigram LM (`wordlm.bin`) & char 5-gram LM
 vendor/ort/              ONNX Runtime Web 1.20.1
 vendor/fonts/            Self-hosted IBM Plex Sans & JetBrains Mono variable fonts
-ml/                      Data prep, hand-motion sims, training, ONNX export, letter test, sample checker & tuner
+ml/                      Data prep, hand-motion sims, training (w/ grad accum), FiLM & session TTA, ONNX export, letter test & checker
 docs/                    Technical documentation & Stereo 3D architecture plan
 ```
 

@@ -327,6 +327,7 @@ NEVER THE PAPER</textarea>
             </div>
             <div class="head-right">
               <span id="transcriptMeta" class="status-mono">Waiting for writing</span>
+              <button id="btnSendCorrectedToFt" class="btn btn-ghost btn-sm hidden" type="button" title="Copy corrected transcript into Fine-Tuning Deck prompt">Use as FT Label</button>
               <button id="btnCopyText" class="btn btn-ghost btn-sm hidden" type="button" title="Copy decoded transcript text">Copy Text</button>
             </div>
           </div>
@@ -337,6 +338,7 @@ NEVER THE PAPER</textarea>
           </div>
 
           <div id="transcriptOutput" class="transcript-body transcript-placeholder">Record your pen movement and click Read Passage to transcribe what you wrote.</div>
+          <div id="wordPickerPopover" class="word-picker-popover hidden" role="dialog" aria-label="Word alternatives"></div>
           <div id="transcriptSecondary" class="transcript-secondary hidden"></div>
         </section>
 
@@ -448,6 +450,31 @@ NEVER THE PAPER</textarea>
               <span id="valBlindfold" class="status-mono">90%</span>
             </div>
             <input id="rngBlindfold" class="slider" type="range" min="25" max="98" step="1" value="90" />
+          </div>
+        </div>
+
+        <div class="drawer-group">
+          <h3>Lens Intrinsics &amp; Radial Distortion (3D)</h3>
+          <p class="drawer-desc">
+            Optional per-camera focal length and lens distortion from <code>python3 ml/board_focal.py clip.webm</code>. Saved automatically by camera name.
+          </p>
+          <div class="field">
+            <label for="selIntrinsicsCam">Camera Slot</label>
+            <select id="selIntrinsicsCam" class="select">
+              <option value="cam1">Cam 1 (Primary / MacBook)</option>
+              <option value="cam2">Cam 2 (Secondary / iPhone)</option>
+            </select>
+          </div>
+          <div class="field">
+            <div class="field-head">
+              <label for="inpIntrinsicsJson">board_focal.py JSON</label>
+              <span id="valIntrinsicsStatus" class="status-mono">Default guess</span>
+            </div>
+            <input id="inpIntrinsicsJson" class="input" type="text" spellcheck="false" placeholder='{"fovRatio":0.785,"cxRatio":0.5,"cyRatio":0.5,"k1":0,"k2":0}' />
+          </div>
+          <div class="btn-row">
+            <button id="btnSaveIntrinsics" class="btn btn-secondary btn-sm" type="button">Save Lens Profile</button>
+            <button id="btnResetIntrinsics" class="btn btn-ghost btn-sm" type="button">Reset Default</button>
           </div>
         </div>
 

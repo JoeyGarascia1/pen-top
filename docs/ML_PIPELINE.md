@@ -22,7 +22,7 @@ pip install torch numpy onnx onnxruntime
 | [UNIPEN `train_r01_v07`](https://zenodo.org/records/1195803) | Real cursive/print lines, words & chars **with real `.PEN_UP` in-air strokes** | **804 writers**: 12,351 train lines, 71,020 words, 64,487 chars | Research NC |
 | [MathWriting 2024](https://storage.googleapis.com/mathwriting_data/mathwriting-2024.tgz) | Isolated human digits (`0–9`) & Latin symbols (streamed HTTP) | 2,886 clean train symbols + val split | CC BY-NC-SA 4.0 |
 | [UJIpenchars2](https://archive.ics.uci.edu/dataset/177/ujipenchars2) | Isolated online characters (`a–z`, `A–Z`, `0–9`) | **60 writers**: 4,960 train + 2,480 val chars | CC BY 4.0 |
-| [FrequencyWords](https://github.com/hermitdave/FrequencyWords) | Scrubbed lexicon & 5-gram character LM for beam search | **35,072** clean words (`11.6k` OCR tokens purged) + 161 KB 5-gram trie | CC BY-SA 4.0 |
+| Prose corpora + [FrequencyWords](https://github.com/hermitdave/FrequencyWords) | Clean 30k prose lexicon, 450k CSR word bigram LM (`models/wordlm.bin`), and 5-gram char LM (`models/charlm.json`) | **30,000** clean words (`480 KB`) + **450k** Kneser-Ney bigrams (`1.70 MB`) + `<NUM>` class (48.5M zero-leakage tokens) | CC BY-SA 3.0/4.0 + PD/NLTK/MIT |
 | Your own recordings (optional) | Personal fine-tuning (`ml/data/personal/`) | 50-prompt coverage deck (40 train + 10 sealed eval) | Private to you |
 
 - BRUSH writers `0–149` are used for training, `150–159` for dev validation, and **`160–169` are sealed for final testing only**.
@@ -95,12 +95,17 @@ python3 ml/prepare_v2_data.py
 python3 ml/prepare_plucoll.py
 python3 ml/loader_v4.py --prepare
 
-# 2. Build scrubbed 35.1k-word lexicon + 5-gram character LM
+# 2. Build clean 30k prose lexicon, 450k CSR word bigram LM & 5-gram character LM (strictly excluding eval text)
 python3 ml/build_lexicon.py
-python3 ml/build_lm.py
+python3 ml/build_wordlm.py
+python3 ml/build_lm.py --exclude-held-out
+python3 ml/tune_stereo_decoder.py --sim sim_stereo_v6 && python3 ml/tune_stereo_decoder.py --mono
 
 # 3. Retrain PenTop v6-Stereo & v4r on realistic hand motion (checkpointed every 3 min, writes to models/candidates/)
+#    On 8 GB Apple Silicon M1, --accum 2 --min-batch 2 unlocks CR-CTC (--cr 0.2) + strong masking (--mask-share 0.35) inside ~1.1-2.8 GB Metal RAM!
 bash ml/retrain_real_motion.sh both
+# Example 8 GB M1 CR-CTC run:
+# python3 ml/train_v4.py --sim sim_stereo_v6 --arch stereo_v5 --warm ml/checkpoints/pentop_v5_stereo_best.pt --frames 1792 --accum 2 --min-batch 2 --cr 0.2 --mask-share 0.35 --minutes 240
 ```
 
 ## Recording checks, letter test & personal fine-tuning (Mono & Stereo 3D)
@@ -113,19 +118,21 @@ Fine-tuning adapts either `PenTop v4r` (single-camera) or `PenTop v6-Stereo` (du
 2. After Line 1 (and after all lines), verify capture health, run the independent geometric letter test, and score baseline accuracy with session-grouped confidence intervals:
 
    ```bash
-   python3 ml/check_sample.py                  # verify newest sample (clips, clocks, calibration, tracking slip)
+   python3 ml/check_sample.py                  # verify newest sample (clips, clocks, calibration, tracking slip; CAP_FFMPEG + H.264 PTS guard)
    python3 ml/check_sample.py --all            # verify all saved samples
-   node ml/retrack.mjs --all                   # later, after a better tracker/calibration: redo saved lines from their films -> ml/data/personal-retracked
+   node ml/retrack.mjs --all --intrinsics cam.json # redo saved lines from films with saved/measured lens intrinsics -> ml/data/personal-retracked
    python3 ml/letter_test.py --mode both       # independent 1-NN DTW shape test (separates tracking vs. reader errors!)
+   python3 ml/session_tta.py ml/data/personal --out-params tta.json # optional: unsupervised 5-param per-session calibration TTA (eps_L, rot, shear, aspect_y, z_bias)
    node ml/score_samples.mjs --json base.json  # score 1-cam, 2-cam & combined (session-grouped CIs)
-   python3 ml/board_focal.py cam1.webm cam2.webm  # optional: measure true focal lengths from a 10x7 checkerboard clip
+   python3 ml/board_focal.py cam1.webm cam2.webm [--k2] # optional: measure true (f, cx, cy, k1, k2) JSON to paste into Settings or --intrinsics
    ```
 
-3. Fine-tune (holding out any second-day recordings strictly from training even under `--refit-all` / `--folds`):
+3. Fine-tune (holding out any second-day recordings strictly from training even under `--refit-all` / `--folds`; use `--adapter film` or `film+stem` for low-shot 10–25 line sessions with zero-overhead algebraic folding into `ChannelLayerNorm`):
 
    ```bash
    python3 ml/finetune_personal.py --stereo --score-only
-   python3 ml/finetune_personal.py --stereo --folds 5 --holdout-day latest
+   python3 ml/finetune_personal.py --stereo --adapter film --folds 5 --holdout-day latest   # low-shot 25.6k-param FiLM (folds into base ONNX)
+   python3 ml/finetune_personal.py --stereo --folds 5 --holdout-day latest                  # full-model discriminative-LR tuning
    python3 ml/finetune_personal.py --mono --folds 5 --holdout-day latest
    node ml/score_samples.mjs --compare base.json  # exact paired diff on the same lines & sessions!
    ```

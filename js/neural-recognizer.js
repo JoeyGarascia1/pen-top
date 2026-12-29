@@ -606,6 +606,9 @@ export class NeuralPassageRecognizer {
     if (res && typeof res.lexiconSize === 'number' && res.lexiconSize > 0) {
       this.lexiconSize = res.lexiconSize;
     }
+    if (res && typeof res.bigramSize === 'number' && res.bigramSize > 0) {
+      this.bigramSize = res.bigramSize;
+    }
     return res;
   }
 }

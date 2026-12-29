@@ -9,6 +9,7 @@
  *   --tracks          keep the saved tracks, redo only calibration and 3D path (seconds instead of minutes, needs no films)
  *   --python path     a Python with numpy and cv2 (default: python3, then /opt/anaconda3/bin/python3)
  *   --clicks f.json   where the pen top really is, for films whose saved track was wrong: { "film name": [frame, x px, y px], ... }
+ *   --intrinsics f.json  optional camera intrinsics overrides: { "cam1": { "fovRatio"|"f", "cx", "cy", "k1", "k2", ... }, "cam2": { ... } }
  *
  * Every film starts from the pen top's saved place in it. One lock serves all films of a calibration, so that they all follow the same
  * spot on the pen: the picture of the click when the sample holds one (captureMeta.camN.lock.view), else the start of the pivot film.
@@ -33,13 +34,15 @@ const toStream = (rows) => rows.map((r) => (r.length > 5 ? { t: r[0], x: r[1], y
 
 // Decodes a film to gray (as the tracker sees it) in one pass (capped at 256 MB RAM) and finds when it started on the page clock, with the method of check_sample.py.
 const DECODER = `
-import sys, json, numpy as np, cv2
+import sys, json, math, numpy as np, cv2
 sys.path.insert(0, sys.argv[1])
-from check_sample import align
+from check_sample import align, open_video, fix_monotonic_pts
 film, job = sys.argv[2], json.loads(sys.stdin.read())
 tt = np.array([r[0] for r in job["rows"]], float)
 xy = np.array([r[1:3] if len(r) > 5 else [np.nan, np.nan] for r in job["rows"]], float).reshape(-1, 2)
-cap, ct, fr, size = cv2.VideoCapture(film), [], {}, None
+cap, ct, fr, size = open_video(film), [], {}, None
+fps = cap.get(cv2.CAP_PROP_FPS)
+default_dt = (1000.0 / fps) if (math.isfinite(fps) and 10.0 <= fps <= 240.0) else 33.33
 buf, buf_bytes, stride = [], 0, 1
 BUF_LIMIT = 256 * 1024 * 1024
 try:
@@ -71,7 +74,7 @@ if len(fr) > 60:
     keys = sorted(fr)
     pick = {keys[int(idx)] for idx in np.linspace(0, len(keys) - 1, 60)}
     fr = {k: fr[k] for k in keys if k in pick}
-ct_arr = np.array(ct, float)
+ct_arr = fix_monotonic_pts(ct, default_dt_ms=default_dt)
 call, event = job.get("call"), job.get("event")
 if call is not None:
     lo, hi = call - 150, (max(event + 50, call + 400) if event is not None else call + 400)
@@ -86,7 +89,7 @@ if buf is not None:
     for raw in buf:
         sys.stdout.buffer.write(raw)
 else:
-    cap = cv2.VideoCapture(film)
+    cap = open_video(film)
     try:
         while True:
             ok, f = cap.read()
@@ -348,9 +351,24 @@ function compare(fresh, saved) {
 }
 
 /** Calibration from raw streams, exactly as the wizard does it. */
-function solveCalibration(rec, streams) {
-  const f = (w, h, k, saved) => (saved?.f ? { ...makeIntrinsics(w, h, k), f: saved.f } : makeIntrinsics(w, h, k));
-  const cal = new StereoCalibrator({ cam1: f(rec.cam1.w, rec.cam1.h, 0.785, rec.cam1), cam2: f(rec.cam2.w, rec.cam2.h, 0.701, rec.cam2), penLengthMm: rec.penLengthMm });
+function solveCalibration(rec, streams, intrinsicsOverride = null) {
+  const buildCam = (w, h, defaultFov, saved, override) => {
+    const base = saved ? makeIntrinsics(w, h, defaultFov, saved) : makeIntrinsics(w, h, defaultFov);
+    if (!override) return base;
+    const ov = makeIntrinsics(w, h, defaultFov, override);
+    return {
+      w,
+      h,
+      f: (Number.isFinite(override.fovRatio) && override.fovRatio > 0) || (Number.isFinite(override.f) && override.f > 0) ? ov.f : base.f,
+      cx: Number.isFinite(override.cxRatio) || Number.isFinite(override.cx) ? ov.cx : base.cx,
+      cy: Number.isFinite(override.cyRatio) || Number.isFinite(override.cy) ? ov.cy : base.cy,
+      k1: Number.isFinite(override.k1) ? ov.k1 : base.k1,
+      k2: Number.isFinite(override.k2) ? ov.k2 : base.k2,
+    };
+  };
+  const cam1 = buildCam(rec.cam1.w, rec.cam1.h, 0.785, rec.cam1, intrinsicsOverride?.cam1);
+  const cam2 = buildCam(rec.cam2.w, rec.cam2.h, 0.701, rec.cam2, intrinsicsOverride?.cam2);
+  const cal = new StereoCalibrator({ cam1, cam2, penLengthMm: rec.penLengthMm });
   cal.solveExtrinsicsFromWave(...streams.wave);
   const slid = Math.max(...STEPS.slice(1).map((s) => cal.checkAgreementPx(...streams[s]) ?? 0));
   cal.solvePenLengthFromPivot(...streams.pivot, rec.penLengthMm);
@@ -410,8 +428,8 @@ async function calibrationOf(S, opt, fallbackId) {
     streams[s.step] = ['cam1', 'cam2'].map((c) => toStream(rows[c].rows));
     fresh.set(s, { ...s, take: { ...s.take, cams: Object.fromEntries(['cam1', 'cam2'].map((c) => [c, { ...s.take.cams[c], rows: rows[c].rows }])) } });
   }
-  const { model, slid } = solveCalibration(rec, streams);
-  const out = { model, rec: { ...rec, steps: rec.steps.map((s) => fresh.get(s) ?? s) }, note: `${model.azimuthDeg.toFixed(1)} deg, ${model.reprojPx.toFixed(2)} px, pivot ${model.pivotRmsMm.toFixed(2)} mm, paper ${model.sigmaZMm.toFixed(2)} mm, delay ${model.dt0Ms.toFixed(1)} ms${slid >= 6 ? `, CAMERAS DISAGREE by ${slid.toFixed(0)} px after the wave` : ''} (was ${S.stereoCalib?.azimuthDeg?.toFixed(1)} deg, ${S.stereoCalib?.reprojPx?.toFixed(2)} px, ${S.stereoCalib?.dt0Ms?.toFixed(1)} ms)${notes.length ? `; new against saved track, median/95%: ${notes.join(', ')}` : ''}` };
+  const { model, slid } = solveCalibration(rec, streams, opt.intrinsics);
+  const out = { model, rec: { ...rec, cam1: model.cam1, cam2: model.cam2, steps: rec.steps.map((s) => fresh.get(s) ?? s) }, note: `${model.azimuthDeg.toFixed(1)} deg, ${model.reprojPx.toFixed(2)} px, pivot ${model.pivotRmsMm.toFixed(2)} mm, paper ${model.sigmaZMm.toFixed(2)} mm, delay ${model.dt0Ms.toFixed(1)} ms${slid >= 6 ? `, CAMERAS DISAGREE by ${slid.toFixed(0)} px after the wave` : ''} (was ${S.stereoCalib?.azimuthDeg?.toFixed(1)} deg, ${S.stereoCalib?.reprojPx?.toFixed(2)} px, ${S.stereoCalib?.dt0Ms?.toFixed(1)} ms)${notes.length ? `; new against saved track, median/95%: ${notes.join(', ')}` : ''}` };
   solved.set(cid, out);
   return out;
 }
@@ -483,18 +501,19 @@ async function redo(file, opt) {
 }
 
 const args = process.argv.slice(2), opts = {}, files = [];
-for (let i = 0; i < args.length; i++) { if (['--out', '--python', '--clicks'].includes(args[i])) opts[args[i].slice(2)] = args[++i]; else if (args[i].startsWith('--')) opts[args[i].slice(2)] = true; else files.push(args[i]); }
+for (let i = 0; i < args.length; i++) { if (['--out', '--python', '--clicks', '--intrinsics'].includes(args[i])) opts[args[i].slice(2)] = args[++i]; else if (args[i].startsWith('--')) opts[args[i].slice(2)] = true; else files.push(args[i]); }
 const dir = path.join(ROOT, 'ml/data/personal');
 if (opts.all) files.push(...fs.readdirSync(dir).filter((f) => f.endsWith('.json')).sort().map((f) => path.join(dir, f)));
-if (!files.length) { console.log('usage: node ml/retrack.mjs --all | sample.json ...  [--out folder] [--tracks] [--python path] [--clicks file.json]'); process.exit(2); }
+if (!files.length) { console.log('usage: node ml/retrack.mjs --all | sample.json ...  [--out folder] [--tracks] [--python path] [--clicks file.json] [--intrinsics file.json]'); process.exit(2); }
 const out = path.resolve(opts.out || path.join(ROOT, 'ml/data/personal-retracked'));
 if (files.some((f) => path.dirname(path.resolve(f)) === out)) { console.log('--out must not be the folder of the originals'); process.exit(2); }
 fs.mkdirSync(out, { recursive: true });
 if (!opts.tracks) python = findPython(opts.python);
 const clicks = opts.clicks ? JSON.parse(fs.readFileSync(opts.clicks)) : {};
+const intrinsics = opts.intrinsics ? JSON.parse(fs.readFileSync(opts.intrinsics, 'utf8')) : null;
 let bad = 0, lastNote = '';
 for (const f of files) {
-  const root = findClipsRoot(f), opt = { out, tracks: Boolean(opts.tracks), with: (meta) => ({ root, meta, clicks }) };
+  const root = findClipsRoot(f), opt = { out, tracks: Boolean(opts.tracks), intrinsics, with: (meta) => ({ root, meta, clicks }) };
   const t0 = Date.now();
   try {
     const r = await redo(f, opt);

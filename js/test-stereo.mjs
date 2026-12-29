@@ -19,6 +19,16 @@ import {
   StereoReconstructor,
   computeFundamentalMatrix,
   makeIntrinsics,
+  pixelToNorm,
+  pixelToRay,
+  undistortPixel,
+  undistortObservation,
+  triangulateCapRays,
+  intersectBarrelPlanes,
+  captureBackgroundPatches,
+  matchBackgroundPatches,
+  solveRotationFromMatches,
+  applyCameraBumpRotation,
   add3,
   sub3,
   scale3,
@@ -604,6 +614,415 @@ const checks = [
   return { seed, allPass, checks, xyRmsMm, zRmsMm, penUpF1, fbRmsMm, liftPenUpF1, dropReprojPx: extDrop.reprojPx };
 }
 
+// ─── Dedicated Optics, Distortion, Clock-Drift & Bump-Recovery Gates (12–15) ─
+
+function runOpticsDriftBumpSuite(quiet = false) {
+  resetRng(20261229);
+
+  // ── Gate 12: Radial distortion projectPoint <-> pixelToNorm round-trip (< 1e-10) ──
+  const camDist = makeIntrinsics(1280, 720, 0.785, {
+    fovRatio: 0.72,
+    cxRatio: 0.515,
+    cyRatio: 0.485,
+    k1: -0.18,
+    k2: 0.04,
+  });
+  const camScaled = makeIntrinsics(1920, 1080, 0.785, {
+    w: 1280,
+    h: 720,
+    f: 960,
+    cx: 650,
+    cy: 350,
+    k1: -0.12,
+    k2: 0.03,
+  });
+  const camClamp = makeIntrinsics(1280, 720, 0.785, { k1: -2.5, k2: 1.9 });
+  const intrScaleOk =
+    Math.abs(camScaled.f - 1440) < 1e-9 &&
+    Math.abs(camScaled.cx - 975) < 1e-9 &&
+    Math.abs(camScaled.cy - 525) < 1e-9 &&
+    camScaled.k1 === -0.12 &&
+    camScaled.k2 === 0.03 &&
+    camClamp.k1 === -0.8 &&
+    camClamp.k2 === 0.8;
+
+  let maxNormRoundTripErr = 0;
+  let maxUndistPxErr = 0;
+  for (let iy = 0; iy <= 12; iy++) {
+    const yn = -0.38 + (0.76 * iy) / 12;
+    for (let ix = 0; ix <= 16; ix++) {
+      const xn = -0.65 + (1.30 * ix) / 16;
+      const Z = 400.0;
+      const uv = projectPoint(camDist, [xn * Z, yn * Z, Z]);
+      const [xn2, yn2] = pixelToNorm(camDist, uv[0], uv[1]);
+      maxNormRoundTripErr = Math.max(maxNormRoundTripErr, Math.hypot(xn2 - xn, yn2 - yn));
+      const [ux, uy] = undistortPixel(camDist, uv[0], uv[1]);
+      const uIdeal = camDist.cx + camDist.f * xn;
+      const vIdeal = camDist.cy + camDist.f * yn;
+      maxUndistPxErr = Math.max(maxUndistPxErr, Math.hypot(ux - uIdeal, uy - vIdeal));
+    }
+  }
+  // Verify undistortObservation with du2Px shift on a corner barrel
+  const cap3D = [-190, -110, 420];
+  const barDir3D = normalize3([0.22, 0.94, -0.26]);
+  const pCapD = projectPoint(camDist, cap3D);
+  const pMidD = projectPoint(camDist, add3(cap3D, scale3(barDir3D, 40)));
+  const dLen = Math.hypot(pMidD[0] - pCapD[0], pMidD[1] - pCapD[1]);
+  const uxD = (pMidD[0] - pCapD[0]) / dLen;
+  const uyD = (pMidD[1] - pCapD[1]) / dLen;
+  const obsU = undistortObservation(camDist, pCapD[0] + 6 * uxD, pCapD[1] + 6 * uyD, uxD, uyD, -6);
+  const pCapIdeal = [camDist.cx + camDist.f * (cap3D[0] / cap3D[2]), camDist.cy + camDist.f * (cap3D[1] / cap3D[2])];
+  const obsCapErrPx = Math.hypot(obsU.x - pCapIdeal[0], obsU.y - pCapIdeal[1]);
+  const gate12Pass = intrScaleOk && maxNormRoundTripErr < 1e-10 && maxUndistPxErr < 1e-7 && obsCapErrPx < 1e-6;
+
+  // ── Gate 13: Synthetic stereo calibration + IEKF tracking with distorted cameras ──
+  const cam1D = makeIntrinsics(1280, 720, 0.785, { fovRatio: 0.81, cx: 658, cy: 344, k1: -0.15, k2: 0.025 });
+  const cam2D = makeIntrinsics(1280, 720, 0.701, { fovRatio: 0.68, cx: 622, cy: 374, k1: -0.15, k2: 0.02 });
+  const captureDistDual = (durSec, poseFn, { posNoise = 0.65, angNoise = 0.25 } = {}) => {
+    const s1 = [], s2 = [];
+    for (let tMs = 0; tMs <= durSec * 1000; tMs += 1000 / 30) {
+      const tj = tMs + randN(0.6);
+      const { T, dDown } = poseFn(tj / 1000);
+      s1.push(observePen(cam1D, eye1, Rw1, T, dDown, tj, { clickShiftPx: 0, posNoisePx: posNoise, angNoiseDeg: angNoise }));
+    }
+    for (let tMs = 0; tMs <= durSec * 1000; tMs += 1000 / 60) {
+      const tj = tMs + randN(0.4);
+      const { T, dDown } = poseFn(tj / 1000);
+      s2.push(observePen(cam2D, eye2, Rw2, T, dDown, tj + TRUE_DT0_MS, {
+        clickShiftPx: TRUE_CLICK_SHIFT_2,
+        posNoisePx: posNoise,
+        angNoiseDeg: angNoise,
+      }));
+    }
+    return { s1, s2 };
+  };
+
+  const smoothstep = (u) => {
+    const c = Math.max(0, Math.min(1, u));
+    return c * c * c * (10 + c * (-15 + 6 * c));
+  };
+  const wavePoseD = (t) => ({
+    T: [85 * Math.sin(1.7 * t) + 18 * Math.cos(3.1 * t), 65 * Math.sin(2.3 * t + 0.6), 140 + 52 * Math.cos(1.3 * t + 0.3)],
+    dDown: normalize3([-0.20 + 0.35 * Math.sin(2.1 * t + 0.4), -0.30 + 0.25 * Math.cos(1.9 * t), -0.88]),
+  });
+  const pivotPoseD = (t) => {
+    const ang = 2.0 * Math.PI * 0.85 * t, tilt = 22 * DEG;
+    const vUp = normalize3([0.15 + Math.sin(tilt) * Math.cos(ang), 0.35 + Math.sin(tilt) * Math.sin(ang), Math.cos(tilt)]);
+    return { T: add3([5, -10, 0], scale3(vUp, TRUE_L_MM)), dDown: scale3(vUp, -1) };
+  };
+  const strokePoseD = (x0, y0, x1, y1, dur) => (t) => {
+    const u = Math.max(0, Math.min(1, t / dur));
+    const nx = x0 + (x1 - x0) * u, ny = y0 + (y1 - y0) * u;
+    const vUp = normalize3([0.16 - 0.002 * nx, 0.38 - 0.002 * ny, 0.91]);
+    return { T: add3([nx, ny, 0], scale3(vUp, TRUE_L_MM)), dDown: scale3(vUp, -1) };
+  };
+  const writeTruthD = (t) => {
+    const period = 0.8, wordIdx = Math.floor(t / period), segU = (t % period) / period;
+    let z = 0.0;
+    if (segU >= 0.72 && segU <= 0.96) {
+      if (segU < 0.76) z = 2.0 * smoothstep((segU - 0.72) / 0.04);
+      else if (segU > 0.92) z = 2.0 * smoothstep((0.96 - segU) / 0.04);
+      else z = 2.0;
+    }
+    const shiftFrac = smoothstep((segU - 0.74) / 0.20);
+    const anchorX = -55 + 22.4 * (wordIdx + shiftFrac) + 11;
+    const nx = -55 + 28 * t + 7 * Math.sin(2 * Math.PI * 2.5 * t);
+    const ny = 9 * Math.sin(2 * Math.PI * 3.5 * t);
+    const vUp = normalize3([0.14 - (nx - anchorX) / (0.45 * TRUE_L_MM), 0.36 - ny / (0.45 * TRUE_L_MM), 0.90]);
+    const N = [nx, ny, z];
+    return { N, T: add3(N, scale3(vUp, TRUE_L_MM)), dDown: scale3(vUp, -1), penDown: z < 1.0 };
+  };
+
+  const waveD = captureDistDual(10, wavePoseD);
+  const pivD = captureDistDual(2.2, pivotPoseD);
+  const hD = captureDistDual(1.6, strokePoseD(-60, -10, 60, -10, 1.6));
+  const vD = captureDistDual(1.6, strokePoseD(-60, -35, -60, 45, 1.6));
+  const writeD = captureDistDual(4.0, writeTruthD);
+
+  const calD = new StereoCalibrator({ cam1: cam1D, cam2: cam2D, penLengthMm: TRUE_L_MM });
+  const extD = calD.solveExtrinsicsFromWave(waveD.s1, waveD.s2);
+  const psD = calD.solvePenLengthFromPivot(pivD.s1, pivD.s2, TRUE_L_MM);
+  calD.solvePaperPlaneFromL(hD.s1, hD.s2, vD.s1, vD.s2);
+  const modelD = calD.getCalibrationModel();
+  const reconD = new StereoReconstructor(modelD);
+  const serD = reconD.reconstructSeries(writeD.s1, writeD.s2);
+  let mxD = 0, myD = 0, nD = 0;
+  for (let i = 4; i < serD.length - 4; i++) {
+    const tr = writeTruthD((serD[i].t - TRUE_DT0_MS) / 1000);
+    mxD += serD[i].xMm - tr.N[0]; myD += serD[i].yMm - tr.N[1]; nD++;
+  }
+  mxD /= nD; myD /= nD;
+  let xySqD = 0, zSqD = 0, tpD = 0, fpD = 0, fnD = 0;
+  for (let i = 4; i < serD.length - 4; i++) {
+    const o = serD[i], tr = writeTruthD((o.t - TRUE_DT0_MS) / 1000);
+    xySqD += (o.xMm - mxD - tr.N[0]) ** 2 + (o.yMm - myD - tr.N[1]) ** 2;
+    zSqD += (o.zMm - tr.N[2]) ** 2;
+    const pUp = !o.penDown, tUp = !tr.penDown;
+    if (pUp && tUp) tpD++; else if (pUp && !tUp) fpD++; else if (!pUp && tUp) fnD++;
+  }
+  const distXyRms = Math.sqrt(xySqD / nD);
+  const distZRms = Math.sqrt(zSqD / nD);
+  const distF1 = (2 * tpD) / Math.max(1, 2 * tpD + fpD + fnD);
+  const distLenErr = Math.abs(psD.Lu * TRUE_BASELINE_MM - TRUE_L_MM) / TRUE_L_MM;
+  // Also verify epipolar prior accuracy (probes & distorted tangent line) on distorted cameras
+  let epiDistMaxLineErr = 0, epiDistMaxProbeErr = 0;
+  for (let i = 10; i < 40; i += 2) {
+    reconD.reconstructAt(writeD.s2[i].t, writeD.s1, writeD.s2);
+    const tTrue = (writeD.s2[i].t - TRUE_DT0_MS) / 1000;
+    const { T, dDown } = writeTruthD(tTrue);
+    const s1T = observePen(cam1D, eye1, Rw1, T, dDown, tTrue * 1000, { clickShiftPx: 0, posNoisePx: 0, angNoiseDeg: 0 });
+    const s2T = observePen(cam2D, eye2, Rw2, T, dDown, tTrue * 1000 + TRUE_DT0_MS, { clickShiftPx: TRUE_CLICK_SHIFT_2, posNoisePx: 0, angNoiseDeg: 0 });
+    const p2Full = reconD.getEpipolarPrior(2, s1T, 0.90, { needProbes: true });
+    const p1Fast = reconD.getEpipolarPrior(1, s2T, 0.90, { needProbes: false });
+    const dLine2 = Math.abs(p2Full.line[0] * s2T.x + p2Full.line[1] * s2T.y + p2Full.line[2]);
+    const dLine1 = Math.abs(p1Fast.line[0] * s1T.x + p1Fast.line[1] * s1T.y + p1Fast.line[2]);
+    const dPr2 = Math.min(...p2Full.probes.map((pr) => Math.hypot(pr.x - s2T.x, pr.y - s2T.y)));
+    epiDistMaxLineErr = Math.max(epiDistMaxLineErr, dLine1, dLine2);
+    epiDistMaxProbeErr = Math.max(epiDistMaxProbeErr, dPr2);
+  }
+  const roundTripIntrOk =
+    modelD.cam1.k1 === -0.15 && modelD.cam1.k2 === 0.025 && modelD.cam1.cx === 658 &&
+    modelD.cam2.k1 === -0.15 && modelD.cam2.k2 === 0.02 && modelD.cam2.cx === 622;
+  const gate13Pass =
+    roundTripIntrOk &&
+    extD.reprojPx < 1.2 &&
+    Math.abs(extD.dt0Ms - TRUE_DT0_MS) <= 2.0 &&
+    distLenErr <= 0.03 &&
+    distXyRms < 0.90 &&
+    distZRms < 0.40 &&
+    distF1 >= 0.95 &&
+    epiDistMaxLineErr < 3.0 &&
+    epiDistMaxProbeErr < 3.5;
+
+  // ── Gate 14: Slow online dt0Ms clock-drift tracker (+6 ms drift & 2 px bias rejection) ──
+  const buildTrueCalib = (c1, c2) => {
+    const Rtrue = mul3x3(Rw2, transpose3(Rw1));
+    const tMmTrue = mul3x3Vec(Rw2, sub3(eye1, eye2));
+    const baseMm = Math.hypot(tMmTrue[0], tMmTrue[1], tMmTrue[2]);
+    const tUnit = scale3(tMmTrue, 1 / baseMm);
+    const p0w = mul3x3Vec(Rw1, sub3([0, 0, 0], eye1));
+    const p0 = scale3(p0w, 1 / baseMm);
+    const ex = mul3x3Vec(Rw1, [1, 0, 0]);
+    const ey = mul3x3Vec(Rw1, [0, 1, 0]);
+    const np = mul3x3Vec(Rw1, [0, 0, 1]);
+    return {
+      cam1: { ...c1 },
+      cam2: { ...c2 },
+      penLengthMm: TRUE_L_MM,
+      R: Rtrue,
+      t: tUnit,
+      dt0Ms: TRUE_DT0_MS,
+      du2Px: -TRUE_CLICK_SHIFT_2,
+      tRead1Ms: 0,
+      tRead2Ms: 0,
+      Lu: TRUE_L_MM / baseMm,
+      scaleMm: baseMm,
+      p0,
+      ex,
+      ey,
+      np,
+      sigmaZMm: 0.25,
+      zThreshMm: 0.95,
+    };
+  };
+  const exactCalib = buildTrueCalib(cam1, cam2);
+  // Bounded desk writing trajectory (oscillates left/right & up/down across all 2 s windows)
+  const driftPose = (t) => {
+    const nx = 42 * Math.sin(2 * Math.PI * 0.52 * t) + 12 * Math.sin(2 * Math.PI * 1.85 * t);
+    const ny = 18 * Math.sin(2 * Math.PI * 1.15 * t) + 7 * Math.cos(2 * Math.PI * 2.4 * t);
+    const vUp = normalize3([0.14 - nx / (0.65 * TRUE_L_MM), 0.36 - ny / (0.65 * TRUE_L_MM), 0.91]);
+    return { T: add3([nx, ny, 0], scale3(vUp, TRUE_L_MM)), dDown: scale3(vUp, -1) };
+  };
+  const runLiveDriftSim = (durSec, extraDt0Ms, cam1BiasPx = 0) => {
+    const r = new StereoReconstructor(exactCalib);
+    const dt1 = 1000 / 30, dt2 = 1000 / 60;
+    let nextT1 = 0, nextT2 = 0;
+    const endMs = durSec * 1000;
+    while (nextT1 <= endMs || nextT2 <= endMs) {
+      const t1 = nextT1 <= endMs ? nextT1 : Infinity;
+      const t2 = nextT2 <= endMs ? nextT2 + TRUE_DT0_MS + extraDt0Ms : Infinity;
+      if (t1 <= t2) {
+        const { T, dDown } = driftPose(nextT1 / 1000);
+        const s = observePen(cam1, eye1, Rw1, T, dDown, nextT1, { clickShiftPx: 0, posNoisePx: 0.35, angNoiseDeg: 0.20 });
+        s.x += cam1BiasPx;
+        r.pushCam1(s);
+        nextT1 += dt1;
+      } else {
+        const { T, dDown } = driftPose(nextT2 / 1000);
+        const s = observePen(cam2, eye2, Rw2, T, dDown, nextT2 + TRUE_DT0_MS + extraDt0Ms, {
+          clickShiftPx: TRUE_CLICK_SHIFT_2,
+          posNoisePx: 0.35,
+          angNoiseDeg: 0.20,
+        });
+        r.pushCam2(s);
+        r.reconstructLatest();
+        nextT2 += dt2;
+      }
+    }
+    return r;
+  };
+
+  const reconPlus6 = runLiveDriftSim(96, 6.0, 0);
+  const driftPlus6 = reconPlus6.getClockDriftMs();
+  const effDtPlus6 = reconPlus6.dt0Ms;
+  reconPlus6.reset();
+  const driftAfterReset = reconPlus6.getClockDriftMs();
+
+  const reconBias2px = runLiveDriftSim(32, 0.0, 2.0);
+  const driftBias2px = reconBias2px.getClockDriftMs();
+
+  const gate14Pass =
+    driftPlus6 >= 4.5 &&
+    driftPlus6 <= 7.0 &&
+    Math.abs(effDtPlus6 - (TRUE_DT0_MS + driftPlus6)) < 1e-9 &&
+    driftAfterReset === 0 &&
+    Math.abs(driftBias2px) < 0.35;
+
+  // ── Gate 15: 1-Frame Static-Background Bump Detector + 3-DOF svd3x3 Rotation Recovery ──
+  const bgW = 320, bgH = 180;
+  const scaleCam = (cam, sw, sh) => ({
+    ...cam,
+    w: sw,
+    h: sh,
+    f: cam.f * (sw / cam.w),
+    cx: cam.cx * (sw / cam.w),
+    cy: cam.cy * (sh / cam.h),
+  });
+  // Smooth continuous textured 3D room environment on the unit sphere (multi-frequency corners & bookshelves)
+  const roomLuma = (r) => {
+    const u = Math.atan2(r[0], r[2]);
+    const v = Math.asin(Math.max(-1, Math.min(1, r[1])));
+    const tex =
+      128 +
+      42 * Math.sin(24 * u) * Math.cos(26 * v) +
+      30 * Math.cos(41 * u + 17 * v) +
+      24 * Math.sin(13 * u - 39 * v) +
+      18 * Math.sin(59 * u) * Math.sin(53 * v);
+    return Math.max(8, Math.min(247, tex));
+  };
+  const renderBgFrame = (camFull, dR, { headShiftX = 0, headShiftY = 0, noiseStd = 0 } = {}) => {
+    const camS = scaleCam(camFull, bgW, bgH);
+    const dRt = transpose3(dR);
+    const out = new Uint8Array(bgW * bgH);
+    const headCx = bgW * 0.5 + headShiftX;
+    const headCy = bgH * 0.50 + headShiftY;
+    for (let y = 0; y < bgH; y++) {
+      for (let x = 0; x < bgW; x++) {
+        // Simulated moving writer head/shoulders in center column
+        const hx = (x - headCx) / (bgW * 0.14);
+        const hy = (y - headCy) / (bgH * 0.24);
+        let lum;
+        if (hx * hx + hy * hy < 1.0) {
+          lum = 45 + 15 * Math.sin(0.35 * (x - headCx)) * Math.cos(0.35 * (y - headCy));
+        } else {
+          const rNew = pixelToRay(camS, x, y);
+          const rOld = mul3x3Vec(dRt, rNew);
+          lum = roomLuma(rOld);
+        }
+        if (noiseStd > 0) lum += randN(noiseStd);
+        out[y * bgW + x] = Math.max(0, Math.min(255, Math.round(lum)));
+      }
+    }
+    return out;
+  };
+  const rotErrDeg = (Rtrue, Rest) => {
+    const d = mul3x3(transpose3(Rtrue), Rest);
+    const tr = d[0][0] + d[1][1] + d[2][2];
+    return Math.acos(Math.max(-1, Math.min(1, 0.5 * (tr - 1)))) / DEG;
+  };
+  const eval3DBumpError = (calFixed, Rw1Cur, Rw2Cur) => {
+    let maxMissMm = 0, sqNib = 0, cnt = 0;
+    for (let i = 0; i < 20; i++) {
+      const t = i * 0.15;
+      const { T, dDown } = driftPose(t);
+      const Ntrue = add3(T, scale3(dDown, TRUE_L_MM));
+      const p1 = observePen(calFixed.cam1, eye1, Rw1Cur, T, dDown, 0, { clickShiftPx: 0, posNoisePx: 0, angNoiseDeg: 0 });
+      const p2 = observePen(calFixed.cam2, eye2, Rw2Cur, T, dDown, 0, { clickShiftPx: TRUE_CLICK_SHIFT_2, posNoisePx: 0, angNoiseDeg: 0 });
+      const tri = triangulateCapRays(calFixed.cam1, calFixed.cam2, calFixed.R, calFixed.t, p1.x, p1.y, p2.x, p2.y, calFixed.du2Px, p2.ux, p2.uy);
+      const bar = intersectBarrelPlanes(calFixed.cam1, calFixed.cam2, calFixed.R, p1.x, p1.y, p1.ux, p1.uy, p2.x, p2.y, p2.ux, p2.uy, calFixed.du2Px);
+      if (!tri.valid || !bar) return { maxMissMm: Infinity, nibRmsMm: Infinity };
+      maxMissMm = Math.max(maxMissMm, tri.dMiss * calFixed.scaleMm);
+      const N1 = add3(tri.T, scale3(bar.d, calFixed.Lu));
+      const rel = sub3(N1, calFixed.p0);
+      const xMm = dot3(rel, calFixed.ex) * calFixed.scaleMm;
+      const yMm = dot3(rel, calFixed.ey) * calFixed.scaleMm;
+      const zMm = dot3(rel, calFixed.np) * calFixed.scaleMm;
+      sqNib += (xMm - Ntrue[0]) ** 2 + (yMm - Ntrue[1]) ** 2 + (zMm - Ntrue[2]) ** 2;
+      cnt++;
+    }
+    return { maxMissMm, nibRmsMm: Math.sqrt(sqNib / Math.max(1, cnt)) };
+  };
+
+  // Exact algebraic identity check (< 1e-9 mm) for BOTH Cam 2 and Cam 1 rotations
+  const dR2True = rodrigues(scale3(normalize3([0.75, -0.55, 0.36]), 2.5 * DEG));
+  const dR1True = rodrigues(scale3(normalize3([0.92, 0.25, -0.30]), 2.5 * DEG));
+  const alg2 = eval3DBumpError(applyCameraBumpRotation(exactCalib, 2, dR2True), Rw1, mul3x3(dR2True, Rw2));
+  const alg1 = eval3DBumpError(applyCameraBumpRotation(exactCalib, 1, dR1True), mul3x3(dR1True, Rw1), Rw2);
+  const algMaxErr = Math.max(alg2.maxMissMm, alg2.nibRmsMm, alg1.maxMissMm, alg1.nibRmsMm);
+
+  const I3 = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
+  const horizonBg = Math.floor(bgH * 0.72);
+  // Cam 2 simulated 2.5° bump + moving head
+  const bg2Ref = renderBgFrame(cam2, I3);
+  const ref2 = captureBackgroundPatches(bg2Ref, bgW, bgH, { horizonY: horizonBg, marginFrac: 0.28, maxPatches: 24, patchR: 6 });
+  const bg2Bump = renderBgFrame(cam2, dR2True, { headShiftX: 18, headShiftY: -6 });
+  const m2 = matchBackgroundPatches(ref2, bg2Bump, bgW, bgH, { searchR: 20, minZncc: 0.72, fullW: cam2.w, fullH: cam2.h });
+  const sol2 = m2.ok ? solveRotationFromMatches(cam2, m2.pairs) : null;
+  const angErr2 = sol2 ? rotErrDeg(dR2True, sol2.dR) : Infinity;
+  const rec2 = sol2 ? eval3DBumpError(applyCameraBumpRotation(exactCalib, 2, sol2.dR), Rw1, mul3x3(dR2True, Rw2)) : { maxMissMm: Infinity, nibRmsMm: Infinity };
+
+  // Cam 1 simulated 2.5° laptop lid tilt + moving head
+  const bg1Ref = renderBgFrame(cam1, I3);
+  const ref1 = captureBackgroundPatches(bg1Ref, bgW, bgH, { horizonY: horizonBg, marginFrac: 0.28, maxPatches: 24, patchR: 6 });
+  const bg1Bump = renderBgFrame(cam1, dR1True, { headShiftX: -16, headShiftY: 5 });
+  const m1 = matchBackgroundPatches(ref1, bg1Bump, bgW, bgH, { searchR: 20, minZncc: 0.72, fullW: cam1.w, fullH: cam1.h });
+  const sol1 = m1.ok ? solveRotationFromMatches(cam1, m1.pairs) : null;
+  const angErr1 = sol1 ? rotErrDeg(dR1True, sol1.dR) : Infinity;
+  const rec1 = sol1 ? eval3DBumpError(applyCameraBumpRotation(exactCalib, 1, sol1.dR), mul3x3(dR1True, Rw1), Rw2) : { maxMissMm: Infinity, nibRmsMm: Infinity };
+
+  // Static background (< 0.3 px shift) with moving head + noise -> "tracker slide, not bump"
+  const bg1Slide = renderBgFrame(cam1, I3, { headShiftX: 22, headShiftY: 8, noiseStd: 1.0 });
+  const mSlide = matchBackgroundPatches(ref1, bg1Slide, bgW, bgH, { searchR: 20, minZncc: 0.72, fullW: cam1.w, fullH: cam1.h });
+  const slideClassifiedOk = mSlide.ok && mSlide.medianShiftPx < 0.3;
+
+  const gate15Pass =
+    algMaxErr < 1e-9 &&
+    m2.ok && angErr2 < 0.10 && rec2.nibRmsMm < 0.30 && rec2.maxMissMm < 0.30 &&
+    m1.ok && angErr1 < 0.10 && rec1.nibRmsMm < 0.30 && rec1.maxMissMm < 0.30 &&
+    slideClassifiedOk;
+
+  const extraChecks = [
+    {
+      name: 'radial distortion round-trip <1e-10',
+      val: `normErr=${maxNormRoundTripErr.toExponential(2)} undistPx=${maxUndistPxErr.toExponential(2)} obsCap=${obsCapErrPx.toExponential(2)} scaleOk=${intrScaleOk}`,
+      pass: gate12Pass,
+    },
+    {
+      name: 'distorted stereo calib+IEKF k1=-0.15',
+      val: `reproj=${extD.reprojPx.toFixed(2)}px XY=${distXyRms.toFixed(3)}mm Z=${distZRms.toFixed(3)}mm F1=${(distF1 * 100).toFixed(1)}% epiMax=${Math.max(epiDistMaxLineErr, epiDistMaxProbeErr).toFixed(2)}px`,
+      pass: gate13Pass,
+    },
+    {
+      name: 'online dt0Ms drift (+6ms & 2px bias)',
+      val: `drift(+6ms)=${driftPlus6 >= 0 ? '+' : ''}${driftPlus6.toFixed(2)}ms | bias(2px)=${driftBias2px >= 0 ? '+' : ''}${driftBias2px.toFixed(3)}ms | reset=${driftAfterReset}`,
+      pass: gate14Pass,
+    },
+    {
+      name: '2.5° Cam2+Cam1 bump & slide check',
+      val: `alg=${algMaxErr.toExponential(1)}mm | C2=${angErr2.toFixed(3)}°/${rec2.nibRmsMm.toFixed(3)}mm (${m2.inliers} inl) | C1=${angErr1.toFixed(3)}°/${rec1.nibRmsMm.toFixed(3)}mm (${m1.inliers} inl) | slide=${mSlide.medianShiftPx.toFixed(3)}px`,
+      pass: gate15Pass,
+    },
+  ];
+
+  if (!quiet) {
+    console.log('\n=== Optics, Distortion, Clock-Drift & Bump-Recovery Gates (12–15) ===');
+    for (const c of extraChecks) {
+      console.log(`  [${c.pass ? 'PASS' : 'FAIL'}] ${c.name.padEnd(36)} -> ${c.val}`);
+    }
+  }
+  return { allPass: extraChecks.every((c) => c.pass), checks: extraChecks };
+}
+
 let passedSeeds = 0;
 for (const s of SEEDS_TO_RUN) {
   const res = runSuiteForSeed(s, multiSeedMode);
@@ -618,10 +1037,12 @@ for (const s of SEEDS_TO_RUN) {
   }
 }
 
+const extraRes = runOpticsDriftBumpSuite(false);
+
 if (multiSeedMode) {
   console.log(`\nMULTI-SEED RESULT: ${passedSeeds} / ${SEEDS_TO_RUN.length} seeds passed ALL 11 gates!`);
-  if (passedSeeds < SEEDS_TO_RUN.length) process.exit(1);
+  if (passedSeeds < SEEDS_TO_RUN.length || !extraRes.allPass) process.exit(1);
 } else {
-  if (passedSeeds === 0) process.exit(1);
-  console.log('ALL 11 STEREO 3D GATES PASSED!');
+  if (passedSeeds === 0 || !extraRes.allPass) process.exit(1);
+  console.log('ALL 15 STEREO 3D GATES PASSED!');
 }
