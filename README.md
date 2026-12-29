@@ -1,8 +1,8 @@
 # PenTop
 
-[![PenTop's two-camera 3D mode. Two camera pictures follow the top of a pen, with everything below a red line blacked out. The sentence appears on the passage sheet as it is written, and the local model reads it as "we should meet at the coffee shop".](docs/images/pentop-demo.webp)](docs/images/pentop-demo.mp4)
+![PenTop's two-camera 3D mode. Two camera pictures follow the top of a pen, with everything below a red line blacked out. The sentence appears on the passage sheet as it is written, and the local model reads it as "we should meet at the coffee shop".](docs/images/pentop-demo.webp)
 
-*Two-camera 3D mode, read by the local model. The pen and both cameras are **simulated**. In a separate run of six sentences, two were read perfectly and the other four had one to three wrong characters. [Watch the full-quality video](docs/images/pentop-demo.mp4).*
+*Two-camera 3D mode, read by the local model. The pen and both cameras are **simulated**. In a separate run of six sentences, two were read perfectly and the other four had one to three wrong characters. [Download the sharper MP4](https://github.com/JoeyGarascia1/pen-top/raw/main/docs/images/pentop-demo.mp4) (4.9 MB).*
 
 PenTop reads handwriting without looking at the page. A webcam watches only the top of an ordinary pen, and PenTop reconstructs what was written from how the pen top moves.
 
