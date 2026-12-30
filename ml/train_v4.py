@@ -78,15 +78,26 @@ def lr_at(p, warm, final):
 
 
 def time_mask(x, lengths, share, span):
-    """Blank random spans (input frames). Used to make the two copies of a line differ for --cr (or with --always-mask)."""
+    """Blank random spans (input frames) proportional to each sample's actual length L (not padded width T).
+    Used to make the two copies of a line differ for --cr (or with --always-mask)."""
     if share <= 0.0 or span <= 0:
         return x
     B, T, _ = x.shape
-    n = max(1, int(T * share / span))
-    start = (torch.rand(B, n) * lengths[:, None].cpu()).long()
-    t = torch.arange(T)[None, None]
-    hide = ((t >= start[..., None]) & (t < start[..., None] + span)).any(1)
-    return x * (~hide).to(x.dtype)[..., None].to(x.device)
+    lens = lengths.detach().cpu().clamp(min=0)
+    nb = torch.where(
+        lens > 0,
+        torch.clamp((lens.float() * share / span).round().long(), min=1),
+        torch.zeros_like(lens),
+    )
+    max_n = int(nb.max().item())
+    if max_n <= 0:
+        return x
+    max_start = torch.clamp(lens - span + 1, min=1)
+    start = (torch.rand(B, max_n) * max_start[:, None]).long()
+    active = torch.arange(max_n)[None, :] < nb[:, None]
+    t = torch.arange(T)[None, None, :]
+    hide = (active[:, :, None] & (t >= start[:, :, None]) & (t < start[:, :, None] + span)).any(1)
+    return x * (~hide).to(x.device).to(x.dtype)[..., None]
 
 
 def stereo_cam_occlude(x, lengths, p=0.5):

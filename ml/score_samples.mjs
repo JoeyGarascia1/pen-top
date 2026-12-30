@@ -37,7 +37,15 @@ globalThis.fetch = async (u) => {
   const f = String(u).startsWith('file:') ? new URL(u).pathname : path.join(APP, String(u));
   if (!fs.existsSync(f)) return new Response('', { status: 404 });
   let b = fs.readFileSync(f);
-  if (f.endsWith('-meta.json')) { const m = JSON.parse(b); m.decoder = { ...(m.decoder || {}), ...over[/stereo/.test(f) ? 'stereo' : 'mono'] }; b = Buffer.from(JSON.stringify(m)); }
+  if (f.endsWith('-meta.json')) {
+    const m = JSON.parse(b);
+    const isStereo = /stereo/.test(f);
+    m.decoder = { ...(m.decoder || {}), ...over[isStereo ? 'stereo' : 'mono'] };
+    if (isStereo && m.both && typeof m.both === 'object' && Object.keys(over.stereo).length) {
+      m.both = { ...m.both, ...over.stereo };
+    }
+    b = Buffer.from(JSON.stringify(m));
+  }
   return new Response(b, { status: 200 });
 };
 const readings = (globalThis.__penTopReadings = []);
@@ -47,7 +55,7 @@ const src = fs.readFileSync(APP + '/js/neural-worker.js', 'utf8')
   .replace(/'\/vendor\/ort\/'/, `'${url('vendor/ort/')}/'`)
   .replace('return { lpData: lpSlice, T: validT, C };', 'globalThis.__penTopReadings.push({ T: validT, steps: featObj.tensorSteps, lp: lpSlice }); return { lpData: lpSlice, T: validT, C };');
 if (!src.includes('__penTopReadings')) throw new Error('js/neural-worker.js changed: update the hook in this script');
-const srcWithHook = src + '\nglobalThis.__penTopCombine = (list, o) => combineReadings(list, languageModel, { ...(meta?.both || {}), ...o });\n';
+const srcWithHook = src + '\nglobalThis.__penTopCombine = (list, o, perOpts = null) => combineReadings(list, languageModel, { ...(meta?.both || {}), ...o }, perOpts);\n';
 const om = await import(url('vendor/ort/ort.wasm.min.mjs'));
 const wasmDir = APP + '/vendor/ort/';
 (om.default || om).env.wasm.wasmBinary = fs.readFileSync(wasmDir + fs.readdirSync(wasmDir).find((f) => f.endsWith('.wasm')));

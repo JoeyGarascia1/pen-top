@@ -389,18 +389,22 @@ def _smooth(a: np.ndarray, k: int = 3) -> np.ndarray:
 
 
 def segment_row_with_reader(obj: dict, chars: list, x, y, z, t):
-    """[(start, end)] of every letter: the reader finds the letters, the cut goes to the rightward jump between two of them."""
+    """[(start, end)] of every letter: the reader finds the letters and inter-letter spaces,
+    then cuts only the lifted/rightward inter-letter transit anchored near each space midpoint."""
     reader = _reader()
     if reader is None:
         return None
     net, extract, encode = reader
     pts = [p for ln in (obj.get("lines") or []) for p in ln if not p.get("gap") and np.isfinite(p.get("xMm", np.nan))]
     val = lambda key, d: np.asarray([float(p[key]) if p.get(key) is not None else d for p in pts], dtype=np.float64)
+    zv = np.asarray([1.0 if p.get("zValid", True) else 0.0 for p in pts], dtype=np.float64)
+    z_thresh_raw = float((obj.get("stereoCalib") or {}).get("zThreshMm", 1.0))
+    z_thresh = max(0.95, z_thresh_raw)
     text = " ".join(chars)
     feats, cum, grid = extract(
         np.stack([x, y], axis=1), z, t, d_page=np.stack([val("dxPage", 0.0), val("dyPage", 0.0), val("dzPage", -1.0)], axis=1),
-        miss_mm=val("missMm", 0.5), z_valid=np.asarray([1.0 if p.get("zValid", True) else 0.0 for p in pts]),
-        z_thresh_mm=float((obj.get("stereoCalib") or {}).get("zThreshMm", 1.0)), max_steps=640, return_clock=True)
+        miss_mm=val("missMm", 0.5), z_valid=zv,
+        z_thresh_mm=z_thresh_raw, max_steps=640, return_clock=True)
     if feats is None:
         return None
     lp = net.run(["log_probs"], {"features": feats[None].astype(np.float32)})[0][0, : (len(feats) + 1) // 2]
@@ -410,31 +414,89 @@ def segment_row_with_reader(obj: dict, chars: list, x, y, z, t):
     n = len(x)
     at = [int(np.clip(np.searchsorted(cum, grid[int(np.clip(2 * m, 0, len(grid) - 1))]), 0, n - 1)) for m in mids]
     k = len(chars)
-    centre = at[::2]                                            # every second character is a space
+    centre = at[::2]                                            # even indices: letter centres
+    space_mid = at[1::2]                                        # odd indices: aligned inter-letter SPACE midpoints
+    if len(centre) != k or len(space_mid) != k - 1:
+        return None
     xs, zs = _smooth(x), _smooth(z)
     char_w = max(1e-3, float(np.percentile(xs, 98) - np.percentile(xs, 2)) / k)
     dt = np.maximum(1e-3, np.diff(t))
-    gain = np.diff(xs) / char_w - 2.0 * dt + 0.6 * dt * np.clip(zs[1:] - 1.0, -1.0, 2.0)
+    dx_norm = np.diff(xs) / char_w
+    if len(zv) != n:
+        zv = np.ones(n, dtype=np.float64)
+    zv_step = zv[1:] > 0.5
+    z_next = zs[1:]
+    # Strong pen-down penalty whenever z < z_thresh so Kadane cannot chomp pen-down rightward arches
+    # (m, n, h) or crossbars (t, e, z, 2, 7), while cleanly stripping lifted inter-letter transits.
+    down_depth = np.clip((z_thresh - z_next) / max(0.5, z_thresh), 0.0, 1.5)
+    pen_down_pen = np.where(
+        zv_step & (z_next < z_thresh),
+        8.0 * dt * (0.4 + 0.6 * down_depth) + 0.90 * np.maximum(0.0, dx_norm) * (0.35 + 0.65 * down_depth),
+        0.0,
+    )
+    lift_bonus = np.where(
+        zv_step & (z_next >= z_thresh),
+        1.2 * dt * np.clip(z_next - z_thresh, 0.0, 2.5),
+        0.6 * dt * np.clip(z_next - z_thresh, -1.0, 2.0),
+    )
+    gain = dx_norm - 2.0 * dt + lift_bonus - pen_down_pen
     n_gain = len(gain)
     if any(c >= n_gain for c in centre[:-1]):
         return None
     cuts = []
-    for i in range(k - 1):                                      # stretch with the most rightward travel between two letter centres
+    for i in range(k - 1):                                      # lifted/rightward inter-letter transit anchored near space_mid[i]
         a = centre[i]
         b = min(n_gain, max(centre[i] + 3, centre[i + 1]))
-        best, run, s = (-1e9, a, b), 0.0, a
-        for j in range(a, b):
-            if run <= 0:
+        sm = int(np.clip(space_mid[i], a, max(a, b - 1)))
+        gap_len = max(4, b - a)
+        half_w = max(6, int(0.45 * gap_len))
+        wa = max(a, sm - half_w)
+        wb = min(b, sm + half_w + 1)
+        if wb <= wa:
+            wa, wb = a, b
+        dist_scale = max(4.0, 0.35 * gap_len)
+        best = (-1e9, sm, min(n_gain, sm + 1))
+        run, s = 0.0, wa
+        for j in range(wa, wb):
+            g_j = float(gain[j]) - 0.04 * (abs(j - sm) / dist_scale)
+            if run <= 0.0:
                 run, s = 0.0, j
-            run += gain[j]
+            run += g_j
             if run > best[0]:
                 best = (run, s, j + 1)
-        cuts.append(best[1:])
+        if best[0] <= 0.0:
+            best_j = max(range(wa, wb), key=lambda j: float(dx_norm[j]) - 0.04 * (abs(j - sm) / dist_scale))
+            cuts.append((best_j, min(n_gain, best_j + 1)))
+        else:
+            cuts.append(best[1:])
+
+    med_step = int(np.median(np.diff(centre))) if k >= 3 else max(4, centre[1] - centre[0])
     spans = []
     for i in range(k):
-        a = cuts[i - 1][1] if i else max(0, centre[0] - (centre[1] - centre[0]) // 2)
-        b = cuts[i][0] + 1 if i < k - 1 else min(n, centre[-1] + (centre[-1] - centre[-2]) // 2 + 1)
+        if i == 0:
+            pad0 = max(centre[1] - centre[0], med_step) * 3 // 4
+            a = max(0, centre[0] - pad0)
+        else:
+            a = cuts[i - 1][1]
+        if i < k - 1:
+            b = cuts[i][0] + 1
+        else:
+            pad1 = max(centre[-1] - centre[-2], med_step) * 3 // 4
+            b = min(n, centre[-1] + pad1 + 1)
         a = min(a, max(0, n - 4))
+        b = max(a + 4, min(n, b))
+
+        # Trim pre-row hover (i == 0) and post-row Save-reach trails (i == k - 1) where z >= z_thresh
+        # when z_valid is available and leaving >= 4 frames.
+        if i == 0 or i == k - 1:
+            has_down = int(((zv[a:b] > 0.5) & (zs[a:b] < z_thresh)).sum()) >= 4
+            if has_down:
+                if i == 0:
+                    while a < b - 4 and zv[a] > 0.5 and zs[a] >= z_thresh:
+                        a += 1
+                if i == k - 1:
+                    while b > a + 4 and zv[b - 1] > 0.5 and zs[b - 1] >= z_thresh:
+                        b -= 1
         spans.append((a, max(a + 4, min(n, b))))
     return spans, {"method": "reader", "n_runs": k, "med_lift_mm": float("nan")}
 

@@ -81,9 +81,9 @@ function solveLinearSystem(A, b) {
  * Zero-phase bidirectional Gaussian smoothing over a 1D array of sample values
  * respecting stroke/dropout gaps (never smears across missing tracking gaps!).
  */
-function zeroPhaseSmoothSeries(samples, getter, sigmaSamples = 0.55) {
+function zeroPhaseSmoothSeries(samples, getter, sigmaSamples = 0.55, outBuf = null) {
   const n = samples.length;
-  const out = new Float64Array(n);
+  const out = outBuf && outBuf.length >= n ? outBuf : new Float64Array(n);
   if (n === 0) return out;
   const radius = Math.max(1, Math.min(4, Math.ceil(sigmaSamples * 2.5)));
   const kernel = [];
@@ -315,10 +315,24 @@ export class PassageKinematicsRecorder {
     this.lastDownProjX = null;
     this.pendingReturn = false;
 
-    // Optional guided-calibration capture buffer + per-line processed point memoization
+    // Optional guided-calibration capture buffer + per-line processed point/metrics memoization
     this.calibCaptureBuffer = null;
     this._configVersion = 0;
     this._lineCache = new WeakMap();
+    this._livePreviewCache = {
+      key: '',
+      line: null,
+      ptsPool: [],
+      pts: [],
+      metrics: null,
+      interpUx: new Float64Array(0),
+      interpUy: new Float64Array(0),
+      sTx: new Float64Array(0),
+      sTy: new Float64Array(0),
+      sUx: new Float64Array(0),
+      sUy: new Float64Array(0),
+      ys: [],
+    };
   }
 
   invalidateCache() {
@@ -360,28 +374,43 @@ export class PassageKinematicsRecorder {
     const wasRecording = this.recording;
     this.recording = false;
     const optDt0 = typeof opts === 'number' ? opts : opts?.dt0Ms;
-    // Post-recording offline line splitting from return sweeps (works in continuous, hmm, AND stereo!).
-    if (this.config.autoLineWrap && this.lines.length === 1 && this.config.penUpMode !== 'auto-lift') {
-      const line0 = this.lines[0];
-      const isStereo = line0.mode === 'stereo';
-      const samples = line0.samples;
-      const valid = [];
-      const origIdx = [];
-      for (let i = 0; i < samples.length; i++) {
-        if (!samples[i].gap) {
-          valid.push(samples[i]);
-          origIdx.push(i);
+    // Post-recording offline line splitting from return sweeps across EVERY line (works in continuous, hmm, AND stereo!).
+    if (this.config.autoLineWrap && this.config.penUpMode !== 'auto-lift') {
+      const nextLines = [];
+      let anySplit = false;
+      for (const line0 of this.lines) {
+        const isStereo = line0.mode === 'stereo';
+        const samples = line0.samples;
+        if (samples.length < 24) {
+          nextLines.push(line0);
+          continue;
         }
-      }
-      if (valid.length >= 24) {
-        // Stereo metric xMm is already oriented Left -> Right (never mirrored!)
-        const ranges = splitWrittenLines(valid, { mirrorX: isStereo ? false : this.config.mirrorX });
+        const valid = [];
+        const origIdx = [];
+        for (let i = 0; i < samples.length; i++) {
+          const s = samples[i];
+          if (!s.gap) {
+            if (isStereo) {
+              valid.push(s);
+            } else {
+              const mapped = this.mapSampleToPage(s.tx, s.ty, s.ux, s.uy, 'projected', s.aspect || 0.75);
+              valid.push({ tx: mapped.x, ty: mapped.y, t: s.t });
+            }
+            origIdx.push(i);
+          }
+        }
+        if (valid.length < 24) {
+          nextLines.push(line0);
+          continue;
+        }
+        // Both stereo metric xMm/180 and mapSampleToPage(..., 'projected') are already oriented Left -> Right!
+        const ranges = splitWrittenLines(valid, { mirrorX: false });
         if (ranges.length > 1) {
           const splitLines = [];
           for (let r = 0; r < ranges.length; r++) {
             const [s0, s1] = ranges[r];
             if (s1 <= s0) continue;
-            const nl = createLine(splitLines.length + 1, line0.mode);
+            const nl = createLine(nextLines.length + splitLines.length + 1, line0.mode);
             nl.samples = samples.slice(origIdx[s0], origIdx[s1 - 1] + 1);
             for (const s of nl.samples) {
               if (!s.gap && s.rawPenDown) {
@@ -414,10 +443,17 @@ export class PassageKinematicsRecorder {
             splitLines.push(nl);
           }
           if (splitLines.length > 1) {
-            this.lines = splitLines;
-            this._configVersion++;
+            anySplit = true;
+            nextLines.push(...splitLines);
+            continue;
           }
         }
+        nextLines.push(line0);
+      }
+      if (anySplit) {
+        for (let i = 0; i < nextLines.length; i++) nextLines[i].number = i + 1;
+        this.lines = nextLines;
+        this._configVersion++;
       }
     }
     if (wasRecording) {
@@ -792,52 +828,136 @@ export class PassageKinematicsRecorder {
     }
   }
 
+  _computeLineMetrics(pts, ysBuf = null) {
+    let downCount = 0;
+    for (let i = 0; i < pts.length; i++) {
+      if (!pts[i].gap && pts[i].penDown) downCount++;
+    }
+    const useDown = downCount >= 2;
+    let minX = Infinity, maxX = -Infinity;
+    const ys = ysBuf || [];
+    ys.length = 0;
+    for (let i = 0; i < pts.length; i++) {
+      const p = pts[i];
+      if (p.gap) continue;
+      if (useDown && !p.penDown) continue;
+      if (p.x < minX) minX = p.x;
+      if (p.x > maxX) maxX = p.x;
+      ys.push(p.y);
+    }
+    ys.sort((a, b) => a - b);
+    const pMinY = ys.length >= 12 ? percentile(ys, 0.06) : ys[0] ?? 0;
+    const pMaxY = ys.length >= 12 ? percentile(ys, 0.94) : ys[ys.length - 1] ?? 0.05;
+    const fMinX = Number.isFinite(minX) ? minX : 0;
+    const fMaxX = Number.isFinite(maxX) ? maxX : 0.1;
+    return {
+      minX: fMinX,
+      maxX: fMaxX,
+      minY: pMinY,
+      maxY: pMaxY,
+      spanX: Math.max(0.03, fMaxX - fMinX),
+      spanY: Math.max(0.012, pMaxY - pMinY),
+    };
+  }
+
   /**
    * Build zero-phase smoothed, projected (and optional HMM pen-up classified)
-   * page points for a single line!
+   * page points + cached layout metrics for a single line!
    */
-  getProcessedLinePoints(line, source = 'projected', { forNeural = false, ignoreCalibration = false, forExport = false } = {}) {
+  _getProcessedLineEntry(line, source = 'projected', { forNeural = false, ignoreCalibration = false, forExport = false, needMetrics = false } = {}) {
     const samples = line.samples;
-    if (samples.length === 0) return [];
+    if (samples.length === 0) return { pts: [], metrics: null };
 
     // Defer heavy 51-tap adaptive rebuild & Viterbi HMM on the actively recording line for snappy 15fps sheet redraws
     const deferHeavy = this.recording && !forNeural && !forExport && line === this.currentLine;
 
-    // Per-line memoization avoids repeating O(N) Gaussian smoothing + Viterbi HMM on finished lines!
+    // Per-line memoization avoids repeating O(N) Gaussian smoothing + Viterbi HMM + metrics on finished lines!
     // Includes leverLengthPx & ignoreCalibration so lever sweeps / v4 neural reads never hit stale cache!
     const cacheKey = `${line.mode || 'mono'}|${source}|${forNeural ? 'n' : 'v'}|${ignoreCalibration ? 'nc' : 'c'}|${deferHeavy ? 'f' : 'p'}|${samples.length}|${this.config.leverLengthPx}|${this._configVersion}`;
-    const cached = this._lineCache.get(line);
-    if (cached && cached.key === cacheKey) return cached.pts;
+    if (deferHeavy) {
+      const lp = this._livePreviewCache;
+      if (lp.line === line && lp.key === cacheKey) {
+        if (needMetrics && !lp.metrics) lp.metrics = this._computeLineMetrics(lp.pts, lp.ys);
+        return { pts: lp.pts, metrics: lp.metrics };
+      }
+    } else {
+      const cached = this._lineCache.get(line);
+      if (cached && cached.key === cacheKey) {
+        if (needMetrics && !cached.metrics) cached.metrics = this._computeLineMetrics(cached.pts);
+        return cached;
+      }
+    }
+
+    const lp = deferHeavy ? this._livePreviewCache : null;
+    const allocLiveSlot = (idx) => {
+      const pool = lp.ptsPool;
+      while (pool.length <= idx) {
+        pool.push({
+          x: 0, y: 0, xMm: undefined, yMm: undefined, zMm: 0, zValid: false, missMm: 0.5,
+          dxPage: NaN, dyPage: NaN, dzPage: NaN, ux: 0, uy: 1, penDown: false, gap: false, t: 0, liftPx: 0,
+        });
+      }
+      return pool[idx];
+    };
 
     // ── Stereo 3D Metric Bypass: coordinates are already metric nib (xMm, yMm, zMm) on paper plane! ──
     if (line.mode === 'stereo') {
-      const pts = [];
+      const pts = deferHeavy ? lp.pts : [];
+      let outLen = 0;
       for (let i = 0; i < samples.length; i++) {
         const s = samples[i];
         if (s.gap) {
-          pts.push({ x: 0, y: 0, penDown: false, gap: true, t: s.t });
+          if (deferHeavy) {
+            const p = allocLiveSlot(outLen);
+            p.x = 0; p.y = 0; p.penDown = false; p.gap = true; p.t = s.t;
+            pts[outLen++] = p;
+          } else {
+            pts.push({ x: 0, y: 0, penDown: false, gap: true, t: s.t });
+          }
           continue;
         }
         if (!Number.isFinite(s.xMm) || !Number.isFinite(s.yMm)) continue;
-        pts.push({
-          x: s.xMm / 180,
-          y: s.yMm / 180,
-          xMm: s.xMm,
-          yMm: s.yMm,
-          zMm: Number.isFinite(s.zMm) ? s.zMm : 0,
-          zValid: Boolean(s.zValid),
-          missMm: Number.isFinite(s.missMm) ? s.missMm : 0.5,
-          dxPage: s.dxPage,
-          dyPage: s.dyPage,
-          dzPage: s.dzPage,
-          ux: NaN,
-          uy: NaN,
-          penDown: Boolean(s.rawPenDown),
-          gap: false,
-          t: s.t,
-          liftPx: 0,
-        });
+        if (deferHeavy) {
+          const p = allocLiveSlot(outLen);
+          p.x = s.xMm / 180;
+          p.y = s.yMm / 180;
+          p.xMm = s.xMm;
+          p.yMm = s.yMm;
+          p.zMm = Number.isFinite(s.zMm) ? s.zMm : 0;
+          p.zValid = Boolean(s.zValid);
+          p.missMm = Number.isFinite(s.missMm) ? s.missMm : 0.5;
+          p.dxPage = s.dxPage;
+          p.dyPage = s.dyPage;
+          p.dzPage = s.dzPage;
+          p.ux = NaN;
+          p.uy = NaN;
+          p.penDown = Boolean(s.rawPenDown);
+          p.gap = false;
+          p.t = s.t;
+          p.liftPx = 0;
+          pts[outLen++] = p;
+        } else {
+          pts.push({
+            x: s.xMm / 180,
+            y: s.yMm / 180,
+            xMm: s.xMm,
+            yMm: s.yMm,
+            zMm: Number.isFinite(s.zMm) ? s.zMm : 0,
+            zValid: Boolean(s.zValid),
+            missMm: Number.isFinite(s.missMm) ? s.missMm : 0.5,
+            dxPage: s.dxPage,
+            dyPage: s.dyPage,
+            dzPage: s.dzPage,
+            ux: NaN,
+            uy: NaN,
+            penDown: Boolean(s.rawPenDown),
+            gap: false,
+            t: s.t,
+            liftPx: 0,
+          });
+        }
       }
+      if (deferHeavy) pts.length = outLen;
       if (source === 'ribbon') {
         const valid = pts.filter((p) => !p.gap);
         if (valid.length >= 4) {
@@ -852,13 +972,17 @@ export class PassageKinematicsRecorder {
         }
       }
       if (this.config.deskewLines && !forNeural) {
-        const downPts = pts.filter((p) => !p.gap && p.penDown);
-        if (downPts.length >= 12) {
-          let sx = 0, sy = 0;
-          for (const p of downPts) { sx += p.x; sy += p.y; }
-          const mx = sx / downPts.length, my = sy / downPts.length;
+        let downCount = 0, sx = 0, sy = 0;
+        for (let i = 0; i < pts.length; i++) {
+          const p = pts[i];
+          if (!p.gap && p.penDown) { sx += p.x; sy += p.y; downCount++; }
+        }
+        if (downCount >= 12) {
+          const mx = sx / downCount, my = sy / downCount;
           let sxx = 0, sxy = 0, minX = Infinity, maxX = -Infinity;
-          for (const p of downPts) {
+          for (let i = 0; i < pts.length; i++) {
+            const p = pts[i];
+            if (p.gap || !p.penDown) continue;
             const dx = p.x - mx;
             sxx += dx * dx; sxy += dx * (p.y - my);
             if (p.x < minX) minX = p.x; if (p.x > maxX) maxX = p.x;
@@ -872,16 +996,39 @@ export class PassageKinematicsRecorder {
           }
         }
       }
-      this._lineCache.set(line, { key: cacheKey, pts });
-      return pts;
+      const metrics = needMetrics ? this._computeLineMetrics(pts, deferHeavy ? lp.ys : null) : null;
+      if (deferHeavy) {
+        lp.line = line;
+        lp.key = cacheKey;
+        lp.metrics = metrics;
+        return { pts, metrics };
+      }
+      const entry = { key: cacheKey, pts, metrics };
+      this._lineCache.set(line, entry);
+      return entry;
     }
 
     // Linearly interpolate missing shaft angles (`angleValid === false`) between valid neighbors
     // instead of silently feeding stale angles into the smoother!
-    const interpUx = new Float64Array(samples.length);
-    const interpUy = new Float64Array(samples.length);
+    const nSamp = samples.length;
+    let interpUx, interpUy;
+    if (deferHeavy) {
+      if (lp.interpUx.length < nSamp) {
+        lp.interpUx = new Float64Array(nSamp);
+        lp.interpUy = new Float64Array(nSamp);
+        lp.sTx = new Float64Array(nSamp);
+        lp.sTy = new Float64Array(nSamp);
+        lp.sUx = new Float64Array(nSamp);
+        lp.sUy = new Float64Array(nSamp);
+      }
+      interpUx = lp.interpUx;
+      interpUy = lp.interpUy;
+    } else {
+      interpUx = new Float64Array(nSamp);
+      interpUy = new Float64Array(nSamp);
+    }
     let lastValidIdx = -1;
-    for (let i = 0; i < samples.length; i++) {
+    for (let i = 0; i < nSamp; i++) {
       const s = samples[i];
       if (!s.gap && s.angleValid !== false) {
         interpUx[i] = s.ux;
@@ -909,21 +1056,40 @@ export class PassageKinematicsRecorder {
 
     // 1. Zero-phase bidirectional Gaussian smoothing (skip for neural features: raw frames cut CER by 1.3-4.9 pts!)
     const sigma = forNeural ? 0 : this.config.postSmoothSigma;
-    const sTx = sigma > 0.1 ? zeroPhaseSmoothSeries(samples, (s) => s.tx, sigma) : samples.map((s) => s.tx);
-    const sTy = sigma > 0.1 ? zeroPhaseSmoothSeries(samples, (s) => s.ty, sigma) : samples.map((s) => s.ty);
-    const sUx = sigma > 0.1 ? zeroPhaseSmoothSeries(samples, (_, idx) => interpUx[idx], sigma) : interpUx;
-    const sUy = sigma > 0.1 ? zeroPhaseSmoothSeries(samples, (_, idx) => interpUy[idx], sigma) : interpUy;
+    let sTx, sTy, sUx, sUy;
+    if (sigma > 0.1) {
+      sTx = zeroPhaseSmoothSeries(samples, (s) => s.tx, sigma, deferHeavy ? lp.sTx : null);
+      sTy = zeroPhaseSmoothSeries(samples, (s) => s.ty, sigma, deferHeavy ? lp.sTy : null);
+      sUx = zeroPhaseSmoothSeries(samples, (_, idx) => interpUx[idx], sigma, deferHeavy ? lp.sUx : null);
+      sUy = zeroPhaseSmoothSeries(samples, (_, idx) => interpUy[idx], sigma, deferHeavy ? lp.sUy : null);
+    } else if (deferHeavy) {
+      sTx = lp.sTx; sTy = lp.sTy;
+      for (let i = 0; i < nSamp; i++) { sTx[i] = samples[i].tx; sTy[i] = samples[i].ty; }
+      sUx = interpUx; sUy = interpUy;
+    } else {
+      sTx = samples.map((s) => s.tx);
+      sTy = samples.map((s) => s.ty);
+      sUx = interpUx;
+      sUy = interpUy;
+    }
 
     const useCalib = !ignoreCalibration && this.calibration.isCalibrated;
     const invA = useCalib ? this.calibration.model.invA : null;
     const mirrorX = this.config.mirrorX;
     const invertY = this.config.invertY;
 
-    const pts = [];
-    for (let i = 0; i < samples.length; i++) {
+    const pts = deferHeavy ? lp.pts : [];
+    let outLen = 0;
+    for (let i = 0; i < nSamp; i++) {
       const s = samples[i];
       if (s.gap) {
-        pts.push({ x: 0, y: 0, penDown: false, gap: true, t: s.t });
+        if (deferHeavy) {
+          const p = allocLiveSlot(outLen);
+          p.x = 0; p.y = 0; p.penDown = false; p.gap = true; p.t = s.t;
+          pts[outLen++] = p;
+        } else {
+          pts.push({ x: 0, y: 0, penDown: false, gap: true, t: s.t });
+        }
         continue;
       }
       const um = Math.hypot(sUx[i], sUy[i]) || 1;
@@ -944,17 +1110,31 @@ export class PassageKinematicsRecorder {
         pageUy = invertY ? -ny : ny;
       }
 
-      pts.push({
-        x: mapped.x,
-        y: mapped.y,
-        ux: pageUx,
-        uy: pageUy,
-        penDown: forNeural ? true : s.rawPenDown,
-        gap: false,
-        t: s.t,
-        liftPx: s.liftPx,
-      });
+      if (deferHeavy) {
+        const p = allocLiveSlot(outLen);
+        p.x = mapped.x;
+        p.y = mapped.y;
+        p.ux = pageUx;
+        p.uy = pageUy;
+        p.penDown = forNeural ? true : s.rawPenDown;
+        p.gap = false;
+        p.t = s.t;
+        p.liftPx = s.liftPx;
+        pts[outLen++] = p;
+      } else {
+        pts.push({
+          x: mapped.x,
+          y: mapped.y,
+          ux: pageUx,
+          uy: pageUy,
+          penDown: forNeural ? true : s.rawPenDown,
+          gap: false,
+          t: s.t,
+          liftPx: s.liftPx,
+        });
+      }
     }
+    if (deferHeavy) pts.length = outLen;
 
     // 1b. Adaptive 3D finger-pivot visual reconstruction (Passage Sheet & Gemini PNG ONLY — never alters forNeural!)
     // When uncalibrated planted-wrist writing is detected (raw pen-top moves opposite to barrel swing, corr < -0.35),
@@ -989,18 +1169,19 @@ export class PassageKinematicsRecorder {
 
     // 4. Gentle per-line wrist-arc leveling (clamped ±15°, mutated in place!)
     if (this.config.deskewLines) {
-      const downPts = pts.filter((p) => !p.gap && p.penDown);
-      if (downPts.length >= 12) {
-        let sx = 0, sy = 0;
-        for (const p of downPts) {
-          sx += p.x;
-          sy += p.y;
-        }
-        const mx = sx / downPts.length;
-        const my = sy / downPts.length;
+      let downCount = 0, sx = 0, sy = 0;
+      for (let i = 0; i < pts.length; i++) {
+        const p = pts[i];
+        if (!p.gap && p.penDown) { sx += p.x; sy += p.y; downCount++; }
+      }
+      if (downCount >= 12) {
+        const mx = sx / downCount;
+        const my = sy / downCount;
 
         let sxx = 0, sxy = 0, minX = Infinity, maxX = -Infinity;
-        for (const p of downPts) {
+        for (let i = 0; i < pts.length; i++) {
+          const p = pts[i];
+          if (p.gap || !p.penDown) continue;
           const dx = p.x - mx;
           sxx += dx * dx;
           sxy += dx * (p.y - my);
@@ -1017,8 +1198,24 @@ export class PassageKinematicsRecorder {
       }
     }
 
-    this._lineCache.set(line, { key: cacheKey, pts });
-    return pts;
+    const metrics = needMetrics ? this._computeLineMetrics(pts, deferHeavy ? lp.ys : null) : null;
+    if (deferHeavy) {
+      lp.line = line;
+      lp.key = cacheKey;
+      lp.metrics = metrics;
+      return { pts, metrics };
+    }
+    const entry = { key: cacheKey, pts, metrics };
+    this._lineCache.set(line, entry);
+    return entry;
+  }
+
+  /**
+   * Build zero-phase smoothed, projected (and optional HMM pen-up classified)
+   * page points for a single line!
+   */
+  getProcessedLinePoints(line, source = 'projected', { forNeural = false, ignoreCalibration = false, forExport = false } = {}) {
+    return this._getProcessedLineEntry(line, source, { forNeural, ignoreCalibration, forExport, needMetrics: false }).pts;
   }
 
   /**
@@ -1402,29 +1599,9 @@ export class PassageKinematicsRecorder {
 
     if (activeLines.length === 0) return;
 
-    const processedByLine = activeLines.map((line) => this.getProcessedLinePoints(line, source, { forExport }));
-    const lineMetrics = processedByLine.map((pts) => {
-      const down = pts.filter((p) => !p.gap && p.penDown);
-      const src = down.length >= 2 ? down : pts.filter((p) => !p.gap);
-      let minX = Infinity, maxX = -Infinity;
-      const ys = [];
-      for (const p of src) {
-        if (p.x < minX) minX = p.x;
-        if (p.x > maxX) maxX = p.x;
-        ys.push(p.y);
-      }
-      ys.sort((a, b) => a - b);
-      const pMinY = ys.length >= 12 ? percentile(ys, 0.06) : ys[0] ?? 0;
-      const pMaxY = ys.length >= 12 ? percentile(ys, 0.94) : ys[ys.length - 1] ?? 0.05;
-      return {
-        minX: Number.isFinite(minX) ? minX : 0,
-        maxX: Number.isFinite(maxX) ? maxX : 0.1,
-        minY: pMinY,
-        maxY: pMaxY,
-        spanX: Math.max(0.03, (Number.isFinite(maxX) ? maxX : 0.1) - (Number.isFinite(minX) ? minX : 0)),
-        spanY: Math.max(0.012, pMaxY - pMinY),
-      };
-    });
+    const entriesByLine = activeLines.map((line) => this._getProcessedLineEntry(line, source, { forExport, needMetrics: true }));
+    const processedByLine = entriesByLine.map((e) => e.pts);
+    const lineMetrics = entriesByLine.map((e) => e.metrics);
 
     const heights = lineMetrics.map((m) => m.spanY).sort((a, b) => a - b);
     const medianSpanY = heights[Math.floor(heights.length / 2)] || 0.05;

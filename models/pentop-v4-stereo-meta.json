@@ -124,28 +124,31 @@
     "score": 8.12
   },
   "decoder": {
-    "temperature": 1.15,
-    "alpha": 0.62,
+    "temperature": 1.1,
+    "alpha": 0.55,
     "beta": 0.0,
-    "gamma": 1.5,
+    "gamma": 1.4,
     "wordShare": 0.82,
-    "floor": 0.85,
-    "bigramWeight": 0.6,
-    "entropyGateMin": 0.85,
-    "entropyRef": 1.0
+    "floor": 0.45,
+    "bigramWeight": 0.45,
+    "eosWeight": 0.8,
+    "entropyGateMin": 1.0,
+    "entropyRef": 0.75
   },
   "both": {
-    "temperature": 1.0,
+    "temperature": 1.1,
     "alpha": 0.5,
     "beta": 0,
-    "gamma": 1.8,
-    "wordShare": 0.5,
-    "floor": 0.75,
-    "entropyGateMin": 1,
+    "gamma": 1.4,
+    "wordShare": 0.82,
+    "floor": 0.45,
+    "entropyGateMin": 1.0,
     "entropyRef": 0.75,
     "nbest": 12,
     "sharpness": 2,
-    "minScorePerChar": -0.3
+    "minScorePerChar": -0.35,
+    "bigramWeight": 0.45,
+    "eosWeight": 0.8
   },
-  "minScorePerChar": -0.25
+  "minScorePerChar": -0.3
 }

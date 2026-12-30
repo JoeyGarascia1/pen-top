@@ -11,15 +11,16 @@ Vocabulary alignment:
   - wid 1       : "<NUM>" (any 1-6 digit integer token; matched to geometric <NUM> in decoder)
   - wid 2..V-1  : exact words of `models/lexicon-50k.json` in order (V <= 65535 -> uint16)
 
-Binary little-endian format (`models/wordlm.bin`, magic b"PTWLM001"):
-  Offset 0..7   : magic         8B ASCII "PTWLM001"
+Binary little-endian format (`models/wordlm.bin`, magic b"PTWLM002"):
+  Offset 0..7   : magic         8B ASCII "PTWLM002"
   Offset 8..11  : vocabSize     uint32 (V, includes <s> and <NUM>)
   Offset 12..15 : numBigrams    uint32 (M, total kept CSR entries)
   Offset 16..19 : quantStep     float32 (e.g. 0.06 nats/step; range [0, -15.30] nats)
   Offset 20..23 : strBytes      uint32 (UTF-8 byte length of '\\n'-joined vocab strings)
   Offset 24     : uniLogP       uint8[V]       (-round(logP_uni / quantStep), clamped [0,255])
   Offset 24+V   : bow           uint8[V]       (-round(log_bow  / quantStep), clamped [0,255])
-  Padding       : (4 - ((24 + 2*V) % 4)) % 4 zero bytes so rowPtr is strictly 4-byte aligned
+  Offset 24+2*V : eosQ          uint8[V]       (-round(logP(</s>|u) / quantStep), clamped [0,255])
+  Padding       : (4 - ((24 + 3*V) % 4)) % 4 zero bytes so rowPtr is strictly 4-byte aligned
   rowPtrOff     : rowPtr        uint32[V + 1]  (CSR row start offsets into colWid / biLogP)
   colWidOff     : colWid        uint16[M]      (target wid, strictly ascending per row for bsearch)
   biLogPOff     : biLogP        uint8[M]       (-round(logP_bi  / quantStep), clamped [0,255])
@@ -31,6 +32,7 @@ Lookup rule (identical in `ml/beam_search.py` and `js/neural-worker.js`):
   - Binary search colWid[rowPtr[prevWid] .. rowPtr[prevWid+1] - 1] for curWid:
       - Found at mid: -quantStep * biLogP[mid]
       - Not found:    -quantStep * (bow[prevWid] + uniLogP[curWid])
+  - End-of-line EOS (`lastWid >= 1`): -quantStep * eosQ[lastWid]
 """
 import argparse
 import array
@@ -49,16 +51,19 @@ from build_lexicon import (
     load_excluded_sets,
 )
 
-MAGIC = b"PTWLM001"
+MAGIC = b"PTWLM002"
 BOS_WID = 0
 NUM_WID = 1
 P_NUM_PRIOR = 0.015
 WORDLM_OUT = ROOT / "models" / "wordlm.bin"
 
 
-def _encode_corpus_bigrams(lines: list[str], word_to_wid: dict[str, int]) -> tuple[np.ndarray, np.ndarray]:
-    """Extract sorted unique uint32 packed bigram keys `(u << 16) | v` and exact int64 counts."""
+def _encode_corpus_bigrams(
+    lines: list[str], word_to_wid: dict[str, int], vocab_size: int
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Extract sorted unique uint32 packed bigram keys `(u << 16) | v`, exact int64 counts, and `(last_wid, </s>)` counts."""
     buf = array.array("I")
+    eos_counts = np.zeros(vocab_size, dtype=np.int64)
     get_wid = word_to_wid.get
     for ln in lines:
         toks = ln.split()
@@ -71,11 +76,13 @@ def _encode_corpus_bigrams(lines: list[str], word_to_wid: dict[str, int]) -> tup
             if wid >= 1 and prev >= 0:
                 buf.append((prev << 16) | wid)
             prev = wid
+        if prev >= 1:
+            eos_counts[prev] += 1
     if not buf:
-        return np.empty(0, dtype=np.uint32), np.empty(0, dtype=np.int64)
+        return np.empty(0, dtype=np.uint32), np.empty(0, dtype=np.int64), eos_counts
     arr = np.frombuffer(buf, dtype=np.uint32)
     keys, counts = np.unique(arr, return_counts=True)
-    return keys, counts.astype(np.int64)
+    return keys, counts.astype(np.int64), eos_counts
 
 
 def _merge_sorted_counts(pairs: list[tuple[np.ndarray, np.ndarray]]) -> tuple[np.ndarray, np.ndarray]:
@@ -99,10 +106,17 @@ def _merge_sorted_counts(pairs: list[tuple[np.ndarray, np.ndarray]]) -> tuple[np
     return keys, counts
 
 
-def _fit_mkn(keys: np.ndarray, counts: np.ndarray, vocab_size: int, lex_probs: np.ndarray):
+def _fit_mkn(
+    keys: np.ndarray,
+    counts: np.ndarray,
+    vocab_size: int,
+    lex_probs: np.ndarray,
+    eos_counts: np.ndarray | None = None,
+):
     """
-    Fit exact Modified Kneser-Ney bigram statistics on sorted unique `(u<<16)|v` keys & integer counts.
-    Returns dict with `u, v, c, c_u, lam, p_kn_uni, p_bi, discounts`.
+    Fit exact Modified Kneser-Ney bigram statistics on sorted unique `(u<<16)|v` keys & integer counts,
+    plus exact Modified Kneser-Ney end-of-line `P(</s> | u)` probabilities from `(last_wid, </s>)` counts.
+    Returns dict with `u, v, c, c_u, c_tot_u, lam, p_uni, p_bi, p_eos, p_cont_eos, discounts`.
     """
     u = (keys >> 16).astype(np.int32)
     v = (keys & 0xFFFF).astype(np.int32)
@@ -141,15 +155,41 @@ def _fit_mkn(keys: np.ndarray, counts: np.ndarray, vocab_size: int, lex_probs: n
 
     disc = np.where(counts == 1, d1, np.where(counts == 2, d2, d3))
     p_bi = np.maximum(0.0, counts - disc) / c_u[u] + lam[u] * p_uni[v]
+
+    # Exact Modified Kneser-Ney end-of-line P(</s> | u) using total outgoing counts c_tot(u) = c_u(u) + c_eos(u)
+    eos_arr = np.zeros(vocab_size, dtype=np.int64) if eos_counts is None else np.asarray(eos_counts, dtype=np.int64).copy()
+    eos_arr[0] = 0
+    eos_f = eos_arr.astype(np.float64)
+    n1plus_eos = float(np.sum(eos_arr > 0))
+    p_cont_eos = (n1plus_eos + 0.05) / (total_types + n1plus_eos + 0.05 * vocab_size)
+
+    c_tot_u = c_u + eos_f
+    n1_tot = n1_u + (eos_arr == 1).astype(np.float64)
+    n2_tot = n2_u + (eos_arr == 2).astype(np.float64)
+    n3_tot = n3_u + (eos_arr >= 3).astype(np.float64)
+    lam_tot = np.ones(vocab_size, dtype=np.float64)
+    seen_tot = c_tot_u > 0
+    lam_tot[seen_tot] = (d1 * n1_tot[seen_tot] + d2 * n2_tot[seen_tot] + d3 * n3_tot[seen_tot]) / c_tot_u[seen_tot]
+    lam_tot = np.clip(lam_tot, 1e-6, 1.0)
+
+    disc_eos = np.where(eos_arr == 0, 0.0, np.where(eos_arr == 1, d1, np.where(eos_arr == 2, d2, d3)))
+    p_eos = np.full(vocab_size, p_cont_eos, dtype=np.float64)
+    p_eos[seen_tot] = np.maximum(0.0, eos_f[seen_tot] - disc_eos[seen_tot]) / c_tot_u[seen_tot] + lam_tot[seen_tot] * p_cont_eos
+    p_eos[0] = 0.0
+    p_eos = np.clip(p_eos, 1e-12, 1.0)
+
     return {
         "keys": keys,
         "u": u,
         "v": v,
         "c": counts,
         "c_u": c_u,
+        "c_tot_u": c_tot_u,
         "lam": lam,
         "p_uni": p_uni,
         "p_bi": p_bi,
+        "p_eos": p_eos,
+        "p_cont_eos": p_cont_eos,
         "discounts": (d1, d2, d3),
     }
 
@@ -181,36 +221,47 @@ def build_wordlm(
 
     bucket_a_parts = []  # Balanced prose, literature, news, conversational (NLTK + PenPal train)
     bucket_b_parts = []  # Modern encyclopedic prose (WikiText-103-raw)
+    eos_a = np.zeros(V, dtype=np.int64)
+    eos_b = np.zeros(V, dtype=np.int64)
     source_summary = []
 
     for name, lic, _w, lines, st in iter_clean_prose_corpora(ex_full, ex_runs, include_wikitext=True):
         t_c = time.time()
-        k, c = _encode_corpus_bigrams(lines, word_to_wid)
+        k, c, eos_c = _encode_corpus_bigrams(lines, word_to_wid, V)
         n_bi = int(c.sum())
-        source_summary.append((name, lic, st["lines"], st["tokens"], st["excluded"], len(k), n_bi))
+        n_eos = int(eos_c.sum())
+        source_summary.append((name, lic, st["lines"], st["tokens"], st["excluded"], len(k), n_bi, n_eos))
         print(
             f"  {name:20s} | lines={st['lines']:8,d} | toks={st['tokens']:10,d} | excl={st['excluded']:4d} "
-            f"| uniq_bi={len(k):9,d} | bi_toks={n_bi:10,d} ({time.time() - t_c:.1f}s)",
+            f"| uniq_bi={len(k):9,d} | bi_toks={n_bi:10,d} | eos={n_eos:8,d} ({time.time() - t_c:.1f}s)",
             flush=True,
         )
         if name.startswith("wikitext"):
             bucket_b_parts.append((k, c))
+            eos_b += eos_c
         else:
             bucket_a_parts.append((k, c))
+            eos_a += eos_c
 
     keys_a, counts_a = _merge_sorted_counts(bucket_a_parts)
     keys_b, counts_b = _merge_sorted_counts(bucket_b_parts)
     print(
-        f"\nMerged Bucket A (balanced/conv): {len(keys_a):,} unique bigrams ({int(counts_a.sum()):,} tokens)\n"
-        f"Merged Bucket B (WikiText-103) : {len(keys_b):,} unique bigrams ({int(counts_b.sum()):,} tokens)",
+        f"\nMerged Bucket A (balanced/conv): {len(keys_a):,} unique bigrams ({int(counts_a.sum()):,} tokens, {int(eos_a.sum()):,} EOS)\n"
+        f"Merged Bucket B (WikiText-103) : {len(keys_b):,} unique bigrams ({int(counts_b.sum()):,} tokens, {int(eos_b.sum()):,} EOS)",
         flush=True,
     )
 
-    mkn_a = _fit_mkn(keys_a, counts_a, V, lex_probs)
-    mkn_b = _fit_mkn(keys_b, counts_b, V, lex_probs) if len(keys_b) > 0 else None
-    print(f"MKN discounts A: D1={mkn_a['discounts'][0]:.3f}, D2={mkn_a['discounts'][1]:.3f}, D3+={mkn_a['discounts'][2]:.3f}")
+    mkn_a = _fit_mkn(keys_a, counts_a, V, lex_probs, eos_a)
+    mkn_b = _fit_mkn(keys_b, counts_b, V, lex_probs, eos_b) if len(keys_b) > 0 else None
+    print(
+        f"MKN discounts A: D1={mkn_a['discounts'][0]:.3f}, D2={mkn_a['discounts'][1]:.3f}, D3+={mkn_a['discounts'][2]:.3f}, "
+        f"P_cont(</s>)={mkn_a['p_cont_eos']:.5f}"
+    )
     if mkn_b is not None:
-        print(f"MKN discounts B: D1={mkn_b['discounts'][0]:.3f}, D2={mkn_b['discounts'][1]:.3f}, D3+={mkn_b['discounts'][2]:.3f}")
+        print(
+            f"MKN discounts B: D1={mkn_b['discounts'][0]:.3f}, D2={mkn_b['discounts'][1]:.3f}, D3+={mkn_b['discounts'][2]:.3f}, "
+            f"P_cont(</s>)={mkn_b['p_cont_eos']:.5f}"
+        )
 
     # Combine Bucket A and Bucket B via per-history Bayesian mixture:
     #   alpha_A(u) = (prose_boost * c_A(u)) / (prose_boost * c_A(u) + c_B(u))
@@ -222,6 +273,7 @@ def build_wordlm(
         eff_c = counts_a.astype(np.float64)
         p_uni = mkn_a["p_uni"].copy()
         p_mix = mkn_a["p_bi"].copy()
+        p_eos_mix = mkn_a["p_eos"].copy()
         lam_eff = mkn_a["lam"].copy()
     else:
         all_keys = np.union1d(keys_a, keys_b)
@@ -240,6 +292,13 @@ def build_wordlm(
         alpha_u = np.where(denom_u > 0, (prose_boost * ca_u) / np.maximum(1e-9, denom_u), 0.5)
         # Keep BOS (u=0) balanced 60% everyday/balanced prose + 40% encyclopedic Wikipedia
         alpha_u[BOS_WID] = 0.60
+
+        ca_tot = mkn_a["c_tot_u"]
+        cb_tot = mkn_b["c_tot_u"]
+        denom_tot = prose_boost * ca_tot + cb_tot
+        alpha_eos = np.where(denom_tot > 0, (prose_boost * ca_tot) / np.maximum(1e-9, denom_tot), 0.5)
+        p_eos_mix = alpha_eos * mkn_a["p_eos"] + (1.0 - alpha_eos) * mkn_b["p_eos"]
+        p_eos_mix[0] = 0.0
 
         p_uni = 0.40 * mkn_a["p_uni"] + 0.55 * mkn_b["p_uni"] + 0.05 * lex_probs
         p_uni[0] = 0.0
@@ -309,6 +368,10 @@ def build_wordlm(
     uni_q = _quant(uni_log)
     uni_q[0] = 255
     bow_q = _quant(bow_log)
+    eos_log = np.full(V, -255.0 * step_f32, dtype=np.float64)
+    eos_log[1:] = np.log(np.maximum(1e-12, p_eos_mix[1:]))
+    eos_q = _quant(eos_log)
+    eos_q[0] = 255
     bi_q = _quant(np.log(np.maximum(1e-12, p_mix)))
 
     # Build CSR rowPtr (uint32[V+1]) and colWid (uint16[M], strictly ascending per row!)
@@ -323,13 +386,14 @@ def build_wordlm(
         assert np.all(col_wid[1:][same_row] > col_wid[:-1][same_row]), "colWid is not strictly ascending per row!"
 
     vocab_bytes = "\n".join(vocab).encode("utf-8")
-    pad_len = (4 - ((24 + 2 * V) % 4)) % 4
+    pad_len = (4 - ((24 + 3 * V) % 4)) % 4
 
     header = struct.pack("<8sIIfI", MAGIC, V, M, step_f32, len(vocab_bytes))
     blob = (
         header
         + uni_q.tobytes()
         + bow_q.tobytes()
+        + eos_q.tobytes()
         + (b"\x00" * pad_len)
         + row_ptr.astype("<u4").tobytes()
         + col_wid.astype("<u2").tobytes()
@@ -342,12 +406,13 @@ def build_wordlm(
     raw_mb = len(blob) / (1024 * 1024)
     ram_mb = (len(blob) - len(vocab_bytes)) / (1024 * 1024)
     print(
-        f"\nWrote {out_path} ({raw_mb:.2f} MB raw, {ram_mb:.2f} MB worker typed-array RAM after vocab GC, "
+        f"\nWrote {out_path} ({MAGIC.decode()}, {raw_mb:.2f} MB raw, {ram_mb:.2f} MB worker typed-array RAM after vocab GC, "
         f"vocab={V:,}, bigrams={M:,}, step={step_f32:.4f}) in {time.time() - t0:.1f}s"
     )
     print(
         f"Quantization stats: uni_log min={uni_log[1:].min():.2f} (maxQ={int(uni_q[1:].max())}), "
         f"bow_log min={bow_log.min():.2f} (maxQ={int(bow_q.max())}), "
+        f"eos_log min={eos_log[1:].min():.2f} max={eos_log[1:].max():.2f} (maxQ={int(eos_q[1:].max())}), "
         f"bi_log min={np.log(p_mix).min():.2f} (maxQ={int(bi_q.max())})"
     )
 
@@ -380,6 +445,12 @@ def build_wordlm(
         lp, hit = _probe(a, b)
         lp_u = -step_f32 * int(uni_q[NUM_WID if b == "<NUM>" else word_to_wid[b]])
         print(f"  P({b:8s} | {a:8s}) = {math.exp(lp):8.5f} (logP={lp:6.2f}, uni={lp_u:6.2f}, lift={lp - lp_u:+6.2f}) {'HIT' if hit else 'BO'}")
+
+    print("\nDiagnostic EOS probes P(</s> | last_word):")
+    for w in ("the", "of", "a", "an", "to", "my", "their", "and", "with", "in", "out", "here", "now", "today", "home", "again", "too", "pm", "dollars", "<NUM>"):
+        wid = NUM_WID if w == "<NUM>" else word_to_wid[w]
+        lp_e = -step_f32 * int(eos_q[wid])
+        print(f"  P(</s> | {w:8s}) = {math.exp(lp_e):8.5f} (logP={lp_e:6.2f}, q={int(eos_q[wid]):3d})")
 
 
 def main():

@@ -991,6 +991,170 @@ function runOpticsDriftBumpSuite(quiet = false) {
     m1.ok && angErr1 < 0.10 && rec1.nibRmsMm < 0.30 && rec1.maxMissMm < 0.30 &&
     slideClassifiedOk;
 
+  // ── Gate 16: 8.0° Cam-2 & Cam-1 bump recovery via SO(3) 2-ray RANSAC + updateCalibrationPose ──
+  const exclRect = { x0: 128, y0: 36, x1: 192, y1: 132 };
+  const refExcl = captureBackgroundPatches(bg2Ref, bgW, bgH, {
+    horizonY: horizonBg,
+    marginFrac: 0.28,
+    maxPatches: 24,
+    patchR: 6,
+    excludeRect: exclRect,
+  });
+  const exclOk =
+    refExcl.patches.length >= 12 &&
+    refExcl.patches.every(
+      (p) => p.x + 6 < exclRect.x0 || p.x - 6 > exclRect.x1 || p.y + 6 < exclRect.y0 || p.y - 6 > exclRect.y1
+    );
+
+  const dR2Big = rodrigues(scale3(normalize3([0.62, -0.70, 0.35]), 8.0 * DEG));
+  const dR1Big = rodrigues(scale3(normalize3([0.85, 0.42, -0.32]), 8.0 * DEG));
+
+  const bg2Big = renderBgFrame(cam2, dR2Big, { headShiftX: 24, headShiftY: -10 });
+  const m2Big = matchBackgroundPatches(ref2, bg2Big, bgW, bgH, {
+    searchR: 44,
+    minZncc: 0.72,
+    fullW: cam2.w,
+    fullH: cam2.h,
+    cam: cam2,
+  });
+  const sol2Big = m2Big.ok ? solveRotationFromMatches(cam2, m2Big.pairs) : null;
+  const angErr2Big = sol2Big ? rotErrDeg(dR2Big, sol2Big.dR) : Infinity;
+  const calFixed2Big = sol2Big ? applyCameraBumpRotation(exactCalib, 2, sol2Big.dR) : null;
+  const rec2Big = calFixed2Big
+    ? eval3DBumpError(calFixed2Big, Rw1, mul3x3(dR2Big, Rw2))
+    : { maxMissMm: Infinity, nibRmsMm: Infinity };
+
+  const bg1Big = renderBgFrame(cam1, dR1Big, { headShiftX: -22, headShiftY: 9 });
+  const m1Big = matchBackgroundPatches(ref1, bg1Big, bgW, bgH, {
+    searchR: 44,
+    minZncc: 0.72,
+    fullW: cam1.w,
+    fullH: cam1.h,
+    cam: cam1,
+  });
+  const sol1Big = m1Big.ok ? solveRotationFromMatches(cam1, m1Big.pairs) : null;
+  const angErr1Big = sol1Big ? rotErrDeg(dR1Big, sol1Big.dR) : Infinity;
+  const calFixed1Big = sol1Big ? applyCameraBumpRotation(exactCalib, 1, sol1Big.dR) : null;
+  const rec1Big = calFixed1Big
+    ? eval3DBumpError(calFixed1Big, mul3x3(dR1Big, Rw1), Rw2)
+    : { maxMissMm: Infinity, nibRmsMm: Infinity };
+
+  const bumpRecMetaOk =
+    Boolean(calFixed2Big?.bumpRecoveries?.length === 1) &&
+    calFixed2Big.bumpRecoveries[0].camIndex === 2 &&
+    !exactCalib.bumpRecoveries;
+
+  const reconPose = new StereoReconstructor(exactCalib);
+  reconPose.dt0DriftMs = 4.25;
+  reconPose.pushCam1({ t: 100, x: 600, y: 300, ux: 0, uy: 1, valid: true, confidence: 95 });
+  reconPose.pushCam2({ t: 137, x: 620, y: 310, ux: 0, uy: 1, valid: true, confidence: 95 });
+  reconPose._live.meanTx = 0.14;
+  reconPose._live.meanTy = -0.22;
+  reconPose._live.hasMeanTilt = true;
+  reconPose.bumpWarning = true;
+  reconPose.bumpAlert = true;
+  if (calFixed2Big) reconPose.updateCalibrationPose(calFixed2Big);
+  const posePreservedOk =
+    Math.abs(reconPose.getClockDriftMs() - 4.25) < 1e-9 &&
+    Math.abs(reconPose.dt0Ms - (exactCalib.dt0Ms + 4.25)) < 1e-9 &&
+    reconPose.buf1.length === 1 &&
+    reconPose.buf2.length === 1 &&
+    reconPose._live.meanTx === 0.14 &&
+    reconPose._live.meanTy === -0.22 &&
+    reconPose._live.hasMeanTilt === true &&
+    reconPose.bumpWarning === false &&
+    reconPose.bumpAlert === false;
+
+  const gate16Pass =
+    exclOk &&
+    m2Big.ok &&
+    m2Big.inliers >= 10 &&
+    angErr2Big < 0.15 &&
+    rec2Big.nibRmsMm < 0.35 &&
+    m1Big.ok &&
+    m1Big.inliers >= 10 &&
+    angErr1Big < 0.15 &&
+    rec1Big.nibRmsMm < 0.35 &&
+    bumpRecMetaOk &&
+    posePreservedOk;
+
+  // ── Gate 17: reconstructSeries splicing across a 220 ms Cam-2 frame-drop hole ──
+  const holeStreams = captureDualStreams(4.0, writeTruthD);
+  const holeStartMs = 1000.0;
+  const holeEndMs = 1220.0;
+  const s2WithHole = holeStreams.s2.filter((s) => s.t < holeStartMs || s.t > holeEndMs);
+  const reconHole = new StereoReconstructor(exactCalib);
+  const holeSeries = reconHole.reconstructSeries(holeStreams.s1, s2WithHole);
+  const splicedInHole = holeSeries.filter((o) => o.t > holeStartMs + 5 && o.t < holeEndMs - 5);
+  let holeMaxGapMs = 0;
+  let prevHoleT = null;
+  for (const o of holeSeries) {
+    if (o.t >= holeStartMs - 50 && o.t <= holeEndMs + 50) {
+      if (prevHoleT !== null) holeMaxGapMs = Math.max(holeMaxGapMs, o.t - prevHoleT);
+      prevHoleT = o.t;
+    }
+  }
+  let holeSq = 0;
+  let holeFallbackOnly = splicedInHole.length >= 5;
+  for (const o of splicedInHole) {
+    if (!o.fallback || !o.valid) holeFallbackOnly = false;
+    const tr = writeTruthD((o.t - TRUE_DT0_MS) / 1000);
+    holeSq += (o.xMm - tr.N[0]) ** 2 + (o.yMm - tr.N[1]) ** 2;
+  }
+  const holeXyRmsMm = splicedInHole.length > 0 ? Math.sqrt(holeSq / splicedInHole.length) : Infinity;
+  let holeStereoSq = 0, holeStereoCnt = 0;
+  for (let i = 4; i < holeSeries.length - 4; i++) {
+    const o = holeSeries[i];
+    if (o.fallback) continue;
+    const tr = writeTruthD((o.t - TRUE_DT0_MS) / 1000);
+    holeStereoSq += (o.xMm - tr.N[0]) ** 2 + (o.yMm - tr.N[1]) ** 2;
+    holeStereoCnt++;
+  }
+  const holeStereoRmsMm = holeStereoCnt > 0 ? Math.sqrt(holeStereoSq / holeStereoCnt) : Infinity;
+  const gate17Pass =
+    holeFallbackOnly &&
+    splicedInHole.length >= 5 &&
+    holeMaxGapMs < 55 &&
+    holeXyRmsMm < 2.2 &&
+    holeStereoRmsMm < 0.90;
+
+  // ── Gate 18: refineWithAllSteps with 30% elevated air-hover tails in Steps 3–4 ──
+  const hover30Stroke = (x0, y0, x1, y1, dur) => (t) => {
+    const u = Math.max(0, Math.min(1, t / dur));
+    const nx = x0 + (x1 - x0) * u;
+    const ny = y0 + (y1 - y0) * u;
+    let nz = 0;
+    if (u < 0.30) nz = 14.0 * smoothstep((0.30 - u) / 0.14);
+    else if (u > 0.70) nz = 14.0 * smoothstep((u - 0.70) / 0.14);
+    const vUp = normalize3([0.16 - 0.002 * nx, 0.38 - 0.002 * ny, 0.91]);
+    return { T: add3([nx, ny, nz], scale3(vUp, TRUE_L_MM)), dDown: scale3(vUp, -1) };
+  };
+  const wave30 = captureDualStreams(10, wavePoseD);
+  const piv30 = captureDualStreams(2.2, pivotPoseD);
+  const h30 = captureDualStreams(2.0, hover30Stroke(-60, -10, 60, -10, 2.0));
+  const v30 = captureDualStreams(2.0, hover30Stroke(-60, -35, -60, 45, 2.0));
+  const cal30 = new StereoCalibrator({ cam1, cam2, penLengthMm: TRUE_L_MM });
+  cal30.solveExtrinsicsFromWave(wave30.s1, wave30.s2);
+  cal30.solvePenLengthFromPivot(piv30.s1, piv30.s2, TRUE_L_MM);
+  const plane30 = cal30.solvePaperPlaneFromL(h30.s1, h30.s2, v30.s1, v30.s2);
+  const model30 = cal30.getCalibrationModel();
+  const recon30 = new StereoReconstructor(model30);
+  const ser30 = recon30.reconstructSeries(holeStreams.s1, holeStreams.s2);
+  let zSq30 = 0, cnt30 = 0, tp30 = 0, fp30 = 0, fn30 = 0;
+  for (let i = 4; i < ser30.length - 4; i++) {
+    const o = ser30[i];
+    const tr = writeTruthD((o.t - TRUE_DT0_MS) / 1000);
+    zSq30 += (o.zMm - tr.N[2]) ** 2;
+    cnt30++;
+    const pUp = !o.penDown, tUp = !tr.penDown;
+    if (pUp && tUp) tp30++;
+    else if (pUp && !tUp) fp30++;
+    else if (!pUp && tUp) fn30++;
+  }
+  const zRms30 = Math.sqrt(zSq30 / Math.max(1, cnt30));
+  const f1_30 = (2 * tp30) / Math.max(1, 2 * tp30 + fp30 + fn30);
+  const gate18Pass = plane30.sigmaZMm < 0.70 && plane30.zThreshMm < 1.55 && zRms30 < 0.42 && f1_30 >= 0.93;
+
   const extraChecks = [
     {
       name: 'radial distortion round-trip <1e-10',
@@ -1012,10 +1176,25 @@ function runOpticsDriftBumpSuite(quiet = false) {
       val: `alg=${algMaxErr.toExponential(1)}mm | C2=${angErr2.toFixed(3)}°/${rec2.nibRmsMm.toFixed(3)}mm (${m2.inliers} inl) | C1=${angErr1.toFixed(3)}°/${rec1.nibRmsMm.toFixed(3)}mm (${m1.inliers} inl) | slide=${mSlide.medianShiftPx.toFixed(3)}px`,
       pass: gate15Pass,
     },
+    {
+      name: '8.0° SO(3) bump & drift preserve',
+      val: `C2=${angErr2Big.toFixed(3)}°/${rec2Big.nibRmsMm.toFixed(3)}mm (${m2Big.inliers} inl) | C1=${angErr1Big.toFixed(3)}°/${rec1Big.nibRmsMm.toFixed(3)}mm (${m1Big.inliers} inl) | excl=${exclOk} | poseKeep=${posePreservedOk}`,
+      pass: gate16Pass,
+    },
+    {
+      name: '220ms Cam-2 hole Cam-1 RTS splice',
+      val: `spliced=${splicedInHole.length} pts maxGap=${holeMaxGapMs.toFixed(1)}ms holeXY=${holeXyRmsMm.toFixed(3)}mm stereoXY=${holeStereoRmsMm.toFixed(3)}mm`,
+      pass: gate17Pass,
+    },
+    {
+      name: '30% hover-tails refineWithAllSteps',
+      val: `sigmaZ=${plane30.sigmaZMm.toFixed(2)}mm zThresh=${plane30.zThreshMm.toFixed(2)}mm Z=${zRms30.toFixed(3)}mm F1=${(f1_30 * 100).toFixed(1)}%`,
+      pass: gate18Pass,
+    },
   ];
 
   if (!quiet) {
-    console.log('\n=== Optics, Distortion, Clock-Drift & Bump-Recovery Gates (12–15) ===');
+    console.log('\n=== Optics, Distortion, Clock-Drift & Bump-Recovery Gates (12–18) ===');
     for (const c of extraChecks) {
       console.log(`  [${c.pass ? 'PASS' : 'FAIL'}] ${c.name.padEnd(36)} -> ${c.val}`);
     }
@@ -1044,5 +1223,5 @@ if (multiSeedMode) {
   if (passedSeeds < SEEDS_TO_RUN.length || !extraRes.allPass) process.exit(1);
 } else {
   if (passedSeeds === 0 || !extraRes.allPass) process.exit(1);
-  console.log('ALL 15 STEREO 3D GATES PASSED!');
+  console.log('ALL 18 STEREO 3D GATES PASSED!');
 }

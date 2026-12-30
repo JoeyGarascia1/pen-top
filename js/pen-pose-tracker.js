@@ -39,6 +39,7 @@ export class PenPoseTracker {
     this._sgW = new Float64Array(0);
     this._sgOx = new Float64Array(0);
     this._sgOy = new Float64Array(0);
+    this._sgTplBufs = [];
     this.unlock();
   }
 
@@ -78,20 +79,27 @@ export class PenPoseTracker {
     x1 = Math.min(W, Math.ceil(x1)); y1 = Math.min(Math.floor(H * bf), Math.ceil(y1));
     if (x1 - x0 < 32 || y1 - y0 < 32) return null;
     const p = sample({ normX: x0 / W, normY: y0 / H, normW: (x1 - x0) / W, normH: (y1 - y0) / H, blindfoldRatio: bf, maxW: 640, maxH: 640 });
-    if (!p || !p.imageData) return null;
+    if (!p || (!p.imageData && !p.gray)) return null;
     if (p.hdW !== W || p.hdH !== H) { // first call: learn the real frame size, then retry
       const kx = p.hdW / W, ky = p.hdH / H;
       this.hdW = p.hdW; this.hdH = p.hdH;
       return this.grab(x0 * kx, y0 * ky, x1 * kx, y1 * ky, bf, sample);
     }
-    const { data, width: w, height: h } = p.imageData;
+    const w = p.gray ? p.width : p.imageData.width;
+    const h = p.gray ? p.height : p.imageData.height;
     const len = w * h;
     if (this._bufG.length < len) {
       this._bufG = new Float32Array(len);
       this._bufT = new Float32Array(len);
     }
     const g = this._bufG, t = this._bufT;
-    for (let i = 0; i < len; i++) g[i] = (77 * data[i * 4] + 150 * data[i * 4 + 1] + 29 * data[i * 4 + 2]) / 256;
+    if (p.gray) {
+      const src = p.gray;
+      for (let i = 0; i < len; i++) g[i] = src[i];
+    } else {
+      const data = p.imageData.data;
+      for (let i = 0; i < len; i++) g[i] = (77 * data[i * 4] + 150 * data[i * 4 + 1] + 29 * data[i * 4 + 2]) / 256;
+    }
     const wm1 = w - 1;
     for (let y = 0; y < h; y++) {
       const r = y * w;
@@ -169,7 +177,7 @@ export class PenPoseTracker {
    * and compared with all templates, which is several times faster than one search per template and finds the same places.
    */
   searchGrid(im, px, py, pth, R, st, angs, tpls, penalty) {
-    const sRes = this.resScale(), sepPx = 9 * sRes, offScale = 0.0012 / sRes;
+    const sRes = this.resScale(), sepPx = 9 * sRes, sepPx2 = sepPx * sepPx, R2 = R * R, offScale = 0.0012 / sRes;
     const idx = this.coarse, n = idx.length, p = this._patchCoarse, g = im.g, w1 = im.w - 1, h1 = im.h - 1, iw = im.w;
     if (this._sgW.length < n) {
       this._sgW = new Float64Array(n);
@@ -179,19 +187,27 @@ export class PenPoseTracker {
     const W = this._sgW, ox = this._sgOx, oy = this._sgOy;
     let sw = 0;
     for (let k = 0; k < n; k++) { W[k] = this.gW[idx[k]]; sw += W[k]; }
-    const T = tpls.map((tpl) => { // template minus its mean, ready for poses that lie fully inside the picture
-      const b = new Float64Array(n); let m = 0, v = 0, full = true;
+    const nTpls = tpls.length;
+    while (this._sgTplBufs.length < nTpls) this._sgTplBufs.push(new Float64Array(n));
+    const T = new Array(nTpls);
+    for (let ti = 0; ti < nTpls; ti++) { // template minus its mean, ready for poses that lie fully inside the picture
+      const tpl = tpls[ti];
+      if (this._sgTplBufs[ti].length < n) this._sgTplBufs[ti] = new Float64Array(n);
+      const b = this._sgTplBufs[ti];
+      let m = 0, v = 0, full = true;
       for (let k = 0; k < n; k++) { const q = tpl[idx[k]]; if (q !== q) full = false; m += W[k] * q; }
       m /= sw;
-      for (let k = 0; k < n; k++) { b[k] = W[k] * (tpl[idx[k]] - m); v += b[k] * (tpl[idx[k]] - m); }
-      return { tpl, b, v, full, cands: [] };
-    });
-    for (const da of angs) {
-      const th = pth + da * DEG, ux = Math.sin(th), uy = Math.cos(th);
-      for (let k = 0; k < n; k++) { const u = this.gU[idx[k]], v = this.gV[idx[k]] * this.sv; ox[k] = (ux * u + uy * v) / im.sx; oy[k] = (uy * u - ux * v) / im.sy; }
+      for (let k = 0; k < n; k++) { const d = tpl[idx[k]] - m; b[k] = W[k] * d; v += b[k] * d; }
+      T[ti] = { tpl, b, v, full, cands: [] };
+    }
+    const invSx = 1 / im.sx, invSy = 1 / im.sy;
+    for (let ai = 0; ai < angs.length; ai++) {
+      const th = pth + angs[ai] * DEG, ux = Math.sin(th), uy = Math.cos(th);
+      for (let k = 0; k < n; k++) { const u = this.gU[idx[k]], v = this.gV[idx[k]] * this.sv; ox[k] = (ux * u + uy * v) * invSx; oy[k] = (uy * u - ux * v) * invSy; }
       for (let dy = -R; dy <= R; dy += st) for (let dx = -R; dx <= R; dx += st) {
-        if (dx * dx + dy * dy > R * R) continue;
-        const X = px + dx, Y = py + dy, bx = (X + 0.5 - im.x0) / im.sx - 0.5, by = (Y + 0.5 - im.y0) / im.sy - 0.5;
+        const d2 = dx * dx + dy * dy;
+        if (d2 > R2) continue;
+        const X = px + dx, Y = py + dy, bx = (X + 0.5 - im.x0) * invSx - 0.5, by = (Y + 0.5 - im.y0) * invSy - 0.5;
         let full = true, m = 0, v = 0;
         for (let k = 0; k < n; k++) {
           const x = bx + ox[k], y = by + oy[k];
@@ -201,14 +217,32 @@ export class PenPoseTracker {
           p[k] = q; m += W[k] * q; v += W[k] * q * q;
         }
         v -= (m * m) / sw;
-        const off = offScale * Math.hypot(dx, dy), pen = penalty ? penalty(X, Y) : 0;
-        for (const t of T) {
+        const off = offScale * Math.sqrt(d2), pen = penalty ? penalty(X, Y) : 0;
+        for (let ti = 0; ti < nTpls; ti++) {
+          const t = T[ti];
           let raw;
-          if (full && t.full) { let c = 0; for (let k = 0; k < n; k++) c += t.b[k] * p[k]; raw = v > 1e-3 && t.v > 1e-3 ? c / Math.sqrt(v * t.v) : -1; } else raw = this.ncc(p, t.tpl, idx);
+          if (full && t.full) {
+            const tb = t.b;
+            let c = 0;
+            for (let k = 0; k < n; k++) c += tb[k] * p[k];
+            raw = v > 1e-3 && t.v > 1e-3 ? c / Math.sqrt(v * t.v) : -1;
+          } else {
+            raw = this.ncc(p, t.tpl, idx);
+          }
           const s = raw - off - (raw < 0.85 ? pen : 0), cands = t.cands;
-          if (cands.length < 4 || s > cands[cands.length - 1].s) {
-            const near = cands.find((c) => Math.hypot(c.x - X, c.y - Y) < sepPx);
-            if (near) { if (s > near.s) { near.s = s; near.x = X; near.y = Y; near.th = th; } } else cands.push({ s, x: X, y: Y, th });
+          const clen = cands.length;
+          if (clen < 4 || s > cands[clen - 1].s) {
+            let near = null;
+            for (let ci = 0; ci < clen; ci++) {
+              const cc = cands[ci];
+              const ddx = cc.x - X, ddy = cc.y - Y;
+              if (ddx * ddx + ddy * ddy < sepPx2) { near = cc; break; }
+            }
+            if (near) {
+              if (s > near.s) { near.s = s; near.x = X; near.y = Y; near.th = th; }
+            } else {
+              cands.push({ s, x: X, y: Y, th });
+            }
             cands.sort((a, b) => b.s - a.s);
             if (cands.length > 4) cands.pop();
           }
@@ -229,11 +263,25 @@ export class PenPoseTracker {
     } else {
       P = new Float32Array(len);
     }
+    const g = im.g, iw = im.w, w1 = iw - 1, h1 = im.h - 1;
+    const invSx = 1 / im.sx, invSy = 1 / im.sy;
+    const bx0 = (x + 0.5 - im.x0) * invSx - 0.5;
+    const by0 = (y + 0.5 - im.y0) * invSy - 0.5;
+    const uxs = ux * invSx, uys = uy * invSy;
+    const vStep = vm * 0.25;
+    const vxs = uy * vStep * invSx, vys = -ux * vStep * invSy;
     for (let u = u0; u <= u1; u++) {
+      let fx = bx0 + uxs * u - 4 * vxs;
+      let fy = by0 + uys * u - 4 * vys;
       let s = 0, n = 0;
       for (let k = -4; k <= 4; k++) {
-        const v = (k / 4) * vm, q = PenPoseTracker.at(im, x + ux * u + uy * v, y + uy * u - ux * v);
-        if (q === q) { s += q; n++; }
+        if (fx >= 0 && fy >= 0 && fx < w1 && fy < h1) {
+          const ix = fx | 0, iy = fy | 0, a = fx - ix, b = fy - iy, o = iy * iw + ix;
+          s += (g[o] * (1 - a) + g[o + 1] * a) * (1 - b) + (g[o + iw] * (1 - a) + g[o + iw + 1] * a) * b;
+          n++;
+        }
+        fx += vxs;
+        fy += vys;
       }
       P[u - u0] = n > 4 ? s / n : NaN;
     }
@@ -751,17 +799,24 @@ export class PenPoseTracker {
           const lm = 36 * sRes + this.halfW;
           const hdIm = this.grab(Math.min(bx, bx + bEx) - lm, by - lm, Math.max(bx, bx + bEx) + lm, by + bEy + lm, bf, sample);
           if (hdIm) {
-            const pHd = this.refine(hdIm, best.tpl, bx, by, bth, 10);
+            // grab() overwrites shared this._bufG, invalidating epiIm immediately!
+            activeIm = hdIm;
+            let hdOk = false;
+            const pHd = this.refine(hdIm, best.tpl, bx, by, bth, 10, this.endOk && !best.free);
             if (pHd && Math.hypot(pHd.x - bx, pHd.y - by) < 16 * sRes && Math.abs(pHd.th) <= 78 * DEG && pHd.y < bfYMax) {
               const patch = this.samplePatch(hdIm, pHd.x, pHd.y, pHd.th, null, this._patchFull);
               if (this.patchStd(patch) >= minStd) {
                 const sHd = this.ncc(patch, best.tpl);
                 if (sHd >= need) {
                   this._bestPatch.set(patch);
-                  best = { x: pHd.x, y: pHd.y, th: pHd.th, s: sHd, patch: this._bestPatch, tpl: best.tpl };
-                  activeIm = hdIm;
+                  best = { x: pHd.x, y: pHd.y, th: pHd.th, s: sHd, patch: this._bestPatch, tpl: best.tpl, z: best.z, free: best.free };
+                  hdOk = true;
                 }
               }
+            }
+            if (!hdOk) {
+              best = null;
+              activeIm = null;
             }
           }
         }
@@ -776,18 +831,22 @@ export class PenPoseTracker {
       // 1. Two-stage crop: when locked, grab a tight crop first (~3.3x fewer GPU readback pixels!)
       if (this.lostFrames === 0) {
         const mTight = this.halfW + 20 * sRes;
+        const upU = ((this.useEnd && this.end) || (o.back && !this.useEnd)) ? 54 * sRes : 0;
+        const ex0 = Math.sin(this.th) * L, ey0 = Math.cos(this.th) * L;
+        const upX1 = px - Math.sin(pth) * upU, upY1 = py - Math.cos(pth) * upU;
+        const upX2 = this.x - Math.sin(this.th) * upU, upY2 = this.y - Math.cos(this.th) * upU;
         const tightIm = this.grab(
-          Math.min(px, px + ex, this.x, this.x + ex) - mTight,
-          Math.min(py, this.y) - mTight,
-          Math.max(px, px + ex, this.x, this.x + ex) + mTight,
-          Math.max(py + ey, this.y + ey) + mTight,
+          Math.min(px, px + ex, this.x, this.x + ex0, upX1, upX2) - mTight,
+          Math.min(py, this.y, upY1, upY2) - mTight,
+          Math.max(px, px + ex, this.x, this.x + ex0, upX1, upX2) + mTight,
+          Math.max(py + ey, this.y + ey0) + mTight,
           bf,
           sample
         );
         if (tightIm) {
           activeIm = tightIm;
           tryPoseOn(tightIm, { x: px, y: py, th: pth }, this.tpl);
-          if (!best || best.s < 0.88) {
+          if ((!best || best.s < 0.88) && (Math.hypot(px - this.x, py - this.y) > 0.75 * sRes || Math.abs(pth - this.th) > 0.5 * DEG)) {
             tryPoseOn(tightIm, { x: this.x, y: this.y, th: this.th }, this.tpl);
           }
         }
@@ -809,7 +868,32 @@ export class PenPoseTracker {
             return far > 0 ? 0.002 * (far / sRes) ** 2 : 0;
           } : null;
           const found = this.searchGrid(wideIm, px, py, pth, R, st, angs, tpls, epi);
-          found.forEach((cands, k) => { for (const c of cands) tryPoseOn(wideIm, c, tpls[k], 0.02); });
+          const merged = [];
+          for (let k = 0; k < found.length; k++) {
+            const tpl = tpls[k];
+            const cands = found[k];
+            for (let ci = 0; ci < cands.length; ci++) merged.push({ c: cands[ci], tpl });
+          }
+          merged.sort((a, b) => b.c.s - a.c.s);
+          const dedup = [];
+          const dupPx2 = (3.5 * sRes) * (3.5 * sRes);
+          const dupTh = 4 * DEG;
+          for (let mi = 0; mi < merged.length && dedup.length < 6; mi++) {
+            const item = merged[mi];
+            let isDup = false;
+            for (let di = 0; di < dedup.length; di++) {
+              const dc = dedup[di].c;
+              const ddx = item.c.x - dc.x, ddy = item.c.y - dc.y;
+              if (ddx * ddx + ddy * ddy < dupPx2 && Math.abs(item.c.th - dc.th) < dupTh) {
+                isDup = true;
+                break;
+              }
+            }
+            if (!isDup) dedup.push(item);
+          }
+          for (let di = 0; di < dedup.length; di++) {
+            tryPoseOn(wideIm, dedup[di].c, dedup[di].tpl, 0.02);
+          }
         }
       }
     }
@@ -870,25 +954,35 @@ export class PenPoseTracker {
       this.blind = this.endOk ? 0 : this.blind + 1;
       this.okRun = this.endOk ? (this.okRun || 0) + 1 : 0;
       if (this.okRun >= 15) this.trusted = true;
+    }
+    // Update end profile BEFORE any blind > 8 far-grab overwrites shared this._bufG!
+    if (slide?.ok && slide.cost < 0.3 && activeIm) { // follow lighting, pen roll and the background contrast slowly
+      const E = this.end, n = E.T.length, pad = Math.round(7 * sRes), loUpd = E.u0 - pad;
+      const PUpd = this.profile(activeIm, best.x, best.y, best.th, loUpd, E.u0 + n - 1, true);
+      const i0 = E.u0 - loUpd;
+      for (let k = 0; k < n; k++) { const e = PUpd[i0 + k] - E.T[k]; if (e === e) E.T[k] += 0.05 * e; }
+      let ab = 0, be = 0; for (let k = 2; k <= 6; k++) { ab += PUpd[i0 - Math.round(k * sRes)] / 5; be += PUpd[i0 + Math.round((k - 1) * sRes)] / 5; }
+      if (ab === ab && be === be) E.C += 0.05 * (Math.max(12, Math.abs(ab - be)) - E.C);
+    }
+    if (this.useEnd && this.end && this.trusted && this.blind > 8 && this.blind % 4 === 0) {
       // The end was a good landmark and is gone: the pose may have slid far down a smooth barrel. Look for the end further up now and then
-      if (this.useEnd && this.trusted && this.blind > 8 && this.blind % 4 === 0) {
-        const reach = Math.round(200 * sRes), ux = Math.sin(best.th), uy = Math.cos(best.th), m = 24 * sRes, xs = [best.x - ux * reach, best.x + ux * 50 * sRes];
-        const im = this.grab(Math.min(...xs) - m, best.y - uy * reach - m, Math.max(...xs) + m, best.y + 50 * sRes + m, bf, sample);
-        const far = im && this.endShift(im, best.x, best.y, best.th, reach);
-        const hit = far && far.cost < 0.45 && far.side > 0.2 && far.gain > 0.1 && far.s < -5 * sRes, twice = hit && this.farHit;
-        this.farHit = hit;
-        if (hit) {
-          const q = this.refine(im, this.anchor, best.x + ux * far.s, best.y + uy * far.s, best.th, 10, true);
-          const qValid = q && q.x >= 0 && q.x < this.hdW && q.y >= 0 && q.y < bfYMax && Math.abs(q.th) <= 78 * DEG && Math.abs(q.th - best.th) < 8 * DEG;
-          const patch = qValid ? this.samplePatch(im, q.x, q.y, q.th, null, this._patchFull) : null, sq = patch && this.patchStd(patch) >= minStd ? this.ncc(patch, this.anchor) : -1;
-          if (sq > (twice ? 0.6 : 0.85)) {
-            this._bestPatch.set(patch);
-            best = { x: q.x, y: q.y, th: q.th, s: sq, patch: this._bestPatch, tpl: this.anchor };
-            this.tpl = sq > 0.7 ? this.anchor.slice() : this._fillPatchNaNs(patch.slice());
-            this.farHit = false;
-            this.endCosts = [far.cost]; this.endOk = true; this.blind = 0; slide = null;
-            this.trusted = false; this.okRun = 0; // no second leap before the end has been seen for a while again
-          }
+      const reach = Math.round(200 * sRes), ux = Math.sin(best.th), uy = Math.cos(best.th), m = 24 * sRes, xs = [best.x - ux * reach, best.x + ux * 50 * sRes];
+      const im = this.grab(Math.min(...xs) - m, best.y - uy * reach - m, Math.max(...xs) + m, best.y + 50 * sRes + m, bf, sample);
+      if (im) activeIm = im;
+      const far = im && this.endShift(im, best.x, best.y, best.th, reach);
+      const hit = far && far.cost < 0.45 && far.side > 0.2 && far.gain > 0.1 && far.s < -5 * sRes, twice = hit && this.farHit;
+      this.farHit = hit;
+      if (hit) {
+        const q = this.refine(im, this.anchor, best.x + ux * far.s, best.y + uy * far.s, best.th, 10, true);
+        const qValid = q && q.x >= 0 && q.x < this.hdW && q.y >= 0 && q.y < bfYMax && Math.abs(q.th) <= 78 * DEG && Math.abs(q.th - best.th) < 8 * DEG;
+        const patch = qValid ? this.samplePatch(im, q.x, q.y, q.th, null, this._patchFull) : null, sq = patch && this.patchStd(patch) >= minStd ? this.ncc(patch, this.anchor) : -1;
+        if (sq > (twice ? 0.6 : 0.85)) {
+          this._bestPatch.set(patch);
+          best = { x: q.x, y: q.y, th: q.th, s: sq, patch: this._bestPatch, tpl: this.anchor };
+          this.tpl = sq > 0.7 ? this.anchor.slice() : this._fillPatchNaNs(patch.slice());
+          this.farHit = false;
+          this.endCosts = [far.cost]; this.endOk = true; this.blind = 0; slide = null;
+          this.trusted = false; this.okRun = 0; // no second leap before the end has been seen for a while again
         }
       }
     }
@@ -904,15 +998,6 @@ export class PenPoseTracker {
       }
       const b0 = this.bank[this.bank.length - 1];
       if (best.s > 0.85 && this.ncc(this.tpl, b0) < 0.8) { this.bank.push(this.tpl.slice()); if (this.bank.length > 6) this.bank.splice(1, 1); }
-    }
-
-    if (slide?.ok && slide.cost < 0.3 && activeIm) { // follow lighting, pen roll and the background contrast slowly
-      const E = this.end, n = E.T.length, pad = Math.round(7 * sRes), loUpd = E.u0 - pad;
-      const PUpd = this.profile(activeIm, best.x, best.y, best.th, loUpd, E.u0 + n - 1, true);
-      const i0 = E.u0 - loUpd;
-      for (let k = 0; k < n; k++) { const e = PUpd[i0 + k] - E.T[k]; if (e === e) E.T[k] += 0.05 * e; }
-      let ab = 0, be = 0; for (let k = 2; k <= 6; k++) { ab += PUpd[i0 - Math.round(k * sRes)] / 5; be += PUpd[i0 + Math.round((k - 1) * sRes)] / 5; }
-      if (ab === ab && be === be) E.C += 0.05 * (Math.max(12, Math.abs(ab - be)) - E.C);
     }
     const fresh = this.lostFrames === 0;
     this.vx = fresh ? best.x - this.x : 0; this.vy = fresh ? best.y - this.y : 0; this.vth = fresh ? best.th - this.th : 0;

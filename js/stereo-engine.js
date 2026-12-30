@@ -1358,7 +1358,34 @@ export class StereoCalibrator {
       const step = a.length / Math.min(n, a.length);
       return Array.from({ length: Math.min(n, a.length) }, (_, i) => a[Math.floor(i * step)]);
     };
-    const parts = [[wave, pick(wave[1], 150, 0.02)], [pivot, pick(pivot[1], 70, 0.03)], [horiz, pick(horiz[1], 40, 0.16)], [vert, pick(vert[1], 40, 0.16)]];
+    const rs1Init = useRS ? { tReadMs: x0.tRead1Ms, imgH: this.cam1.h } : null;
+    const rs2Init = useRS ? { tReadMs: x0.tRead2Ms, imgH: this.cam2.h } : null;
+    const pickOnPlane = (streams, n, cut = 0.16) => {
+      const s1 = streams[0], s2 = streams[1];
+      if (!this.plane) return pick(s2, n, cut);
+      const maxZMm = Math.max(1.5, (this.plane.zThreshMm ?? 1.0) * 1.25);
+      const Lu0 = this.penScale.Lu;
+      const contact = [];
+      for (const q of s2) {
+        if (!q.valid) continue;
+        const tc = useRS ? rowCapTimestamp(q.t, q.y, this.cam2.h, x0.tRead2Ms) : q.t;
+        const b = (useRS && resampleStreamAt(s2, tc, 120, rs2Init)) || q;
+        const a = resampleStreamAt(s1, tc - x0.dt0Ms, 120, rs1Init);
+        if (!a) continue;
+        const tri = triangulateCapRays(this.cam1, this.cam2, x0.R, x0.t, a.x, a.y, b.x, b.y, x0.du2Px, b.ux, b.uy);
+        if (!tri.valid) continue;
+        const bar = intersectBarrelPlanes(this.cam1, this.cam2, x0.R, a.x, a.y, a.ux, a.uy, b.x, b.y, b.ux, b.uy, x0.du2Px);
+        if (!bar) continue;
+        const nib0 = add3(tri.T, scale3(bar.d, Lu0));
+        const zMm = dot3(sub3(nib0, this.plane.p0), this.plane.np) * B0;
+        if (zMm <= maxZMm && zMm >= -maxZMm * 2.5) contact.push(q);
+      }
+      if (contact.length < 12) return pick(s2, n, cut);
+      const cnt = Math.min(n, contact.length);
+      const step = contact.length / cnt;
+      return Array.from({ length: cnt }, (_, i) => contact[Math.floor(i * step)]);
+    };
+    const parts = [[wave, pick(wave[1], 150, 0.02)], [pivot, pick(pivot[1], 70, 0.03)], [horiz, pickOnPlane(horiz, 40, 0.16)], [vert, pickOnPlane(vert, 40, 0.16)]];
     const huber = (r, d) => (Math.abs(r) <= d ? r : Math.sign(r) * Math.sqrt(2 * d * Math.abs(r) - d * d));
     const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
     // p = turn (3), direction (2), click height px, time offset ms, readout 1 and 2 ms, log scale
@@ -1964,6 +1991,31 @@ export class StereoReconstructor {
     this.calib = calib;
     this._rebuildGeoCache();
     this.resetState();
+  }
+
+  /**
+   * Update calibration pose in place (e.g. after 3-DOF bump recovery) while preserving
+   * learned online clock drift (`dt0DriftMs`), ring buffers (`buf1`, `buf2`), and writer
+   * grip-lean statistics (`meanTx`, `meanTy`), clearing only stale bump-alert state.
+   */
+  updateCalibrationPose(calib) {
+    this.calib = calib;
+    this._rebuildGeoCache();
+    this.badMissStreak = 0;
+    this.bumpWarning = false;
+    this.bumpAlert = false;
+    this.lastMissMm = 0;
+    if (this._drift) {
+      this._resetDriftBatch(null);
+      this._drift.lastObs1 = null;
+    }
+    if (this._live) {
+      this._live.initialized = false;
+      this._live.lastT = null;
+      this._live.lastSample = null;
+      this._live.reacquireGrace = 0;
+      setInitialP(this._live.P);
+    }
   }
 
   _rebuildGeoCache() {
@@ -2773,20 +2825,60 @@ export class StereoReconstructor {
   reconstructSeries(stream1, stream2) {
     if (!this.calib || !this.geo || stream2.length < 4) return [];
     const dt0Ms = this.dt0Ms;
-    const { cam2, rs1, rs2, tRead2Ms } = this.geo;
+    const { cam1, cam2, rs1, rs2, tRead1Ms, tRead2Ms } = this.geo;
+
+    // Build Cam-2 timeline and splice valid Cam-1 physical timestamps across > 45 ms Cam-2
+    // frame-drop gaps (and leading/trailing valid Cam-1 beyond Cam-2) so 1-cam RTS preserves
+    // Cam-1 strokes across Continuity Camera delivery hiccups!
+    const cam1Times = [];
+    for (let j = 0; j < stream1.length; j++) {
+      const s1Raw = stream1[j];
+      if (!s1Raw?.valid) continue;
+      const t1 = rowCapTimestamp(s1Raw.t, s1Raw.y, cam1.h, tRead1Ms) + dt0Ms;
+      if (Number.isFinite(t1)) cam1Times.push(t1);
+    }
+    if (cam1Times.length > 1) cam1Times.sort((a, b) => a - b);
+
+    const timeline = [];
+    let c1Ptr = 0;
+    const pushCam1Range = (tLo, tHi) => {
+      while (c1Ptr < cam1Times.length && cam1Times[c1Ptr] <= tLo) c1Ptr++;
+      while (c1Ptr < cam1Times.length && cam1Times[c1Ptr] < tHi) {
+        timeline.push({ tTarget: cam1Times[c1Ptr], s2Raw: null, srcIdx: -1 });
+        c1Ptr++;
+      }
+    };
+
+    let prevT2 = null;
+    for (let i = 0; i < stream2.length; i++) {
+      const s2Raw = stream2[i];
+      const t2 = s2Raw.valid ? rowCapTimestamp(s2Raw.t, s2Raw.y, cam2.h, tRead2Ms) : s2Raw.t;
+      if (prevT2 === null) {
+        // Leading valid Cam-1 frames strictly before Cam-2 starts
+        pushCam1Range(-Infinity, t2 - 20);
+      } else if (t2 - prevT2 > 45) {
+        // Internal Cam-2 delivery gap > 45 ms: splice valid Cam-1 frames in (prevT2 + 20, t2 - 20)
+        pushCam1Range(prevT2 + 20, t2 - 20);
+      }
+      timeline.push({ tTarget: t2, s2Raw, srcIdx: i });
+      prevT2 = t2;
+    }
+    if (prevT2 !== null) {
+      // Trailing valid Cam-1 frames strictly after Cam-2 ends
+      pushCam1Range(prevT2 + 20, Infinity);
+    }
 
     const localState = this._createFilterState();
     const localWatchdog = { badMissStreak: 0, bumpWarning: false, lastMissMm: 0 };
     const steps = [];
 
-    for (let i = 0; i < stream2.length; i++) {
-      const s2Raw = stream2[i];
-      const tTarget = s2Raw.valid ? rowCapTimestamp(s2Raw.t, s2Raw.y, cam2.h, tRead2Ms) : s2Raw.t;
+    for (let k = 0; k < timeline.length; k++) {
+      const { tTarget, s2Raw, srcIdx } = timeline[k];
       const s1 = resampleStreamAt(stream1, tTarget - dt0Ms, 120, rs1);
-      const s2 = s2Raw.valid ? resampleStreamAt(stream2, tTarget, 120, rs2) : null;
+      const s2 = s2Raw && s2Raw.valid ? resampleStreamAt(stream2, tTarget, 120, rs2) : null;
       const step = this._stepIEKF(localState, tTarget, s1, s2, localWatchdog, true, false);
       if (step && !step.reused && step.sample && step.sample.valid) {
-        steps.push({ ...step, _srcIdx: i });
+        steps.push({ ...step, _srcIdx: srcIdx });
       }
     }
 
@@ -3137,7 +3229,7 @@ export function captureBackgroundPatches(
   gray,
   w,
   h,
-  { horizonY, marginFrac = 0.28, maxPatches = 24, patchR = 6 } = {}
+  { horizonY, marginFrac = 0.28, maxPatches = 24, patchR = 6, excludeRect = null } = {}
 ) {
   if (!gray || !(w > 2 * patchR + 4) || !(h > 2 * patchR + 4)) {
     return { w: w | 0, h: h | 0, patchR, horizonY: 0, patches: [] };
@@ -3151,6 +3243,12 @@ export function captureBackgroundPatches(
   if (maxY < pad) {
     return { w, h, patchR, horizonY: horizonYPx, patches: [] };
   }
+  const hasExcl =
+    Boolean(excludeRect) &&
+    Number.isFinite(excludeRect.x0) &&
+    Number.isFinite(excludeRect.y0) &&
+    Number.isFinite(excludeRect.x1) &&
+    Number.isFinite(excludeRect.y1);
 
   const side = 2 * patchR + 1;
   const area = side * side;
@@ -3163,6 +3261,15 @@ export function captureBackgroundPatches(
   const cands = [];
   for (let y = pad; y <= maxY; y += step) {
     for (let x = pad; x <= w - 1 - pad; x += step) {
+      if (
+        hasExcl &&
+        x + patchR >= excludeRect.x0 &&
+        x - patchR <= excludeRect.x1 &&
+        y + patchR >= excludeRect.y0 &&
+        y - patchR <= excludeRect.y1
+      ) {
+        continue;
+      }
       let sxx = 0, syy = 0, sxy = 0;
       for (let dy = -patchR; dy <= patchR; dy += gStep) {
         const rowOff = (y + dy) * w;
@@ -3254,9 +3361,10 @@ export function captureBackgroundPatches(
 }
 
 /**
- * Match saved static background patches against a current grayscale frame via exact integral-image
- * ZNCC search in `+-searchR`, 3-point parabolic sub-pixel refinement, and deterministic 2-point
- * rigid+roll RANSAC + MAD consensus rejection against moving foreground (head/shoulders/hand).
+ * Match saved static background patches against a current grayscale frame via 2-step coarse+fine
+ * integral-image ZNCC search in `+-searchR`, parabolic + 4-step LK sub-pixel refinement, and
+ * deterministic 2-ray closed-form SO(3) triad RANSAC + MAD consensus rejection against moving
+ * foreground (head/shoulders/hand). Handles full perspective keystone bumps up to 12°.
  * Requires >= 8 inliers spanning > 35% of frame width.
  */
 export function matchBackgroundPatches(
@@ -3264,7 +3372,7 @@ export function matchBackgroundPatches(
   gray,
   w,
   h,
-  { searchR = 20, minZncc = 0.72, fullW = null, fullH = null } = {}
+  { searchR = 44, minZncc = 0.72, fullW = null, fullH = null, cam = null } = {}
 ) {
   const empty = { ok: false, inliers: 0, total: refModel?.patches?.length || 0, spanFrac: 0, medianShiftPx: 0, shiftX: 0, shiftY: 0, pairs: [] };
   if (!refModel || !Array.isArray(refModel.patches) || refModel.patches.length < 8 || !gray) return empty;
@@ -3344,19 +3452,41 @@ export function matchBackgroundPatches(
     const minY = Math.max(patchR, p.y - searchR);
     const maxY = Math.min(h - 1 - patchR, p.y + searchR);
 
-    let bestScore = -2;
-    let bestX = p.x;
-    let bestY = p.y;
-    for (let cy = minY; cy <= maxY; cy++) {
-      for (let cx = minX; cx <= maxX; cx++) {
+    // 2-step coarse (step=2) + fine (±1 px) integral-image ZNCC search (~4x faster & reaches ±44 px / 12° bumps)
+    let c1Score = -2, c1X = p.x, c1Y = p.y;
+    let c2Score = -2, c2X = p.x, c2Y = p.y;
+    for (let cy = minY; cy <= maxY; cy += 2) {
+      for (let cx = minX; cx <= maxX; cx += 2) {
         const s = evalZncc(p.patch, cx, cy);
-        if (s > bestScore) {
-          bestScore = s;
-          bestX = cx;
-          bestY = cy;
+        if (s > c1Score) {
+          if (Math.abs(cx - c1X) >= 4 || Math.abs(cy - c1Y) >= 4) {
+            c2Score = c1Score; c2X = c1X; c2Y = c1Y;
+          }
+          c1Score = s; c1X = cx; c1Y = cy;
+        } else if (s > c2Score && (Math.abs(cx - c1X) >= 4 || Math.abs(cy - c1Y) >= 4)) {
+          c2Score = s; c2X = cx; c2Y = cy;
         }
       }
     }
+    let bestScore = c1Score;
+    let bestX = c1X;
+    let bestY = c1Y;
+    const refinePeak = (px0, py0) => {
+      const fMinX = Math.max(minX, px0 - 1), fMaxX = Math.min(maxX, px0 + 1);
+      const fMinY = Math.max(minY, py0 - 1), fMaxY = Math.min(maxY, py0 + 1);
+      for (let cy = fMinY; cy <= fMaxY; cy++) {
+        for (let cx = fMinX; cx <= fMaxX; cx++) {
+          const s = evalZncc(p.patch, cx, cy);
+          if (s > bestScore) {
+            bestScore = s;
+            bestX = cx;
+            bestY = cy;
+          }
+        }
+      }
+    };
+    refinePeak(c1X, c1Y);
+    if (c2Score > c1Score - 0.12 && c2Score > minZncc - 0.25) refinePeak(c2X, c2Y);
     if (bestScore < minZncc) continue;
 
     // 3-point parabolic sub-pixel seed + 4-step gain/bias-invariant Gauss-Newton (Lucas-Kanade) refinement
@@ -3452,37 +3582,71 @@ export function matchBackgroundPatches(
     return { ...empty, inliers: rawMatches.length };
   }
 
-  // Deterministic 2-point RANSAC over linearized 3-DOF rotation flow (tx, ty, wz):
-  //   dx(x, y) ≈ tx - wz * (y - cy),  dy(x, y) ≈ ty + wz * (x - cx)
-  // Handles pitch, yaw, roll, and combined bumps while rejecting moving head/shoulders!
-  const cxImg = w * 0.5;
-  const cyImg = h * 0.5;
+  // Deterministic 2-point RANSAC directly over exact closed-form SO(3) 2-ray triads:
+  //   e1 = norm(rA + rB), e3 = norm(rA x rB), e2 = e3 x e1, dR = T1 * T0^T (det = +1, zero SVD in loop!).
+  // Handles full perspective yaw/pitch/roll keystone up to 12° while rejecting moving head/shoulders!
+  const camLow = makeIntrinsics(w, h, 0.74, cam);
+  const r0s = rawMatches.map((m) => pixelToRay(camLow, m.x0, m.y0));
+  const r1s = rawMatches.map((m) => pixelToRay(camLow, m.x1, m.y1));
   const ransacTol = Math.max(1.5, 0.008 * w);
+  const angPairTol = (2.5 * ransacTol) / Math.max(1, camLow.f);
+  const minTrace16Deg = 1 + 2 * Math.cos(16 * DEG);
   let bestInlIdx = [];
   let bestScore = -1;
 
   for (let i = 0; i < rawMatches.length; i++) {
-    const mi = rawMatches[i];
-    const rxi = mi.x0 - cxImg;
-    const ryi = mi.y0 - cyImg;
+    const r0i = r0s[i];
+    const r1i = r1s[i];
     for (let j = i + 1; j < rawMatches.length; j++) {
-      const mj = rawMatches[j];
-      const drx = mj.x0 - cxImg - rxi;
-      const dry = mj.y0 - cyImg - ryi;
-      const den = drx * drx + dry * dry;
-      if (den < 100) continue;
-      const wzRaw = ((mj.dy - mi.dy) * drx - (mj.dx - mi.dx) * dry) / den;
-      const wz = Math.max(-0.25, Math.min(0.25, wzRaw));
-      const tx = 0.5 * (mi.dx + wz * ryi + mj.dx + wz * (mj.y0 - cyImg));
-      const ty = 0.5 * (mi.dy - wz * rxi + mj.dy - wz * (mj.x0 - cxImg));
+      const r0j = r0s[j];
+      const r1j = r1s[j];
+      const c0 = cross3(r0i, r0j);
+      const s0 = norm3(c0);
+      if (s0 < 0.08) continue;
+      const c1 = cross3(r1i, r1j);
+      const s1 = norm3(c1);
+      if (s1 < 0.06) continue;
+
+      // Rigid rotation preserves inter-ray angle: reject inconsistent outlier pairs in O(1)
+      const ang0 = Math.acos(Math.max(-1, Math.min(1, dot3(r0i, r0j))));
+      const ang1 = Math.acos(Math.max(-1, Math.min(1, dot3(r1i, r1j))));
+      if (Math.abs(ang0 - ang1) > angPairTol) continue;
+
+      const e10 = normalize3(add3(r0i, r0j));
+      const e30 = scale3(c0, 1 / s0);
+      const e20 = cross3(e30, e10);
+
+      const e11 = normalize3(add3(r1i, r1j));
+      const e31 = scale3(c1, 1 / s1);
+      const e21 = cross3(e31, e11);
+
+      // dR = T1 * T0^T where T = [e1, e2, e3]
+      const dR = [
+        [
+          e11[0] * e10[0] + e21[0] * e20[0] + e31[0] * e30[0],
+          e11[0] * e10[1] + e21[0] * e20[1] + e31[0] * e30[1],
+          e11[0] * e10[2] + e21[0] * e20[2] + e31[0] * e30[2],
+        ],
+        [
+          e11[1] * e10[0] + e21[1] * e20[0] + e31[1] * e30[0],
+          e11[1] * e10[1] + e21[1] * e20[1] + e31[1] * e30[1],
+          e11[1] * e10[2] + e21[1] * e20[2] + e31[1] * e30[2],
+        ],
+        [
+          e11[2] * e10[0] + e21[2] * e20[0] + e31[2] * e30[0],
+          e11[2] * e10[1] + e21[2] * e20[1] + e31[2] * e30[1],
+          e11[2] * e10[2] + e21[2] * e20[2] + e31[2] * e30[2],
+        ],
+      ];
+      if (dR[0][0] + dR[1][1] + dR[2][2] < minTrace16Deg) continue;
 
       const inl = [];
       let score = 0;
       for (let k = 0; k < rawMatches.length; k++) {
+        const proj = projectPoint(camLow, mul3x3Vec(dR, r0s[k]));
+        if (!proj) continue;
         const mk = rawMatches[k];
-        const px = tx - wz * (mk.y0 - cyImg);
-        const py = ty + wz * (mk.x0 - cxImg);
-        const err = Math.hypot(mk.dx - px, mk.dy - py);
+        const err = Math.hypot(proj[0] - mk.x1, proj[1] - mk.y1);
         if (err <= ransacTol) {
           inl.push(k);
           score += 1 - (err * err) / (ransacTol * ransacTol);
@@ -3495,43 +3659,26 @@ export function matchBackgroundPatches(
     }
   }
 
-  // Closed-form LS refit of (tx, ty, wz) + MAD outlier refinement on best consensus
-  const fitFlow = (indices) => {
-    const n = indices.length;
-    if (n < 3) return { tx: 0, ty: 0, wz: 0 };
-    let mRx = 0, mRy = 0, mDx = 0, mDy = 0;
-    for (const idx of indices) {
-      const m = rawMatches[idx];
-      mRx += m.x0 - cxImg;
-      mRy += m.y0 - cyImg;
-      mDx += m.dx;
-      mDy += m.dy;
-    }
-    mRx /= n; mRy /= n; mDx /= n; mDy /= n;
-    let num = 0, den = 0;
-    for (const idx of indices) {
-      const m = rawMatches[idx];
-      const rx = m.x0 - cxImg - mRx;
-      const ry = m.y0 - cyImg - mRy;
-      const ddx = m.dx - mDx;
-      const ddy = m.dy - mDy;
-      num += ddy * rx - ddx * ry;
-      den += rx * rx + ry * ry;
-    }
-    const wz = den > 1e-6 ? Math.max(-0.25, Math.min(0.25, num / den)) : 0;
-    const tx = mDx + wz * mRy;
-    const ty = mDy - wz * mRx;
-    return { tx, ty, wz };
-  };
-
+  // Exact Wahba/Procrustes SO(3) refit on RANSAC consensus + MAD outlier refinement
   let inlIdx = bestInlIdx;
   if (inlIdx.length >= 4) {
-    const flow = fitFlow(inlIdx);
-    const errs = rawMatches.map((m) =>
-      Math.hypot(m.dx - (flow.tx - flow.wz * (m.y0 - cyImg)), m.dy - (flow.ty + flow.wz * (m.x0 - cxImg)))
-    );
-    const inlErrs = inlIdx.map((idx) => errs[idx]);
-    const medErr = medianSorted(inlErrs);
+    const B = [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
+    for (const idx of inlIdx) {
+      const r0 = r0s[idx], r1 = r1s[idx];
+      for (let a = 0; a < 3; a++) for (let b = 0; b < 3; b++) B[a][b] += r1[a] * r0[b];
+    }
+    const { U, V } = svd3x3(B);
+    const Vt = transpose3(V);
+    let dRRefit = mul3x3(U, Vt);
+    if (det3(dRRefit) < 0) {
+      dRRefit = mul3x3(U.map((row) => [row[0], row[1], -row[2]]), Vt);
+    }
+    const errs = rawMatches.map((m, k) => {
+      const proj = projectPoint(camLow, mul3x3Vec(dRRefit, r0s[k]));
+      return proj ? Math.hypot(proj[0] - m.x1, proj[1] - m.y1) : Infinity;
+    });
+    const inlErrs = inlIdx.map((idx) => errs[idx]).filter(Number.isFinite);
+    const medErr = inlErrs.length ? medianSorted(inlErrs) : 1.0;
     const madTol = Math.max(1.2, Math.min(3.0, 3.0 * 1.4826 * Math.max(0.15, medErr)));
     const refined = [];
     for (let k = 0; k < rawMatches.length; k++) {
@@ -3664,5 +3811,9 @@ export function applyCameraBumpRotation(calib, camIndex, dR) {
     if (calib.ey) next.ey = mul3x3Vec(dR, calib.ey);
     if (calib.np) next.np = mul3x3Vec(dR, calib.np);
   }
+  next.bumpRecoveries = [
+    ...(Array.isArray(calib.bumpRecoveries) ? calib.bumpRecoveries : []),
+    { camIndex, dR: dR.map((row) => [...row]) },
+  ];
   return next;
 }

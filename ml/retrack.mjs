@@ -20,7 +20,7 @@ import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { PenPoseTracker } from '../js/pen-pose-tracker.js';
-import { StereoCalibrator, StereoReconstructor, makeIntrinsics } from '../js/stereo-engine.js';
+import { StereoCalibrator, StereoReconstructor, makeIntrinsics, applyCameraBumpRotation } from '../js/stereo-engine.js';
 import { PassageKinematicsRecorder } from '../js/kinematics.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url)), ROOT = path.resolve(HERE, '..');
@@ -52,8 +52,7 @@ try:
         i = len(ct)
         ct.append(cap.get(cv2.CAP_PROP_POS_MSEC))
         size = (f.shape[1], f.shape[0])
-        f16 = f.astype(np.uint16)
-        g = ((29 * f16[..., 0] + 150 * f16[..., 1] + 77 * f16[..., 2] + 128) >> 8).astype(np.uint8)
+        g = cv2.cvtColor(f, cv2.COLOR_BGR2GRAY)
         if i % stride == 0:
             fr[i] = g
             if len(fr) >= 120:
@@ -94,8 +93,7 @@ else:
         while True:
             ok, f = cap.read()
             if not ok: break
-            f16 = f.astype(np.uint16)
-            sys.stdout.buffer.write(((29 * f16[..., 0] + 150 * f16[..., 1] + 77 * f16[..., 2] + 128) >> 8).astype(np.uint8).tobytes())
+            sys.stdout.buffer.write(cv2.cvtColor(f, cv2.COLOR_BGR2GRAY).tobytes())
     finally:
         cap.release()
 `;
@@ -129,29 +127,35 @@ async function openFilm(file, { rows, startCallMs: call, startMs: event }) {
   } };
 }
 
-let _sampleBuf = new Uint8ClampedArray(0);
+let _sampleBuf = new Uint8Array(0);
 
-/** The app's picture sampler, for a gray frame (reusing a single RGBA scratch buffer). */
+/** The app's picture sampler, for a gray frame (1-channel direct gray crop, zero RGBA round-trip). */
 function sampler(gray, W, H) {
   return ({ normX, normY, normW, normH, blindfoldRatio, maxW, maxH }) => {
     const x0 = Math.max(0, Math.floor(normX * W)), y0 = Math.max(0, Math.floor(normY * H));
     const sw = Math.min(W, Math.ceil((normX + normW) * W)) - x0, sh = Math.min(Math.floor(blindfoldRatio * H), Math.ceil((normY + normH) * H)) - y0;
     if (sw < 16 || sh < 20) return null;
     const k = Math.min(1, maxW / sw, maxH / sh), w = Math.max(16, Math.round(sw * k)), h = Math.max(20, Math.round(sh * k));
-    const need = w * h * 4;
-    if (_sampleBuf.length < need) _sampleBuf = new Uint8ClampedArray(need);
+    const need = w * h;
+    if (_sampleBuf.length < need) _sampleBuf = new Uint8Array(need);
     const data = _sampleBuf.subarray(0, need);
-    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
-      let g;
-      if (w === sw && h === sh) g = gray[(y0 + y) * W + x0 + x];
-      else {
-        const fx = Math.max(0, Math.min(sw - 1.001, ((x + 0.5) * sw) / w - 0.5)), fy = Math.max(0, Math.min(sh - 1.001, ((y + 0.5) * sh) / h - 0.5)), ix = fx | 0, iy = fy | 0, a = fx - ix, b = fy - iy, o = (y0 + iy) * W + x0 + ix;
-        g = Math.round((gray[o] * (1 - a) + gray[o + 1] * a) * (1 - b) + (gray[o + W] * (1 - a) + gray[o + W + 1] * a) * b);
+    if (w === sw && h === sh) {
+      for (let y = 0; y < h; y++) {
+        const srcOff = (y0 + y) * W + x0;
+        data.set(gray.subarray(srcOff, srcOff + w), y * w);
       }
-      const p = (y * w + x) * 4;
-      data[p] = data[p + 1] = data[p + 2] = g; data[p + 3] = 255;
+    } else {
+      for (let y = 0; y < h; y++) {
+        const fy = Math.max(0, Math.min(sh - 1.001, ((y + 0.5) * sh) / h - 0.5));
+        const iy = fy | 0, b = fy - iy, rowBase = (y0 + iy) * W + x0, dstRow = y * w;
+        for (let x = 0; x < w; x++) {
+          const fx = Math.max(0, Math.min(sw - 1.001, ((x + 0.5) * sw) / w - 0.5));
+          const ix = fx | 0, a = fx - ix, o = rowBase + ix;
+          data[dstRow + x] = Math.round((gray[o] * (1 - a) + gray[o + 1] * a) * (1 - b) + (gray[o + W] * (1 - a) + gray[o + W + 1] * a) * b);
+        }
+      }
     }
-    return { imageData: { data, width: w, height: h }, srcX: x0, srcY: y0, srcW: sw, srcH: sh, hdW: W, hdH: H };
+    return { gray: data, width: w, height: h, srcX: x0, srcY: y0, srcW: sw, srcH: sh, hdW: W, hdH: H };
   };
 }
 
@@ -159,7 +163,7 @@ function sampler(gray, W, H) {
 function lockPicture(lock) {
   const v = lock?.view;
   if (!v?.png || !lock.hdW) return null;
-  const code = 'import sys,base64,numpy as np,cv2; im=cv2.imdecode(np.frombuffer(base64.b64decode(sys.stdin.read()),np.uint8),1).astype(np.uint16); sys.stdout.buffer.write(((29*im[...,0]+150*im[...,1]+77*im[...,2]+128)>>8).astype(np.uint8).tobytes())';
+  const code = 'import sys,base64,numpy as np,cv2; im=cv2.imdecode(np.frombuffer(base64.b64decode(sys.stdin.read()),np.uint8),1); sys.stdout.buffer.write(cv2.cvtColor(im,cv2.COLOR_BGR2GRAY).tobytes())';
   const r = spawnSync(python, ['-c', code], { input: v.png.split(',')[1], maxBuffer: 1e8 });
   if (r.status !== 0 || r.stdout.length !== v.w * v.h) return null;
   const g = Buffer.alloc(lock.hdW * lock.hdH, 128);
@@ -248,7 +252,15 @@ async function trackTake(take, { root, meta, clicks, recon, keep = {} }) {
       } else {
         let r = null;
         const peer = cams.find((q) => q !== c)?.last;
-        const prior = recon && peer ? { epipolarPrior: recon.getEpipolarPrior(c.cam === 'cam1' ? 1 : 2, peer, c.bf), stereoMissMm: lastStereoMissMm } : undefined;
+        const prior =
+          recon && peer && Math.abs(t - peer.t) < 150
+            ? {
+                epipolarPrior: recon.getEpipolarPrior(c.cam === 'cam1' ? 1 : 2, peer, c.bf, {
+                  needProbes: (c.tr?.lostFrames ?? 0) > 0,
+                }),
+                stereoMissMm: lastStereoMissMm,
+              }
+            : undefined;
         if (c.k === c.at) {
           r = c.tr ? carryLock(c.tr, c.seed, t, c.bf, S) : null;
           if (!r) {
@@ -438,7 +450,24 @@ async function redo(file, opt) {
   const S = JSON.parse(fs.readFileSync(file)), meta = S.captureMeta || {}, takes = meta.takes || [];
   if (S.source !== 'stereo-3d' || !takes.length) throw new Error('not a two-camera line with saved takes');
   const baseName = path.basename(file);
-  const { model, note, rec } = await calibrationOf(S, opt, baseName), recon = new StereoReconstructor(model), k = new PassageKinematicsRecorder(), say = [];
+  const { model: baseModel, note, rec } = await calibrationOf(S, opt, baseName);
+  let model = baseModel;
+  const solvedFromSteps = Boolean(rec);
+  if (solvedFromSteps && Array.isArray(S.stereoCalib?.bumpRecoveries) && S.stereoCalib.bumpRecoveries.length > 0) {
+    for (const b of S.stereoCalib.bumpRecoveries) {
+      if ((b?.camIndex === 1 || b?.camIndex === 2) && Array.isArray(b.dR) && b.dR.length === 3) {
+        model = applyCameraBumpRotation(model, b.camIndex, b.dR);
+      }
+    }
+  }
+  if (opt.tracks && solvedFromSteps && Number.isFinite(S.stereoCalib?.dt0DriftMs) && S.stereoCalib.dt0DriftMs !== 0) {
+    model = {
+      ...model,
+      dt0Ms: model.dt0Ms + S.stereoCalib.dt0DriftMs,
+      dt0DriftMs: S.stereoCalib.dt0DriftMs,
+    };
+  }
+  const recon = new StereoReconstructor(model), k = new PassageKinematicsRecorder(), say = [];
   k.setConfig({ autoLineWrap: false });
   const newTakes = [], segs = (S.stereoRawLines || []).map((l, i) => [...[l.cam1, l.cam2, (S.lines[i] || []).filter((p) => !p.gap)].map((a) => [a[0]?.t ?? Infinity, a[a.length - 1]?.t ?? -Infinity])]);
   const lockId = meta.calibration?.id ?? baseName;

@@ -71,9 +71,34 @@ for (const [name, prof] of Object.entries(profiles)) {
 }
 
 // OOV char safety check (must NEVER produce NaN)
-lm.setMix(0.75, 0.12, 0.75);
+lm.setMix(0.75, 0.12, 0.75, 0.45);
 const oovLmLp = lm.textLogProb('hello @#!? world 48');
 const oovCtcLp = api.ctcTextLogProb(R[0].lpData, R[0].T, 39, 'hello @#!? 48', lm);
+
+// Calibrated Tsallis (blank-marginalized inverse Hill diversity + target posterior) math verification
+function makeSynFrame(probsMap) {
+  const arr = new Float32Array(39);
+  const pSum = Object.values(probsMap).reduce((a, b) => a + b, 0);
+  const rest = Math.max(1e-7, (1 - pSum) / Math.max(1, 39 - Object.keys(probsMap).length));
+  for (let c = 0; c < 39; c++) arr[c] = Math.log(probsMap[c] ?? rest);
+  return arr;
+}
+function synReading(frames) {
+  const lpData = new Float32Array(frames.length * 39);
+  frames.forEach((fr, i) => lpData.set(fr, i * 39));
+  return { lpData, T: frames.length, C: 39 };
+}
+const cA = lm.sym['a'], cB = lm.sym['b'];
+const sharpR = synReading([makeSynFrame({ 0: 0.99 }), makeSynFrame({ [cA]: 0.96, 0: 0.02 }), makeSynFrame({ 0: 0.99 })]);
+const tie2R = synReading([makeSynFrame({ 0: 0.99 }), makeSynFrame({ [cA]: 0.49, [cB]: 0.49, 0: 0.01 }), makeSynFrame({ 0: 0.99 })]);
+const blankForcedR = synReading([makeSynFrame({ 0: 0.99 }), makeSynFrame({ 0: 0.92, [cA]: 0.03, [cB]: 0.03 }), makeSynFrame({ 0: 0.99 })]);
+const lmOverrideR = synReading([makeSynFrame({ 0: 0.99 }), makeSynFrame({ [cB]: 0.95, [cA]: 0.03, 0: 0.01 }), makeSynFrame({ 0: 0.99 })]);
+const tsallisCalib = {
+  sharp: api.analyzeLineUncertainty(sharpR, 'a', [], null, { temperature: 1 })[0],
+  tie2: api.analyzeLineUncertainty(tie2R, 'a', [], null, { temperature: 1 })[0],
+  blankForced: api.analyzeLineUncertainty(blankForcedR, 'a', [], null, { temperature: 1 })[0],
+  lmOverride: api.analyzeLineUncertainty(lmOverrideR, 'a', [], null, { temperature: 1 })[0],
+};
 
 // Uncertainty (Tsallis alpha=1/3 + CTC Viterbi + WCN top-5) check & timing on real readings
 const uProf = profiles.bigram_num || profiles.stereo || {};
@@ -117,6 +142,7 @@ console.log(JSON.stringify({
     flagged: uFlagged,
     errors: uBad,
     sample: uSample,
+    tsallisCalib,
   },
   results,
 }));
@@ -255,6 +281,7 @@ def main():
             "wordShare": 0.75,
             "floor": 0.12,
             "bigramWeight": 0.75,
+            "eosWeight": 0.45,
             "entropyGateMin": 0.85,
             "entropyRef": 0.75,
         },
@@ -264,7 +291,7 @@ def main():
     assert lx.bigram_size > 0, "Expected models/wordlm.bin to load cleanly in Python WordLexicon"
 
     # Python OOV char safety check
-    lx.set_mix(0.75, 0.12, 0.75)
+    lx.set_mix(0.75, 0.12, 0.75, 0.45)
     py_oov_lm = lx.text_logprob("hello @#!? world 48")
     py_oov_ctc = ctc_text_logprob(X[0], "hello @#!? 48")
     assert np.isfinite(py_oov_lm) and np.isfinite(py_oov_ctc), "Python OOV char safety failed!"
@@ -347,6 +374,13 @@ def main():
             print(f"    {w}")
     if u["errors"] != 0:
         ok = False
+    tc = u.get("tsallisCalib", {})
+    if tc:
+        s_c, t2_c, bf_c, lm_c = tc["sharp"]["conf"], tc["tie2"]["conf"], tc["blankForced"]["conf"], tc["lmOverride"]["conf"]
+        print(f"Calibrated Tsallis check: sharp={s_c:.3f} (flagged={tc['sharp']['flagged']}) | 2-way tie={t2_c:.3f} (flagged={tc['tie2']['flagged']}) | blank-forced={bf_c:.3f} (flagged={tc['blankForced']['flagged']}) | LM-override={lm_c:.3f} (flagged={tc['lmOverride']['flagged']})")
+        if not (s_c > 0.90 and not tc["sharp"]["flagged"] and 0.42 <= t2_c <= 0.56 and tc["tie2"]["flagged"] and bf_c < 0.25 and tc["blankForced"]["flagged"] and lm_c < 0.25 and tc["lmOverride"]["flagged"]):
+            print("ERROR: calibrated Tsallis assertions failed!")
+            ok = False
 
     sys.exit(0 if ok else 1)
 

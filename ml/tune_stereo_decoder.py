@@ -56,6 +56,7 @@ PARAM_KEYS = (
     "wordShare",
     "floor",
     "bigramWeight",
+    "eosWeight",
     "entropyGateMin",
     "entropyRef",
 )
@@ -421,13 +422,14 @@ def main():
         "wordShare": [0.45, 0.60, 0.72, 0.82, 0.88],
         "floor": [0.10, 0.25, 0.45, 0.65, 0.80, 0.85],
         "bigramWeight": [0.0, 0.30, 0.45, 0.60, 0.75, 0.90],
+        "eosWeight": [0.0, 0.15, 0.35, 0.55, 0.80],
         "entropyGateMin": [0.65, 0.80, 0.85, 0.90, 1.0],
         "entropyRef": [0.50, 0.75, 1.0],
     }
 
     seeds = [
-        dict(temperature=1.15, alpha=0.62, beta=0.0, gamma=1.5, wordShare=0.82, floor=0.85, bigramWeight=0.60, entropyGateMin=0.85, entropyRef=1.0),
-        dict(temperature=1.05, alpha=0.55, beta=0.0, gamma=1.5, wordShare=0.82, floor=0.65, bigramWeight=0.75, entropyGateMin=1.0, entropyRef=0.75),
+        dict(temperature=1.15, alpha=0.62, beta=0.0, gamma=1.5, wordShare=0.82, floor=0.45, bigramWeight=0.60, eosWeight=0.35, entropyGateMin=0.85, entropyRef=1.0),
+        dict(temperature=1.05, alpha=0.55, beta=0.0, gamma=1.5, wordShare=0.82, floor=0.25, bigramWeight=0.75, eosWeight=0.35, entropyGateMin=1.0, entropyRef=0.75),
     ]
 
     def objective(r):
@@ -462,7 +464,7 @@ def main():
             cur = eval_batch(pool, [seed], width=32)[0]
             for rd in range(args.rounds):
                 improved = False
-                for p in ("bigramWeight", "wordShare", "floor", "alpha", "beta", "gamma", "temperature", "entropyGateMin", "entropyRef"):
+                for p in ("bigramWeight", "eosWeight", "wordShare", "floor", "alpha", "beta", "gamma", "temperature", "entropyGateMin", "entropyRef"):
                     cands = [{**cur["cfg"], p: v} for v in grids[p]]
                     for r in eval_batch(pool, cands, width=32):
                         d = objective(r) - objective(cur)
@@ -479,7 +481,7 @@ def main():
                     f"penpal={sm['penpal']:.2f}% everyday={sm['everyday_stitched']:.2f}% "
                     f"oov_dig={sm['oov_digits']:.2f}% | "
                     f"T={cur['cfg']['temperature']} a={cur['cfg']['alpha']} b={cur['cfg']['beta']} g={cur['cfg']['gamma']} "
-                    f"w={cur['cfg']['wordShare']} fl={cur['cfg']['floor']} bi={cur['cfg']['bigramWeight']} eg={cur['cfg']['entropyGateMin']}",
+                    f"w={cur['cfg']['wordShare']} fl={cur['cfg']['floor']} bi={cur['cfg']['bigramWeight']} eos={cur['cfg']['eosWeight']} eg={cur['cfg']['entropyGateMin']}",
                     flush=True,
                 )
                 if not improved:
@@ -525,6 +527,21 @@ def main():
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
         meta["decoder"] = win_cfg
         meta["minScorePerChar"] = new_min_spc
+        if not args.mono and isinstance(meta.get("both"), dict):
+            meta["both"] = {
+                **meta["both"],
+                "temperature": win_cfg["temperature"],
+                "alpha": round(max(0.45, win_cfg["alpha"] * 0.9), 2),
+                "beta": 0,
+                "gamma": win_cfg["gamma"],
+                "wordShare": win_cfg["wordShare"],
+                "floor": win_cfg["floor"],
+                "bigramWeight": win_cfg["bigramWeight"],
+                "eosWeight": win_cfg["eosWeight"],
+                "entropyGateMin": win_cfg["entropyGateMin"],
+                "entropyRef": win_cfg["entropyRef"],
+                "minScorePerChar": round(new_min_spc - 0.05, 2),
+            }
         meta_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
         print(f"Wrote winning 'decoder' + 'minScorePerChar' into {meta_path}", flush=True)
 

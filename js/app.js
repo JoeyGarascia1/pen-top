@@ -705,6 +705,11 @@ class PenTopStudioApp {
             this.syncStereoTrackerToWorker();
             this.showToast(this.lockMessage('Cam 2 locked', locked), 6000);
           } else {
+            this.cam2Worker?.postMessage({ type: 'unlock' });
+            this.lastStereoCam2Sample = null;
+            this.lastStereoMissMm = null;
+            this.cam2LockInfo = null;
+            $('btnUnlockStereo')?.classList.add('hidden');
             this.showToast('Click directly on the top of your pen barrel in Cam 2.');
           }
         }
@@ -796,6 +801,7 @@ class PenTopStudioApp {
     $('btnUnlockTarget').addEventListener('click', () => {
       this.directHd.unlock();
       this.vision.unlockTarget();
+      this.clearCam2Prior();
       this.lastStereoCam1Sample = null;
       this.lastStereoCam2Sample = null;
       this.lastStereoMissMm = null;
@@ -907,6 +913,7 @@ class PenTopStudioApp {
           this.updateLockUI();
           this.showToast(this.lockMessage('Locked', directLock), 6000);
         } else if (this.stereoEnabled) {
+          this.clearCam2Prior();
           this.lastStereoCam1Sample = null;
           this.lastStereoMissMm = null;
           this.cam1LockInfo = null;
@@ -914,6 +921,7 @@ class PenTopStudioApp {
           this.updateLockUI();
           this.showToast('Click directly on the top of your pen barrel in Cam 1 (Stereo requires HD barrel lock).');
         } else {
+          this.clearCam2Prior();
           this.vision.lockTargetAtNormalized(normX, normY);
           this.updateLockUI();
           this.showToast('Locked onto pen top');
@@ -1211,6 +1219,7 @@ class PenTopStudioApp {
         if (this.directHd.active || this.vision.targetLock.active) {
           this.directHd.unlock();
           this.vision.unlockTarget();
+          this.clearCam2Prior();
           this.lastStereoCam1Sample = null;
           this.lastStereoCam2Sample = null;
           this.lastStereoMissMm = null;
@@ -1403,12 +1412,13 @@ class PenTopStudioApp {
     this.hudTrail = [];
     this.directHd.unlock();
     this.vision.unlockTarget();
+    this.clearCam2Prior();
     this.lastStereoCam1Sample = null;
     this.lastStereoCam2Sample = null;
     this.lastStereoMissMm = null;
     this.cam1LockInfo = null;
     this.updateLockUI();
-    this.kinematics.stopRecording({ dt0Ms: this.stereoCalibModel?.dt0Ms ?? 0 });
+    this.kinematics.stopRecording({ dt0Ms: this.stereoReconstructor?.dt0Ms ?? this.stereoCalibModel?.dt0Ms ?? 0 });
     this.updateRecordState();
     const oldStream = this.stream;
     this.stream = null;
@@ -1557,7 +1567,8 @@ class PenTopStudioApp {
       const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
       const stopPromises = [];
 
-      this.mediaRecorder = new MediaRecorder(this.stream, mimeType ? { mimeType } : undefined);
+      const recOpts = { ...(mimeType ? { mimeType } : {}), videoBitsPerSecond: TAKE_VIDEO_BPS };
+      this.mediaRecorder = new MediaRecorder(this.stream, recOpts);
       this.mediaRecorder.ondataavailable = (e) => {
         if (e.data && e.data.size > 0) this.clipChunks.push(e.data);
       };
@@ -1568,7 +1579,7 @@ class PenTopStudioApp {
       );
 
       if (hasStereoCam) {
-        this.stereoMediaRecorder = new MediaRecorder(this.stereoStream, mimeType ? { mimeType } : undefined);
+        this.stereoMediaRecorder = new MediaRecorder(this.stereoStream, recOpts);
         this.stereoMediaRecorder.ondataavailable = (e) => {
           if (e.data && e.data.size > 0) this.stereoClipChunks.push(e.data);
         };
@@ -2202,6 +2213,7 @@ class PenTopStudioApp {
   startCalibration(frames = 26) {
     this.directHd.unlock();
     this.vision.unlockTarget();
+    this.clearCam2Prior();
     this.lastStereoCam1Sample = null;
     this.lastStereoMissMm = null;
     this.cam1LockInfo = null;
@@ -2219,7 +2231,7 @@ class PenTopStudioApp {
    * zero-phase offline RTS smoothing, preserving earlier takes on the same line and keeping
    * raw Cam 1/2 buffers attached per line so `New Line` never duplicates Line 1 into Line 2!
    */
-  finalizeCurrentStereoSegment() {
+  finalizeCurrentStereoSegment(targetTake = this.take) {
     const line = this.kinematics.currentLine;
     if (
       this.stereoEnabled &&
@@ -2230,12 +2242,43 @@ class PenTopStudioApp {
       const offlineSeries = this.stereoReconstructor.reconstructSeries(this.stereoSegCam1, this.stereoSegCam2);
       if (offlineSeries.length >= 4) {
         this.kinematics.replaceLineRangeWithStereoSeries(line, this.stereoSegStartIdx, offlineSeries);
+        // Recompute 1-second sliding-window median missMm cleanly (matching ml/retrack.mjs)
+        // so takes whose bump was auto-recovered during recording aren't falsely flagged offTrack!
+        if (targetTake) {
+          const win = [];
+          let worst = 0;
+          let sawWindow = false;
+          const all = [];
+          for (const s of offlineSeries) {
+            if (!s?.valid || s.fallback || !Number.isFinite(s.missMm)) continue;
+            all.push(s.missMm);
+            win.push([s.t, s.missMm]);
+            while (win.length && s.t - win[0][0] > 1000) win.shift();
+            if (win.length >= 20) {
+              const m = win.map((q) => q[1]).sort((a, b) => a - b)[win.length >> 1];
+              if (m > worst) worst = m;
+              sawWindow = true;
+            }
+          }
+          const segWorst = sawWindow
+            ? worst
+            : all.length
+              ? all.sort((a, b) => a - b)[all.length >> 1]
+              : undefined;
+          if (segWorst !== undefined) {
+            targetTake._offlineMissMm = Math.max(targetTake._offlineMissMm ?? 0, segWorst);
+            if (targetTake.bumpRecovered) {
+              targetTake.missMm = targetTake._offlineMissMm;
+              targetTake.offTrack = targetTake.missMm > 2.5;
+            }
+          }
+        }
       }
       if (!Array.isArray(line._stereoSegments)) line._stereoSegments = [];
       line._stereoSegments.push({
         cam1: this.stereoSegCam1,
         cam2: this.stereoSegCam2,
-        dt0Ms: this.stereoCalibModel?.dt0Ms ?? 0,
+        dt0Ms: this.stereoReconstructor?.dt0Ms ?? this.stereoCalibModel?.dt0Ms ?? 0,
       });
     }
     this.stereoSegCam1 = [];
@@ -2295,10 +2338,11 @@ class PenTopStudioApp {
 
   toggleRecording() {
     if (this.kinematics.recording) {
-      if (this.take?.offTrack) this.showToast(`This line is doubtful: the two cameras disagreed by ${this.take.missMm.toFixed(1)} mm (good is under 1). Press Clear (C), click the pen top in both pictures, calibrate again and write the line again.`, 15000);
+      const endingTake = this.take;
+      this.finalizeCurrentStereoSegment(endingTake);
+      if (endingTake?.offTrack) this.showToast(`This line is doubtful: the two cameras disagreed by ${endingTake.missMm.toFixed(1)} mm (good is under 1). Press Clear (C), click the pen top in both pictures, calibrate again and write the line again.`, 15000);
       this.stopSampleVideoCapture(false);
-      this.finalizeCurrentStereoSegment();
-      this.kinematics.stopRecording({ dt0Ms: this.stereoCalibModel?.dt0Ms ?? 0 });
+      this.kinematics.stopRecording({ dt0Ms: this.stereoReconstructor?.dt0Ms ?? this.stereoCalibModel?.dt0Ms ?? 0 });
       this.setStatus('Paused', 'ready');
       this.renderPassageCanvas();
     } else {
@@ -3498,9 +3542,20 @@ class PenTopStudioApp {
       const stereoExtra = {};
       if (hasStereoLines || (this.stereoEnabled && this.stereoCalibModel)) {
         if (stereoRawLines.length > 0) stereoExtra.stereoRawLines = stereoRawLines;
-        // Persist FULL calibration model (R, t, K1, K2, du2Px, dt0Ms, tRead1/2, Lu, scaleMm, p0, ex, ey, np, zThreshMm, etc.)
+        // Persist FULL calibration model (R, t, K1, K2, du2Px, effective dt0Ms, dt0DriftMs, bumpRecoveries, tRead1/2, Lu, scaleMm, p0, ex, ey, np, zThreshMm, etc.)
         if (calibModelForSave) {
-          stereoExtra.stereoCalib = JSON.parse(JSON.stringify(calibModelForSave));
+          const savedCalib = JSON.parse(JSON.stringify(calibModelForSave));
+          const driftMs =
+            this.stereoCalibModel && this.stereoReconstructor?.calib === this.stereoCalibModel
+              ? this.stereoReconstructor.getClockDriftMs()
+              : Number(savedCalib.dt0DriftMs || 0);
+          if (Number.isFinite(driftMs) && Math.abs(driftMs) > 1e-6) {
+            savedCalib.dt0Ms = Number(((savedCalib.dt0Ms ?? 0) + driftMs).toFixed(4));
+            savedCalib.dt0DriftMs = Number(driftMs.toFixed(4));
+          } else {
+            savedCalib.dt0DriftMs = 0;
+          }
+          stereoExtra.stereoCalib = savedCalib;
         }
       }
 
@@ -3950,6 +4005,10 @@ class PenTopStudioApp {
     };
   }
 
+  clearCam2Prior() {
+    this.cam2Worker?.postMessage({ type: 'prior', epipolarPrior: null, stereoMissMm: null, priorMs: 0 });
+  }
+
   syncStereoTrackerToWorker() {
     if (!this.cam2Worker || !this.cam2UseWorker) return;
     this.cam2Worker.postMessage({ type: 'syncState', state: this.serializeTrackerForWorker(this.stereoTracker) });
@@ -3985,6 +4044,9 @@ class PenTopStudioApp {
             this.stereoTracker.th = sn.th;
             this.stereoTracker.sv = sn.sv;
             if (sn.halfW) this.stereoTracker.halfW = sn.halfW;
+            if (typeof sn.endOk === 'boolean') this.stereoTracker.endOk = sn.endOk;
+            if (Number.isFinite(sn.shaftUx)) this.stereoTracker.shaftUx = sn.shaftUx;
+            if (Number.isFinite(sn.shaftUy)) this.stereoTracker.shaftUy = sn.shaftUy;
             this.stereoTracker.lost = sn.lost;
             this.stereoTracker.lostFrames = sn.lostFrames;
             this.stereoTracker.lastScore = sn.lastScore;
@@ -4059,10 +4121,38 @@ class PenTopStudioApp {
 
   captureStereoBgRefs() {
     try {
+      const trackerExcludeRect = (tr, w, h) => {
+        if (!tr?.active || tr.lost || !(tr.hdW > 0) || !(tr.hdH > 0)) return null;
+        const sRes = Math.max(0.5, Math.min(2.5, tr.hdW / 1280));
+        const ux = Math.sin(tr.th || 0);
+        const uy = Math.cos(tr.th || 0);
+        const barrelLen = 170 * sRes;
+        const padX = (tr.halfW || 12 * sRes) + 48 * sRes;
+        const padTop = 28 * sRes;
+        const padBot = 48 * sRes;
+        const sx = w / tr.hdW;
+        const sy = h / tr.hdH;
+        return {
+          x0: (Math.min(tr.x, tr.x + ux * barrelLen) - padX) * sx,
+          y0: (Math.min(tr.y, tr.y + uy * barrelLen) - padTop) * sy,
+          x1: (Math.max(tr.x, tr.x + ux * barrelLen) + padX) * sx,
+          y1: (Math.max(tr.y, tr.y + uy * barrelLen) + padBot) * sy,
+        };
+      };
       const g1 = this.captureLowResLuma(this.video, 320, 180);
       const g2 = this.captureLowResLuma(this.stereoVideo, 320, 180);
-      this.bgRefCam1 = g1 ? captureBackgroundPatches(g1, 320, 180, { horizonY: this.vision.config.blindfoldRatio }) : null;
-      this.bgRefCam2 = g2 ? captureBackgroundPatches(g2, 320, 180, { horizonY: this.stereoBlindfoldRatio }) : null;
+      this.bgRefCam1 = g1
+        ? captureBackgroundPatches(g1, 320, 180, {
+            horizonY: this.vision.config.blindfoldRatio,
+            excludeRect: trackerExcludeRect(this.directHd, 320, 180),
+          })
+        : null;
+      this.bgRefCam2 = g2
+        ? captureBackgroundPatches(g2, 320, 180, {
+            horizonY: this.stereoBlindfoldRatio,
+            excludeRect: trackerExcludeRect(this.stereoTracker, 320, 180),
+          })
+        : null;
     } catch {
       this.bgRefCam1 = null;
       this.bgRefCam2 = null;
@@ -4070,11 +4160,11 @@ class PenTopStudioApp {
   }
 
   tryStaticBgBumpRecovery(currentMissMm) {
-    if (!this.stereoCalibModel || this.stereoCalib.active) return;
+    if (!this.stereoCalibModel || this.stereoCalib.active) return false;
     const now = performance.now();
-    if (now - this.lastBumpCheckMs < 1800) return;
+    if (now - this.lastBumpCheckMs < 1800) return false;
     this.lastBumpCheckMs = now;
-    if (!this.bgRefCam1?.patches?.length && !this.bgRefCam2?.patches?.length) return;
+    if (!this.bgRefCam1?.patches?.length && !this.bgRefCam2?.patches?.length) return false;
 
     const w1 = this.video?.videoWidth || this.stereoCalibModel.cam1?.w || 1280;
     const h1 = this.video?.videoHeight || this.stereoCalibModel.cam1?.h || 720;
@@ -4083,15 +4173,15 @@ class PenTopStudioApp {
 
     const g1 = this.bgRefCam1?.patches?.length ? this.captureLowResLuma(this.video, 320, 180) : null;
     const g2 = this.bgRefCam2?.patches?.length ? this.captureLowResLuma(this.stereoVideo, 320, 180) : null;
-    const m1 = g1 ? matchBackgroundPatches(this.bgRefCam1, g1, 320, 180, { fullW: w1, fullH: h1 }) : null;
-    const m2 = g2 ? matchBackgroundPatches(this.bgRefCam2, g2, 320, 180, { fullW: w2, fullH: h2 }) : null;
+    const m1 = g1 ? matchBackgroundPatches(this.bgRefCam1, g1, 320, 180, { fullW: w1, fullH: h1, cam: this.stereoCalibModel.cam1 }) : null;
+    const m2 = g2 ? matchBackgroundPatches(this.bgRefCam2, g2, 320, 180, { fullW: w2, fullH: h2, cam: this.stereoCalibModel.cam2 }) : null;
 
     // Both backgrounds static (< 0.5 px): 3D calibration is intact — tracker slid on the pen!
     if (m1?.ok && m2?.ok && m1.medianShiftPx < 0.5 && m2.medianShiftPx < 0.5) {
       if (!this.kinematics.recording) {
         this.showToast('3D calibration is still intact — tracker slid on the pen. Just re-click the pen top!', 7000);
       }
-      return;
+      return false;
     }
 
     // Attempt 3-DOF pure-rotation recovery if exactly one camera shifted > 1.5 px (e.g. lid or phone stand tilt)
@@ -4103,24 +4193,29 @@ class PenTopStudioApp {
       candidates.push({ camIndex: 1, match: m1, cam: this.stereoCalibModel.cam1, label: 'Cam 1 (lid)' });
     }
 
+    const curDriftMs = this.stereoReconstructor.getClockDriftMs();
     for (const c of candidates) {
       const rot = solveRotationFromMatches(c.cam, c.match.pairs);
       if (!rot || rot.angleDeg < 0.1 || rot.angleDeg > 12) continue;
       const candCalib = applyCameraBumpRotation(this.stereoCalibModel, c.camIndex, rot.dR);
       const probe = new StereoReconstructor(candCalib);
+      probe.dt0DriftMs = curDriftMs;
       const chk = probe.verifyLiveCalibration(this.stereoReconstructor.buf1, this.stereoReconstructor.buf2);
       if (chk.pairs >= 8 && chk.medianMissMm < 1.2 && chk.medianMissMm < currentMissMm * 0.65) {
         this.stereoCalibModel = candCalib;
         this.lastStereoCalibModel = candCalib;
-        this.stereoReconstructor.setCalibration(candCalib);
+        this.stereoReconstructor.updateCalibrationPose(candCalib);
         this.captureStereoBgRefs();
         this.missWatch = null;
+        if (this.take) this.take.bumpRecovered = true;
         $('stereoSlipBanner')?.classList.add('hidden');
         $('stereoBumpBanner')?.classList.add('hidden');
+        if (this.kinematics.recording) this.setStatus('Recording 3D', 'recording');
         this.showToast(`Auto-recovered ${c.label} ${rot.angleDeg.toFixed(1)}° bump (miss → ${chk.medianMissMm.toFixed(2)} mm)`, 6000);
-        return;
+        return true;
       }
     }
+    return false;
   }
 
   async lockStereoAutoControls(stream, token) {
@@ -4253,7 +4348,10 @@ class PenTopStudioApp {
   }
 
   handleStereoCam1Track(track, sharedMs) {
-    if (!track || !track.directHdLock) return;
+    if (!track || !track.directHdLock) {
+      this.clearCam2Prior();
+      return;
+    }
     const hdW = track.hdSize?.w || this.video.videoWidth || 1280;
     const s1 = track.detected
       ? {
@@ -4274,7 +4372,7 @@ class PenTopStudioApp {
       const epipolarPrior = s1.valid
         ? this.stereoReconstructor.getEpipolarPrior(2, s1, this.stereoBlindfoldRatio, { needProbes: this.stereoTracker.lostFrames > 0 })
         : null;
-      this.cam2Worker.postMessage({ type: 'prior', epipolarPrior, stereoMissMm: this.lastStereoMissMm });
+      this.cam2Worker.postMessage({ type: 'prior', epipolarPrior, stereoMissMm: this.lastStereoMissMm, priorMs: sharedMs });
     }
     if (this.stereoCalib.capturing) {
       const keys = ['wave1', 'pivot1', 'horiz1', 'vert1'];
@@ -4411,12 +4509,14 @@ class PenTopStudioApp {
     if (now - w.lastSortMs < 150) return;
     w.lastSortMs = now;
     const med = w.ms.map((m) => m[1]).sort((a, b) => a - b)[w.ms.length >> 1];
+    if (med > 2.0 && this.tryStaticBgBumpRecovery(med)) {
+      return;
+    }
     const bad = w.bad ? med > 2 : med > 2.5;
     if (this.take && this.kinematics.recording) {
       this.take.missMm = Math.max(this.take.missMm ?? 0, med);
       if (bad) this.take.offTrack = true;
     }
-    if (med > 2.0) this.tryStaticBgBumpRecovery(med);
     if (bad === w.bad) return;
     w.bad = bad;
     $('stereoSlipBanner')?.classList.toggle('hidden', !bad);
@@ -4581,6 +4681,7 @@ class PenTopStudioApp {
       }));
     }
     this.lastStereoMissMm = null;
+    this.clearCam2Prior();
     const w1 = this.video.videoWidth || 1280, h1 = this.video.videoHeight || 720;
     const w2 = this.stereoVideo.videoWidth || 1280, h2 = this.stereoVideo.videoHeight || 720;
     const penMm = Math.max(90, Math.min(200, Number($('inpStereoPenMm')?.value) || 140));
@@ -4618,6 +4719,7 @@ class PenTopStudioApp {
     if (this.stereoCalib.capturing) this.keepCalibStep('cancelled');
     this.stereoCalib.active = false;
     this.stereoCalib.capturing = false;
+    this.clearCam2Prior();
     if (this.stereoCalibBackup) {
       for (const b of this.stereoCalibBackup) {
         b.tracker.spot = b.spot;
@@ -4637,6 +4739,7 @@ class PenTopStudioApp {
     this.stereoCalibModel = null;
     this.stereoCalibStale = null;
     this.stereoCalibBackup = null;
+    this.clearCam2Prior();
     for (const t of [this.directHd, this.stereoTracker]) { t.spot = null; t.otherSpot = false; }
     this.stereoReconstructor.setCalibration(null);
     $('btnStereoCalibReset')?.classList.add('hidden');

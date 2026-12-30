@@ -95,10 +95,10 @@ python3 ml/prepare_v2_data.py
 python3 ml/prepare_plucoll.py
 python3 ml/loader_v4.py --prepare
 
-# 2. Build clean 30k prose lexicon, 450k CSR word bigram LM & 5-gram character LM (strictly excluding eval text)
+# 2. Build clean 30k prose lexicon, 450k CSR word+EOS bigram LM & prose 5-gram char LM (strictly excluding eval text)
 python3 ml/build_lexicon.py
 python3 ml/build_wordlm.py
-python3 ml/build_lm.py --exclude-held-out
+python3 ml/build_lm.py --prose
 python3 ml/tune_stereo_decoder.py --sim sim_stereo_v6 && python3 ml/tune_stereo_decoder.py --mono
 
 # 3. Retrain PenTop v6-Stereo & v4r on realistic hand motion (checkpointed every 3 min, writes to models/candidates/)

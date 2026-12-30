@@ -24,7 +24,9 @@ Key anti-overfitting & small-data multipliers:
   - With about 20 lines use --folds 5: every line is used for training and for testing, but never both at once
 """
 import argparse
+import collections
 import copy
+import functools
 import json
 import math
 import os
@@ -590,6 +592,176 @@ def chance_better(before, after, sessions=None, draws=4000):
     return float((d < 0).mean() + 0.5 * (d == 0).mean())
 
 
+class ReplayStreamPool:
+    """Asynchronous multi-writer replay backed by a single lightweight `loader_v4.Stream` subprocess
+    (no torch import in worker; runs CPU physics concurrently while MPS executes, avoiding main-thread
+    starvation across epochs and --folds 5, while keeping RAM strictly bounded < 150 MB).
+    """
+
+    def __init__(self, sim_name: str, seed: int = 99, frames: int = 4096, min_batch: int = 4):
+        self.sim_name = sim_name
+        self._stream = loader_v4.Stream(sim_name, "loader_v4", seed=seed, frames=frames, workers=1, min_batch=min_batch)
+        self._buf: collections.deque = collections.deque()
+        self._closed = False
+
+    def pop_sample(self, rng: np.random.Generator | None = None):
+        if self._closed:
+            return None
+        if not self._buf:
+            x, lens, pen_half, tg, tl = self._stream.next()
+            off = 0
+            for i in range(len(lens)):
+                L = int(lens[i])
+                t_len = int(tl[i])
+                out_len = (L + 1) // 2
+                f_i = np.ascontiguousarray(x[i, :L], dtype=np.float32)
+                p_i = np.ascontiguousarray(pen_half[i, :out_len], dtype=np.float32)
+                tg_i = np.ascontiguousarray(tg[off : off + t_len], dtype=np.int64)
+                off += t_len
+                if t_len > 0 and out_len > t_len + 1 and np.isfinite(f_i).all():
+                    self._buf.append((f_i, p_i, tg_i, ""))
+            if not self._buf:
+                return None
+        return self._buf.popleft()
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        self._buf.clear()
+        for p in getattr(self._stream, "procs", []):
+            try:
+                p.terminate()
+            except Exception:
+                pass
+        for p in getattr(self._stream, "procs", []):
+            try:
+                p.wait(timeout=2.0)
+            except Exception:
+                try:
+                    p.kill()
+                except Exception:
+                    pass
+
+    def __del__(self):
+        self.close()
+
+
+class CachedReplayPool:
+    """Bounded in-memory pre-sampled replay pool (fallback for legacy v2/v3 models, capped strictly < 120 MB)."""
+
+    def __init__(self, gen, in_features: int, max_samples: int = 512, max_bytes: int = 110 * 1024 * 1024, seed: int = 99):
+        self.gen = gen
+        self.in_features = in_features
+        self.max_samples = max_samples
+        self.max_bytes = max_bytes
+        self.items: list = []
+        self.total_bytes = 0
+        self.refresh(seed)
+
+    def refresh(self, seed: int):
+        rng = np.random.default_rng(seed)
+        self.items.clear()
+        self.total_bytes = 0
+        attempts = 0
+        while len(self.items) < self.max_samples and attempts < self.max_samples * 4:
+            attempts += 1
+            sample = self.gen.sample(rng)
+            if sample is None:
+                continue
+            draw, text = sample
+            if self.in_features >= 11:
+                feats, _ = sample_to_v3_features(draw, rng, mode="train", step_ratio=0.19, max_steps=288)
+            else:
+                feats, _ = sample_to_v2_features(draw, rng, mode="train", step_ratio=0.19, max_steps=288)
+            if feats is None:
+                continue
+            target_ids = encode_text(text)
+            out_len = (len(feats) + 1) // 2
+            if not target_ids or out_len <= len(target_ids) + 1 or not np.isfinite(feats).all():
+                continue
+            f_arr = np.ascontiguousarray(feats, dtype=np.float32)
+            p_arr = np.full(out_len, -1.0, dtype=np.float32)
+            t_arr = np.asarray(target_ids, dtype=np.int64)
+            nbytes = f_arr.nbytes + p_arr.nbytes + t_arr.nbytes
+            if self.total_bytes + nbytes > self.max_bytes:
+                break
+            self.items.append((f_arr, p_arr, t_arr, text))
+            self.total_bytes += nbytes
+
+    def pop_sample(self, rng: np.random.Generator):
+        if not self.items:
+            return None
+        return self.items[int(rng.integers(0, len(self.items)))]
+
+    def close(self):
+        self.items.clear()
+        self.total_bytes = 0
+
+
+def snap_bucket_width(raw_max_t: int, max_steps: int) -> int:
+    """Snap batch length to the smallest fixed bucket width in `loader_v4.widths(max_steps)`
+    (clamped to `max_steps`, even) so MPS compiles at most 4 fixed Metal shader graphs."""
+    cap = max(2, int(max_steps) - (int(max_steps) % 2))
+    buckets = sorted({max(2, min(cap, int(w) - (int(w) % 2))) for w in loader_v4.widths(cap)})
+    for w in buckets:
+        if w >= raw_max_t:
+            return w
+    return buckets[-1]
+
+
+def evaluate_personal_gate(
+    *,
+    refit_all: bool,
+    cv_better: float | None,
+    p_better: float,
+    has_cross_day: bool,
+    xd_gate_n: int = 0,
+    xd_better: float | None = None,
+    xd_pre_b: float | None = None,
+    xd_post_b: float | None = None,
+) -> tuple[bool, bool, str]:
+    """Decide `(passed_personal, xd_degraded, reason)` for personal fine-tuning acceptance.
+
+    Rules:
+      - When `has_cross_day` is True:
+          * If `xd_gate_n >= 3`: cross-day gate requires `xd_better >= 0.90`.
+          * If `1 <= xd_gate_n < 3`: cross-day gate requires `xd_post_b <= xd_pre_b + 0.5`.
+      - Under `--refit-all` with `cv_better is None` and `has_cross_day`: MUST check the cross-day gate
+        (never bypass with `True`).
+      - Even when same-day `cv_better` or `val_items` passed, if cross-day has `>= 5` lines and degrades
+        cross-day CER by `> 1.0` pt (`xd_better < 0.25`), fail `passed_personal` cleanly!
+    """
+    xd_passed = False
+    xd_degraded = False
+    if has_cross_day and xd_gate_n > 0:
+        if xd_gate_n >= 3:
+            xd_passed = (xd_better is not None) and (xd_better >= 0.90)
+        elif xd_pre_b is not None and xd_post_b is not None:
+            xd_passed = xd_post_b <= xd_pre_b + 0.5
+        if (
+            xd_gate_n >= 5
+            and xd_pre_b is not None
+            and xd_post_b is not None
+            and (xd_post_b - xd_pre_b) > 1.0
+            and xd_better is not None
+            and xd_better < 0.25
+        ):
+            xd_degraded = True
+
+    if refit_all and cv_better is None:
+        if has_cross_day:
+            if xd_degraded:
+                return False, True, "cross_day_degraded"
+            return xd_passed, False, ("cross_day_pass" if xd_passed else "cross_day_fail")
+        return True, False, "refit_all_no_cross_day"
+
+    same_day_pass = p_better >= 0.90
+    if xd_degraded:
+        return False, True, "cross_day_veto"
+    return same_day_pass, False, ("same_day_pass" if same_day_pass else "same_day_fail")
+
+
 class StereoPersonalFineTuneDataset(Dataset):
     """50% personal (25% full clips + 25% CTC word-remixed sentences) / 50% full multi-writer replay."""
 
@@ -709,7 +881,18 @@ class StereoPersonalFineTuneDataset(Dataset):
             pen_t = np.where(rzv > 0.5, (rz < zt).astype(np.float32), -1.0).astype(np.float32)
             feats = apply_spec_augment(feats, rng)
         else:
-            # Full multi-writer general handwriting replay via loader_v4.Generator!
+            # Full multi-writer general handwriting replay (async ReplayStreamPool preferred; sync fallback if raw Generator)
+            if hasattr(self.replay_gen, "pop_sample"):
+                popped = self.replay_gen.pop_sample(rng)
+                if popped is None:
+                    return None
+                feats, pen_half, tg_arr, text = popped
+                return (
+                    torch.from_numpy(feats),
+                    torch.from_numpy(pen_half),
+                    torch.from_numpy(tg_arr),
+                    text,
+                )
             sample = self.replay_gen.sample(rng)
             if sample is None:
                 return None
@@ -751,6 +934,7 @@ class PersonalFineTuneDataset(Dataset):
         if rng.random() < 0.55 or self.replay_gen is None:
             xy, t_sec, shaft_u, pen_down, text, _, y_gain, flat = self.personal[int(rng.integers(0, len(self.personal)))]
             xy = xy.copy()
+            t_sec = t_sec.copy()
             q10, q90 = np.percentile(xy[:, 1], [10, 90])
             H = max(1e-4, float(q90 - q10))
             cx, cy = float(xy[:, 0].mean()), float(np.median(xy[:, 1]))
@@ -765,6 +949,11 @@ class PersonalFineTuneDataset(Dataset):
                 shaft_u = np.stack([shaft_u[:, 0] * sx + shaft_u[:, 1] * shear, shaft_u[:, 1] * sy], axis=1)
                 shaft_u = (shaft_u / np.maximum(1e-6, np.linalg.norm(shaft_u, axis=1, keepdims=True))).astype(np.float32)
             xy += rng.normal(0.0, H * float(rng.uniform(0.0, 0.02)), size=xy.shape).astype(np.float32)
+            # Global + mild local monotonic tempo warp (0.75x - 1.35x), matching StereoPersonalFineTuneDataset
+            if rng.random() < 0.70 and len(t_sec) >= 4:
+                dt = np.maximum(1e-3, np.diff(t_sec.astype(np.float64)))
+                dt = dt * float(rng.uniform(0.75, 1.35)) * np.exp(rng.normal(0.0, 0.06, len(dt)))
+                t_sec = np.concatenate([[0.0], np.cumsum(dt)]).astype(np.float32)
             if self.in_features >= 19:
                 feats = extract_v4(xy, t_sec, shaft_u, y_gain=y_gain, max_steps=V4_STEPS, flat=flat)
             elif self.in_features >= 11:
@@ -775,6 +964,17 @@ class PersonalFineTuneDataset(Dataset):
                 return None
             feats = apply_spec_augment(feats, rng)
         else:
+            if hasattr(self.replay_gen, "pop_sample"):
+                popped = self.replay_gen.pop_sample(rng)
+                if popped is None:
+                    return None
+                feats, pen_half, tg_arr, text = popped
+                return (
+                    torch.from_numpy(feats),
+                    torch.from_numpy(pen_half),
+                    torch.from_numpy(tg_arr),
+                    text,
+                )
             sample = self.replay_gen.sample(rng)
             if sample is None:
                 return None
@@ -797,15 +997,21 @@ class PersonalFineTuneDataset(Dataset):
         return torch.from_numpy(feats), torch.from_numpy(pen_t), torch.tensor(target_ids, dtype=torch.long), text
 
 
-def collate(batch):
+def collate(batch, max_steps: int | None = None):
     batch = [b for b in batch if b is not None]
     if not batch:
         return None
     B = len(batch)
     F_dim = batch[0][0].shape[1]
-    # v4/v5 (12, 18, 19-ch) mask lengths dynamically; v3/v2 pad to fixed 288
-    max_t = max(f.shape[0] for f, _, _, _ in batch) if F_dim in (12, 18, 19) else 288
-    max_t += max_t % 2
+    # v4/v5/v6 (12, 18, 19-ch) snap to 4 fixed loader_v4 bucket widths for fast MPS shader reuse; v3/v2 pad to 288
+    if F_dim in (12, 18, 19):
+        raw_max_t = max(f.shape[0] for f, _, _, _ in batch)
+        cap_steps = max_steps if max_steps is not None else (
+            MAX_STEPS_STEREO_V5 if F_dim == 18 else (MAX_STEPS_STEREO if F_dim == 12 else V4_STEPS)
+        )
+        max_t = snap_bucket_width(raw_max_t, cap_steps)
+    else:
+        max_t = 288
     out_t = max_t // 2
     feats = torch.zeros(B, max_t, F_dim, dtype=torch.float32)
     pens = torch.full((B, out_t), -1.0, dtype=torch.float32)
@@ -814,10 +1020,11 @@ def collate(batch):
     target_lens = torch.zeros(B, dtype=torch.long)
     texts = []
     for i, (f, p, tgt, txt) in enumerate(batch):
-        feats[i, : f.shape[0]] = f
+        f_len = min(max_t, f.shape[0])
+        feats[i, :f_len] = f[:f_len]
         p_len = min(out_t, len(p))
         pens[i, :p_len] = p[:p_len]
-        feat_lens[i] = f.shape[0]
+        feat_lens[i] = f_len
         targets.append(tgt)
         target_lens[i] = len(tgt)
         texts.append(txt)
@@ -1122,6 +1329,7 @@ def main():
         with open(loader_v4.PACKED / "index.pkl", "rb") as _fp:
             dev_sets = pickle.load(_fp)["dev"]
         base_dev_rows = [("", t, d) for t, d in list(dev_sets["everyday_stitched"][:35]) + list(dev_sets["penpal"][:25])]
+        del dev_sets
     if not base_dev_rows and not args.score_only:
         print("Warning: no general dev lines found, so damage to general reading cannot be checked. The model will not be installed without --force.")
 
@@ -1281,8 +1489,21 @@ def main():
         print("Too few different sentences: record more prompts first.")
         sys.exit(1)
 
-    # Full multi-writer replay generator (all 150 BRUSH writers + PluColl + PenPal + UNIPEN/MathWriting/UJI!)
-    replay_gen = loader_v4.Generator(loader_v4.PACKED) if (loader_v4.PACKED / "index.pkl").exists() else None
+    # Full multi-writer replay: stream asynchronously via lightweight non-torch loader_v4.Stream worker
+    # (for v4/v5/v6) or bounded pre-sampled pool (for legacy v2/v3) so MPS never stalls on CPU physics!
+    replay_gen = None
+    if (loader_v4.PACKED / "index.pkl").exists():
+        if is_v4 and in_features in (12, 18, 19):
+            sim_name = (
+                (REPLAY_STEREO.__name__ if in_features >= F_STEREO_V5 else "sim_stereo")
+                if use_stereo
+                else REPLAY_MONO.__name__
+            )
+            replay_gen = ReplayStreamPool(sim_name, seed=99, frames=4096, min_batch=4)
+        else:
+            raw_gen = loader_v4.Generator(loader_v4.PACKED)
+            replay_gen = CachedReplayPool(raw_gen, in_features=in_features, max_samples=512, seed=99)
+            del raw_gen
     if replay_gen is None:
         print("Warning: ml/data/packed/ not found; run `python3 ml/loader_v4.py --prepare` for full multi-writer replay.")
 
@@ -1340,7 +1561,14 @@ def main():
             )
         else:
             ds = PersonalFineTuneDataset(fit_items, replay_gen, in_features=in_features, samples_per_epoch=spe)
-        loader = DataLoader(ds, batch_size=16 if is_v4 else 24, shuffle=True, num_workers=0, collate_fn=collate, drop_last=True)
+        loader = DataLoader(
+            ds,
+            batch_size=16 if is_v4 else 24,
+            shuffle=True,
+            num_workers=0,
+            collate_fn=functools.partial(collate, max_steps=max_steps),
+            drop_last=True,
+        )
 
         if args.adapter == "none":
             work_model = model
@@ -1441,69 +1669,115 @@ def main():
                 torch.mps.empty_cache()
 
     t0 = time.time()
-    if args.folds > 1:
-        texts = sorted({it[text_idx] for it in items})
-        np.random.default_rng(1).shuffle(texts)
-        before, after, cv_sess = [], [], []
-        for k in range(min(args.folds, len(texts))):
-            out = set(texts[k :: args.folds])
-            held = [it for it in items if it[text_idx] in out]
-            model.load_state_dict(ckpt["model_state"])
-            eval_personal(model, held, before, cv_sess)
-            fit([it for it in items if it[text_idx] not in out], verbose=False)
-            eval_personal(ema_model, held, after)
-            n = sum(len(t) for t, _ in before)
-            print(f"Fold {k + 1}/{args.folds}: so far {len(before)} lines, beam CER {100 * sum(e for _, e in before) / n:.1f}% -> {100 * sum(e for _, e in after) / n:.1f}%", flush=True)
-        n, eb, ea = sum(len(t) for t, _ in before), [e for _, e in before], [e for _, e in after]
-        cv_better = chance_better(eb, ea, sessions=cv_sess if len(cv_sess) == len(eb) else None)
-        L = np.array([len(t) for t, _ in before], float)
-        rng_b = np.random.default_rng(0)
-        by_s = {}
-        if len(cv_sess) == len(eb):
-            for idx, s in enumerate(cv_sess):
-                by_s.setdefault(s, []).append(idx)
-        if len(by_s) >= 3:
-            s_groups = list(by_s.values())
-            g_l = np.array([L[g_idx].sum() for g_idx in s_groups], float)
-            pick = rng_b.integers(len(s_groups), size=(4000, len(s_groups)))
-            def band(err_vals):
-                ev = np.asarray(err_vals, float)
-                g_e = np.array([ev[g_idx].sum() for g_idx in s_groups], float)
-                return np.percentile(100 * g_e[pick].sum(1) / np.maximum(1, g_l[pick].sum(1)), [2.5, 97.5])
+    try:
+        if args.folds > 1:
+            texts = sorted({it[text_idx] for it in items})
+            np.random.default_rng(1).shuffle(texts)
+            before, after, cv_sess = [], [], []
+            for k in range(min(args.folds, len(texts))):
+                out = set(texts[k :: args.folds])
+                held = [it for it in items if it[text_idx] in out]
+                model.load_state_dict(ckpt["model_state"])
+                eval_personal(model, held, before, cv_sess)
+                fit([it for it in items if it[text_idx] not in out], verbose=False)
+                eval_personal(ema_model, held, after)
+                n = sum(len(t) for t, _ in before)
+                print(f"Fold {k + 1}/{args.folds}: so far {len(before)} lines, beam CER {100 * sum(e for _, e in before) / n:.1f}% -> {100 * sum(e for _, e in after) / n:.1f}%", flush=True)
+            n, eb, ea = sum(len(t) for t, _ in before), [e for _, e in before], [e for _, e in after]
+            cv_better = chance_better(eb, ea, sessions=cv_sess if len(cv_sess) == len(eb) else None)
+            L = np.array([len(t) for t, _ in before], float)
+            rng_b = np.random.default_rng(0)
+            by_s = {}
+            if len(cv_sess) == len(eb):
+                for idx, s in enumerate(cv_sess):
+                    by_s.setdefault(s, []).append(idx)
+            if len(by_s) >= 3:
+                s_groups = list(by_s.values())
+                g_l = np.array([L[g_idx].sum() for g_idx in s_groups], float)
+                pick = rng_b.integers(len(s_groups), size=(4000, len(s_groups)))
+                def band(err_vals):
+                    ev = np.asarray(err_vals, float)
+                    g_e = np.array([ev[g_idx].sum() for g_idx in s_groups], float)
+                    return np.percentile(100 * g_e[pick].sum(1) / np.maximum(1, g_l[pick].sum(1)), [2.5, 97.5])
+            else:
+                pick = rng_b.integers(len(eb), size=(4000, len(eb)))
+                def band(err_vals):
+                    ev = np.asarray(err_vals, float)
+                    return np.percentile(100 * ev[pick].sum(1) / np.maximum(1, L[pick].sum(1)), [2.5, 97.5])
+            print(f"Cross-validated on {len(before)} lines (every line read by a model that never saw its text): untouched {100 * sum(eb) / n:.1f}% "
+                  f"[{band(eb)[0]:.0f}-{band(eb)[1]:.0f}] -> tuned {100 * sum(ea) / n:.1f}% [{band(ea)[0]:.0f}-{band(ea)[1]:.0f}], chance that tuning helps {100 * cv_better:.0f}%", flush=True)
         else:
-            pick = rng_b.integers(len(eb), size=(4000, len(eb)))
-            def band(err_vals):
-                ev = np.asarray(err_vals, float)
-                return np.percentile(100 * ev[pick].sum(1) / np.maximum(1, L[pick].sum(1)), [2.5, 97.5])
-        print(f"Cross-validated on {len(before)} lines (every line read by a model that never saw its text): untouched {100 * sum(eb) / n:.1f}% "
-              f"[{band(eb)[0]:.0f}-{band(eb)[1]:.0f}] -> tuned {100 * sum(ea) / n:.1f}% [{band(ea)[0]:.0f}-{band(ea)[1]:.0f}], chance that tuning helps {100 * cv_better:.0f}%", flush=True)
-    else:
-        cv_better = None
-    val_before, val_after, val_sess = [], [], []
-    model.load_state_dict(ckpt["model_state"])
-    eval_personal(model, None, val_before, val_sess)
-    fit(train_items)
-    g_cer, g_wer, b_cer, b_wer = eval_personal(ema_model, None, val_after)
+            cv_better = None
+        val_before, val_after, val_sess = [], [], []
+        model.load_state_dict(ckpt["model_state"])
+        eval_personal(model, None, val_before, val_sess)
+        fit(train_items)
+        g_cer, g_wer, b_cer, b_wer = eval_personal(ema_model, None, val_after)
+    finally:
+        if replay_gen is not None and hasattr(replay_gen, "close"):
+            replay_gen.close()
 
     post_base = eval_base_dev(ema_model)
     base_reg = (post_base - pre_base) if (post_base is not None and pre_base is not None) else 0.0
     p_better = cv_better if cv_better is not None else chance_better([e for _, e in val_before], [e for _, e in val_after], sessions=val_sess)
-    passed_personal = p_better >= 0.90 if (cv_better is not None or not args.refit_all) else True
-    passed_base = post_base is not None and base_reg <= 1.5
+
+    # Evaluate cross-day holdout BEFORE deciding passed_personal so --holdout-day --refit-all never bypasses the gate!
+    xd_better = None
+    xd_gate_pre_b = xd_gate_post_b = None
+    xd_gate_n = 0
+    xd_used_fresh = False
     if cross_day_items:
         model.load_state_dict(ckpt["model_state"])
-        xd_pre_g, _, xd_pre_b, xd_pre_bw = eval_personal(model, cross_day_items)
-        xd_post_g, _, xd_post_b, xd_post_bw = eval_personal(ema_model, cross_day_items)
+        xd_all_before, xd_all_after, xd_all_sess = [], [], []
+        xd_pre_g, _, xd_pre_b, xd_pre_bw = eval_personal(model, cross_day_items, xd_all_before, xd_all_sess)
+        xd_post_g, _, xd_post_b, xd_post_bw = eval_personal(ema_model, cross_day_items, xd_all_after)
         known = {it[text_idx] for it in train_items}
         again = [it for it in cross_day_items if it[text_idx] in known]
+        fresh = [it for it in cross_day_items if it[text_idx] not in known]
+        xd_f_before, xd_f_after, xd_f_sess = [], [], []
+        f0 = f1 = None
         if again:                                 # a sentence that was tuned on is read better on any day, so it says little about new sentences
             print(f"WARNING: {len(again)} of the {len(cross_day_items)} second-day lines repeat sentences that were trained on, so the line below flatters. Film other sentences on the second day.", flush=True)
-            fresh = [it for it in cross_day_items if it[text_idx] not in known]
             if fresh:
-                _, _, f0, _ = eval_personal(model, fresh)
-                _, _, f1, _ = eval_personal(ema_model, fresh)
+                _, _, f0, _ = eval_personal(model, fresh, xd_f_before, xd_f_sess)
+                _, _, f1, _ = eval_personal(ema_model, fresh, xd_f_after)
                 print(f"  only the {len(fresh)} new sentences: beam {f0:.2f}% -> {f1:.2f}%", flush=True)
         print(f"Cross-day holdout ({len(cross_day_items)} lines, NEVER trained on): greedy {xd_pre_g:.2f}% -> {xd_post_g:.2f}%, beam {xd_pre_b:.2f}% -> {xd_post_b:.2f}% (WER {xd_pre_bw:.1f}% -> {xd_post_bw:.1f}%)", flush=True)
+
+        # Prefer unseen fresh prompts within cross_day_items when >= 3 fresh lines exist (else all cross_day_items)
+        if again and len(fresh) >= 3 and len(xd_f_before) >= 3:
+            xd_eb = [e for _, e in xd_f_before]
+            xd_ea = [e for _, e in xd_f_after]
+            xd_sess = xd_f_sess
+            xd_gate_pre_b, xd_gate_post_b = f0, f1
+            xd_used_fresh = True
+        else:
+            xd_eb = [e for _, e in xd_all_before]
+            xd_ea = [e for _, e in xd_all_after]
+            xd_sess = xd_all_sess
+            xd_gate_pre_b, xd_gate_post_b = xd_pre_b, xd_post_b
+        xd_gate_n = len(xd_eb)
+        if xd_gate_n > 0:
+            xd_better = chance_better(xd_eb, xd_ea, sessions=xd_sess)
+
+    passed_personal, xd_degraded, gate_reason = evaluate_personal_gate(
+        refit_all=bool(args.refit_all),
+        cv_better=cv_better,
+        p_better=p_better,
+        has_cross_day=bool(cross_day_items),
+        xd_gate_n=xd_gate_n,
+        xd_better=xd_better,
+        xd_pre_b=xd_gate_pre_b,
+        xd_post_b=xd_gate_post_b,
+    )
+    if xd_degraded:
+        print(
+            f"WARNING: Cross-day holdout degraded by {xd_gate_post_b - xd_gate_pre_b:+.2f} pt "
+            f"({xd_gate_pre_b:.2f}% -> {xd_gate_post_b:.2f}%, chance better {100 * xd_better:.0f}% across {xd_gate_n} lines); "
+            f"failing personal acceptance gate cleanly!",
+            flush=True,
+        )
+    passed_base = post_base is not None and base_reg <= 1.5
 
     ckpt_prefix = (f"pentop_{base_ver.replace('-', '_')}_personal") if use_stereo else "pentop_ctc_personal"
     accepted = args.force or (passed_personal and passed_base)
@@ -1534,9 +1808,19 @@ def main():
     print(f"Personal CER: greedy {pre_g:.2f}% -> {g_cer:.2f}%, beam {pre_b:.2f}% -> {b_cer:.2f}%{base_msg}")
 
     if args.refit_all and cv_better is None:      # the sealed lines were trained on in this run
-        print("The personal score above is NOT a test: --refit-all trained on those lines too, and the install check on them is off. Judge by the second-day line, by --folds, or by the run without --refit-all.")
+        if cross_day_items and xd_gate_n > 0:
+            xd_tag = f"{xd_gate_n} unseen cross-day lines" if xd_used_fresh else f"{xd_gate_n} cross-day lines"
+            if xd_gate_n >= 3:
+                print(f"Cross-day personal gate (--refit-all, {xd_tag}): beam {xd_gate_pre_b:.2f}% -> {xd_gate_post_b:.2f}%, chance that tuning helps {100 * xd_better:.0f}% (need >= 90%) -> {'PASS' if passed_personal else 'FAIL'}")
+            else:
+                print(f"Cross-day personal gate (--refit-all, {xd_tag}, <3 lines): beam {xd_gate_pre_b:.2f}% -> {xd_gate_post_b:.2f}% (need <= +0.50 pt) -> {'PASS' if passed_personal else 'FAIL'}")
+        else:
+            print("The personal score above is NOT a test: --refit-all trained on those lines too, and the install check on them is off. Judge by the second-day line, by --folds, or by the run without --refit-all.")
     else:
         print(f"Chance that tuning helps on unseen prompts (paired, {'cross-validation' if cv_better is not None else str(len(val_after)) + ' held-out lines'}): {100 * p_better:.0f}%")
+        if cross_day_items and xd_gate_n > 0 and xd_better is not None:
+            xd_tag = f"{xd_gate_n} unseen cross-day lines" if xd_used_fresh else f"{xd_gate_n} cross-day lines"
+            print(f"Cross-day check ({xd_tag}): beam {xd_gate_pre_b:.2f}% -> {xd_gate_post_b:.2f}%, chance better {100 * xd_better:.0f}%" + (" -> VETOED" if xd_degraded else ""))
     if args.dry_run:
         print("Dry run: browser model left unchanged.")
         return

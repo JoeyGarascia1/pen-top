@@ -54,6 +54,7 @@ DEFAULTS = dict(
     wordShare=0.8,
     floor=0.08,
     bigramWeight=0.0,
+    eosWeight=0.0,
     nbest=8,
     leverSharpness=4.0,
     entropyGateMin=1.0,
@@ -129,8 +130,9 @@ class WordBigramLM:
     """
 
     def __init__(self, raw_bytes: bytes):
-        if len(raw_bytes) < 24 or raw_bytes[:8] != b"PTWLM001":
-            raise ValueError("Invalid wordlm.bin header (expected PTWLM001)")
+        if len(raw_bytes) < 24 or raw_bytes[:8] not in (b"PTWLM001", b"PTWLM002"):
+            raise ValueError("Invalid wordlm.bin header (expected PTWLM001 or PTWLM002)")
+        has_eos = raw_bytes[:8] == b"PTWLM002"
         vocab_size, num_bigrams, step, str_bytes = struct.unpack("<IIfI", raw_bytes[8:24])
         self.vocab_size = int(vocab_size)
         self.num_bigrams = int(num_bigrams)
@@ -138,7 +140,12 @@ class WordBigramLM:
 
         uni_off = 24
         bow_off = uni_off + vocab_size
-        row_ptr_off = (bow_off + vocab_size + 3) & ~3
+        if has_eos:
+            eos_off = bow_off + vocab_size
+            row_ptr_off = (eos_off + vocab_size + 3) & ~3
+        else:
+            eos_off = -1
+            row_ptr_off = (bow_off + vocab_size + 3) & ~3
         col_wid_off = row_ptr_off + 4 * (vocab_size + 1)
         bi_off = col_wid_off + 2 * num_bigrams
         str_off = bi_off + num_bigrams
@@ -147,6 +154,7 @@ class WordBigramLM:
 
         self.uni_q = raw_bytes[uni_off:bow_off]
         self.bow_q = raw_bytes[bow_off : bow_off + vocab_size]
+        self.eos_q = raw_bytes[eos_off : eos_off + vocab_size] if has_eos else None
 
         row_ptr = array.array("I")
         row_ptr.frombytes(raw_bytes[row_ptr_off:col_wid_off])
@@ -164,6 +172,11 @@ class WordBigramLM:
         v = self._vocab_tmp
         self._vocab_tmp = []
         return v
+
+    def eos_log_prob(self, last_wid: int) -> float:
+        if self.eos_q is None or last_wid < 1 or last_wid >= self.vocab_size:
+            return 0.0
+        return -self.step * self.eos_q[last_wid]
 
     def log_prob(self, prev_wid: int, cur_wid: int) -> float:
         if cur_wid < 1 or cur_wid >= self.vocab_size:
@@ -282,9 +295,9 @@ class WordLexicon:
             self.wordlm = wlm
             self.bigram_size = wlm.num_bigrams
 
-        self.set_mix(self.opts["wordShare"], self.opts["floor"], self.opts.get("bigramWeight", 0.0))
+        self.set_mix(self.opts["wordShare"], self.opts["floor"], self.opts.get("bigramWeight", 0.0), self.opts.get("eosWeight", 0.0))
 
-    def set_mix(self, word_share: float, floor: float, bigram_weight: float = 0.0):
+    def set_mix(self, word_share: float, floor: float, bigram_weight: float = 0.0, eos_weight: float = 0.0):
         """floor = share of plain "any character is possible", so names and odd spellings stay affordable"""
         self.w = float(word_share)
         self.log_w = math.log(self.w) if self.w > 0.0 else NEG
@@ -292,6 +305,12 @@ class WordLexicon:
         self.log_rest = math.log(1.0 - self.w) if self.w < 1.0 else NEG
         self.lift = self.floor / (N_SYM - 1)
         self.bi_w = min(1.0, float(bigram_weight)) if (self.wordlm is not None and bigram_weight > 0.0) else 0.0
+        self.eos_w = float(eos_weight) if (self.wordlm is not None and self.wordlm.eos_q is not None and eos_weight > 0.0) else 0.0
+
+    def eos_bonus(self, last_wid: int) -> float:
+        if self.eos_w <= 0.0 or last_wid < 1:
+            return 0.0
+        return self.eos_w * self.wordlm.eos_log_prob(last_wid)
 
     def _char(self, ctx: int, n: int, c: int) -> float:
         return math.log((1.0 - self.floor) * math.exp(self._ngram(ctx, n, c)) + self.lift)
@@ -391,6 +410,7 @@ class WordLexicon:
                 continue
             st, d = self.step(st, cid)
             tot += d
+        tot += self.eos_bonus(st[4])
         return tot
 
 
@@ -409,7 +429,7 @@ def beam_nbest(log_probs: np.ndarray, lexicon: WordLexicon | None = None, **over
     """-> list of (score, text), deduplicated by trimmed text, best first. Overrides: any key of DEFAULTS."""
     o = {**(lexicon.opts if lexicon else {**DEFAULTS, "alpha": 0.0, "gamma": 0.0}), **over}
     if lexicon is not None:
-        lexicon.set_mix(o["wordShare"], o["floor"], o.get("bigramWeight", 0.0))
+        lexicon.set_mix(o["wordShare"], o["floor"], o.get("bigramWeight", 0.0), o.get("eosWeight", 0.0))
     alpha, beta, gamma = o["alpha"], o["beta"], o["gamma"]
     ent_min, ent_ref = o["entropyGateMin"], o["entropyRef"]
     init_prev_wid = o.get("initPrevWid", BOS_WID)
@@ -424,6 +444,13 @@ def beam_nbest(log_probs: np.ndarray, lexicon: WordLexicon | None = None, **over
             frames.append(t - 1)
         frames.append(t)
         prev = t
+    if len(frames) < len(x):
+        kept_mask = np.zeros(len(x), dtype=bool)
+        if frames:
+            kept_mask[frames] = True
+        skipped_blank_lp = float(x[~kept_mask, 0].sum())
+    else:
+        skipped_blank_lp = 0.0
 
     root = _Node(None, 0, lexicon.start(init_prev_wid) if lexicon else None, 0.0, 0, 0, 0.0)
     root.pb = 0.0
@@ -479,11 +506,15 @@ def beam_nbest(log_probs: np.ndarray, lexicon: WordLexicon | None = None, **over
     best_by_text: dict[str, float] = {}
     for n in beams:
         lm_sum, nw = n.lm, n.nw
+        end_st = n.st
+        cg = (n.gsum / n.nc) if (ent_min < 1.0 and n.nc > 0) else 1.0
         if n.c > SPACE:  # close the last word
             nw += 1
             if lexicon:
-                cg = (n.gsum / n.nc) if (ent_min < 1.0 and n.nc > 0) else 1.0
-                lm_sum += lexicon.step(n.st, SPACE)[1] * cg
+                end_st, d_end = lexicon.step(n.st, SPACE)
+                lm_sum += d_end * cg
+        if lexicon and end_st is not None:
+            lm_sum += lexicon.eos_bonus(end_st[4]) * cg
         # Exclude trailing SPACE from character bonus so "hello " never earns +gamma over "hello"
         eff_nc = n.nc - 1 if n.c == SPACE else n.nc
         chars, y = [], n
@@ -491,7 +522,7 @@ def beam_nbest(log_probs: np.ndarray, lexicon: WordLexicon | None = None, **over
             chars.append(VOCAB[y.c])
             y = y.par
         text = "".join(reversed(chars)).strip()
-        score = _lae(n.pb, n.pn) + alpha * lm_sum + beta * nw + gamma * eff_nc
+        score = _lae(n.pb, n.pn) + skipped_blank_lp + alpha * lm_sum + beta * nw + gamma * eff_nc
         prev_best = best_by_text.get(text)
         if prev_best is None or score > prev_best:
             best_by_text[text] = score
@@ -560,7 +591,7 @@ def combine_nbest(readings, nbests, weights, lexicon: WordLexicon, o) -> str:
         return ""
     if len(use) == 1:
         return nbests[use[0]][0][1]
-    lexicon.set_mix(o["wordShare"], o["floor"], o.get("bigramWeight", 0.0))
+    lexicon.set_mix(o["wordShare"], o["floor"], o.get("bigramWeight", 0.0), o.get("eosWeight", 0.0))
     cands = []
     for i in use:
         for _, t in nbests[i][: o["nbest"]]:
@@ -584,11 +615,19 @@ def read_passage(lines: list[list[np.ndarray | None]], lexicon: WordLexicon, **o
     o = {**lexicon.opts, **over}
     nb = [[beam_nbest(r, lexicon, **over) if r is not None else None for r in ln] for ln in lines]
     K = max(map(len, lines), default=0)
+    line_max_len = [
+        max((len(ln[k][0][1]) for k in range(len(ln)) if ln[k] is not None), default=0)
+        for ln in nb
+    ]
     quality = []
     for k in range(K):
-        got = [ln[k][0] for ln in nb if k < len(ln) and ln[k] is not None and len(ln[k][0][1]) > 0]
-        chars = sum(len(t) for _, t in got)
-        quality.append(sum(s for s, _ in got) / chars if chars > 0 else NEG)
+        score_sum, chars = 0.0, 0.0
+        for i, ln in enumerate(nb):
+            if k < len(ln) and ln[k] is not None and len(ln[k][0][1]) > 0:
+                s, t = ln[k][0]
+                score_sum += s
+                chars += max(len(t), 0.6 * line_max_len[i])
+        quality.append(score_sum / chars if chars > 0 else NEG)
     top = max(quality) if quality else NEG
     w = [math.exp(o["leverSharpness"] * (q - top)) if q > NEG else 0.0 for q in quality]
     all_w = sum(w)
@@ -598,7 +637,8 @@ def read_passage(lines: list[list[np.ndarray | None]], lexicon: WordLexicon, **o
     for ln, n in zip(lines, nb):
         lw = [x if k < len(n) and n[k] is not None else 0.0 for k, x in enumerate(w)]
         z = sum(lw)
-        t_ln = [_tempered(r, temp) if r is not None else None for r in ln]
+        n_use = sum(1 for x in lw if x > 0.0)
+        t_ln = [_tempered(r, temp) if r is not None else None for r in ln] if n_use > 1 else ln
         texts.append(combine_nbest(t_ln, n, [x / z for x in lw] if z else lw, lexicon, o))
     total = sum(w)
     weights = [x / total for x in w] if total > 0 else ([1.0 / K] * K if K > 0 else [])

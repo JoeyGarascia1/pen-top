@@ -157,15 +157,16 @@
     "motion-flat/mean": 40.3,
     "score": 34.17
   },
-  "minScorePerChar": -0.25,
+  "minScorePerChar": -0.3,
   "decoder": {
-    "temperature": 1.05,
+    "temperature": 1.1,
     "alpha": 0.55,
     "beta": 0.0,
     "gamma": 1.5,
-    "wordShare": 0.82,
-    "floor": 0.65,
-    "bigramWeight": 0.75,
+    "wordShare": 0.88,
+    "floor": 0.45,
+    "bigramWeight": 0.3,
+    "eosWeight": 0.8,
     "entropyGateMin": 1.0,
     "entropyRef": 0.75
   }

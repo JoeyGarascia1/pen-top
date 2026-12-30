@@ -147,17 +147,22 @@ function streamRawBodyToFile(req, absPath, maxBytes = 256 * 1024 * 1024) {
     const ws = fs.createWriteStream(tmpPath);
     let total = 0;
     let settled = false;
+    let renamed = false;
 
     const cleanupTmp = () => {
       fs.promises.unlink(tmpPath).catch(() => {});
     };
+
+    ws.once('close', () => {
+      if (!renamed) cleanupTmp();
+    });
 
     const fail = (err) => {
       if (settled) return;
       settled = true;
       req.pause();
       ws.destroy();
-      cleanupTmp();
+      if (ws.closed && !renamed) cleanupTmp();
       reject(err);
     };
 
@@ -188,6 +193,14 @@ function streamRawBodyToFile(req, absPath, maxBytes = 256 * 1024 * 1024) {
       fail(err);
     });
 
+    req.on('close', () => {
+      if (!settled && !req.complete) {
+        const err = new Error('Upload aborted');
+        err.statusCode = 400;
+        fail(err);
+      }
+    });
+
     req.on('error', fail);
     ws.on('error', fail);
 
@@ -201,6 +214,7 @@ function streamRawBodyToFile(req, absPath, maxBytes = 256 * 1024 * 1024) {
       }
       try {
         await fs.promises.rename(tmpPath, absPath);
+        renamed = true;
         settled = true;
         resolve(total);
       } catch (err) {
@@ -223,16 +237,20 @@ function readRawBody(req, maxBytes = 64 * 1024 * 1024) {
     const chunks = [];
     let total = 0;
     let settled = false;
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      chunks.length = 0;
+      req.pause();
+      reject(err);
+    };
     req.on('data', (chunk) => {
       if (settled) return;
       total += chunk.length;
       if (total > maxBytes) {
-        settled = true;
-        chunks.length = 0;
-        req.pause();
         const err = new Error(`Clip too large (max ${Math.round(maxBytes / 1048576)} MB)`);
         err.statusCode = 413;
-        reject(err);
+        fail(err);
         return;
       }
       chunks.push(chunk);
@@ -242,11 +260,19 @@ function readRawBody(req, maxBytes = 64 * 1024 * 1024) {
       settled = true;
       resolve(Buffer.concat(chunks));
     });
-    req.on('error', (err) => {
-      if (settled) return;
-      settled = true;
-      reject(err);
+    req.on('aborted', () => {
+      const err = new Error('Upload aborted');
+      err.statusCode = 400;
+      fail(err);
     });
+    req.on('close', () => {
+      if (!settled && !req.complete) {
+        const err = new Error('Upload aborted');
+        err.statusCode = 400;
+        fail(err);
+      }
+    });
+    req.on('error', fail);
   });
 }
 
@@ -263,16 +289,20 @@ function readJsonBody(req, maxBytes = 12 * 1024 * 1024) {
     const chunks = [];
     let total = 0;
     let settled = false;
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      chunks.length = 0;
+      req.pause();
+      reject(err);
+    };
     req.on('data', (chunk) => {
       if (settled) return;
       total += chunk.length;
       if (total > maxBytes) {
-        settled = true;
-        chunks.length = 0;
-        req.pause();
         const err = new Error('Request payload too large');
         err.statusCode = 413;
-        reject(err);
+        fail(err);
         return;
       }
       chunks.push(chunk);
@@ -288,11 +318,19 @@ function readJsonBody(req, maxBytes = 12 * 1024 * 1024) {
         reject(err);
       }
     });
-    req.on('error', (err) => {
-      if (settled) return;
-      settled = true;
-      reject(err);
+    req.on('aborted', () => {
+      const err = new Error('Request aborted');
+      err.statusCode = 400;
+      fail(err);
     });
+    req.on('close', () => {
+      if (!settled && !req.complete) {
+        const err = new Error('Request aborted');
+        err.statusCode = 400;
+        fail(err);
+      }
+    });
+    req.on('error', fail);
   });
 }
 
@@ -728,6 +766,8 @@ const server = http.createServer(async (req, res) => {
         'Accept-Ranges': 'bytes',
         'Content-Length': end - start + 1,
         'Content-Type': contentType,
+        'Cache-Control': 'no-cache',
+        'Cross-Origin-Resource-Policy': 'same-origin',
         'X-Content-Type-Options': 'nosniff',
       });
       if (req.method === 'HEAD') return res.end();

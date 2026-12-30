@@ -35,7 +35,9 @@ import copy
 import json
 import math
 import re
+import shutil
 import sys
+import tempfile
 import time
 from dataclasses import dataclass
 from datetime import datetime
@@ -166,7 +168,14 @@ def _raw_point_lists(obj: dict) -> list[list[dict]]:
     return []
 
 
-def _parse_line_points(pts: list[dict], L_mm: float, z_thresh: float, source_file: str, line_idx: int) -> StereoLine | None:
+def _parse_line_points(
+    pts: list[dict],
+    L_mm: float,
+    z_thresh: float,
+    source_file: str,
+    line_idx: int,
+    min_pts: int = 12,
+) -> StereoLine | None:
     valid = [
         p for p in pts
         if isinstance(p, dict)
@@ -176,7 +185,7 @@ def _parse_line_points(pts: list[dict], L_mm: float, z_thresh: float, source_fil
         and math.isfinite(float(p["xMm"]))
         and math.isfinite(float(p["yMm"]))
     ]
-    if len(valid) < 12:
+    if len(valid) < min_pts:
         return None
     xy = np.asarray([[float(p["xMm"]), float(p["yMm"])] for p in valid], dtype=np.float64)
     z = np.asarray([float(p.get("zMm", 0.0)) for p in valid], dtype=np.float64)
@@ -219,40 +228,112 @@ def _parse_line_points(pts: list[dict], L_mm: float, z_thresh: float, source_fil
     )
 
 
+def _has_stereo_points(obj: dict) -> bool:
+    for pts in _raw_point_lists(obj):
+        cnt = 0
+        for p in pts:
+            if (
+                isinstance(p, dict)
+                and not p.get("gap")
+                and p.get("xMm") is not None
+                and p.get("yMm") is not None
+                and math.isfinite(float(p["xMm"]))
+                and math.isfinite(float(p["yMm"]))
+            ):
+                cnt += 1
+                if cnt >= 4:
+                    return True
+    return False
+
+
+def load_sessions_dir(
+    session_dir: Path,
+    filter_day: str = "",
+    filter_session: str = "",
+    include_slipped: bool = False,
+) -> tuple[dict[str, dict], list[Path]]:
+    """Partition all stereo JSON files in `session_dir` by `_sample_session(obj, f.name)`.
+
+    Returns `(sessions, passthrough_files)` where each session entry contains:
+      - `fit_lines`: non-letter, non-slipped (unless include_slipped) sentence StereoLines
+      - `fit_files`: [(Path, dict)] corresponding to fit_lines
+      - `all_stereo_files`: [(Path, dict)] ALL stereo files in that session, INCLUDING Letter Sheets
+      - `letter_files`: [(Path, dict)] Letter Sheet stereo files in that session
+      - `slipped_files`: [(Path, dict)] slipped stereo files excluded from fitting
+    and `passthrough_files` contains non-stereo (or non-dict) JSON files to copy unchanged on --apply-out.
+    """
+    if not session_dir.exists():
+        raise FileNotFoundError(f"Session directory not found: {session_dir}")
+    sessions: dict[str, dict] = {}
+    passthrough_files: list[Path] = []
+    for f in sorted(session_dir.glob("*.json")):
+        obj = _safe_load_json(f)
+        if obj is None:
+            if not filter_day and not filter_session:
+                passthrough_files.append(f)
+            continue
+        if filter_day and _sample_day(obj, f.name) != filter_day:
+            continue
+        sid = _sample_session(obj, f.name)
+        if filter_session and sid != filter_session:
+            continue
+        if not _has_stereo_points(obj):
+            passthrough_files.append(f)
+            continue
+
+        entry = sessions.setdefault(
+            sid,
+            {
+                "fit_lines": [],
+                "fit_files": [],
+                "all_stereo_files": [],
+                "letter_files": [],
+                "slipped_files": [],
+            },
+        )
+        entry["all_stereo_files"].append((f, obj))
+
+        if _is_letter_sheet(obj):
+            entry["letter_files"].append((f, obj))
+            continue
+        if not include_slipped and _is_slipped(obj):
+            entry["slipped_files"].append((f, obj))
+            continue
+
+        raw_lists = _raw_point_lists(obj)
+        L_mm = _extract_pen_length_mm(obj)
+        z_thresh = _extract_z_thresh_mm(obj)
+        file_lines = []
+        for idx, pts in enumerate(raw_lists):
+            ln = _parse_line_points(pts, L_mm, z_thresh, f.name, idx, min_pts=12)
+            if ln is not None:
+                file_lines.append(ln)
+        if file_lines:
+            entry["fit_lines"].extend(file_lines)
+            entry["fit_files"].append((f, obj))
+
+    ordered_sessions = {sid: sessions[sid] for sid in sorted(sessions)}
+    return ordered_sessions, passthrough_files
+
+
 def load_session_dir(
     session_dir: Path,
     filter_day: str = "",
     filter_session: str = "",
     include_slipped: bool = False,
 ) -> tuple[list[StereoLine], list[tuple[Path, dict]]]:
-    """Load all valid stereo lines and raw JSON records from a session directory."""
-    if not session_dir.exists():
-        raise FileNotFoundError(f"Session directory not found: {session_dir}")
+    """Load all valid fit stereo lines and raw JSON records from a session directory (flat helper)."""
+    sessions, _ = load_sessions_dir(
+        session_dir,
+        filter_day=filter_day,
+        filter_session=filter_session,
+        include_slipped=include_slipped,
+    )
     lines: list[StereoLine] = []
     loaded_files: list[tuple[Path, dict]] = []
-    for f in sorted(session_dir.glob("*.json")):
-        obj = _safe_load_json(f)
-        if obj is None or _is_letter_sheet(obj):
-            continue
-        if not include_slipped and _is_slipped(obj):
-            continue
-        if filter_day and _sample_day(obj, f.name) != filter_day:
-            continue
-        if filter_session and _sample_session(obj, f.name) != filter_session:
-            continue
-        raw_lists = _raw_point_lists(obj)
-        if not raw_lists:
-            continue
-        L_mm = _extract_pen_length_mm(obj)
-        z_thresh = _extract_z_thresh_mm(obj)
-        file_lines = []
-        for idx, pts in enumerate(raw_lists):
-            ln = _parse_line_points(pts, L_mm, z_thresh, f.name, idx)
-            if ln is not None:
-                file_lines.append(ln)
-        if file_lines:
-            lines.extend(file_lines)
-            loaded_files.append((f, obj))
+    for sdata in sessions.values():
+        lines.extend(sdata["fit_lines"])
+        loaded_files.extend(sdata["fit_files"])
     return lines, loaded_files
 
 
@@ -341,7 +422,7 @@ def apply_theta_to_json_obj(obj: dict, theta: np.ndarray, dz_ref: float, meta_re
         ]
         if len(valid_idx) < 4:
             return
-        ln = _parse_line_points([pts[i] for i in valid_idx], L_mm, z_thresh, "", 0)
+        ln = _parse_line_points([pts[i] for i in valid_idx], L_mm, z_thresh, "", 0, min_pts=4)
         if ln is None:
             return
         xy_new, z_new, dp_new = transform_line(ln, theta, dz_ref)
@@ -386,6 +467,9 @@ class SessionTTAObjective:
         entropy_kind: str = "shannon",
         lambda_reg: float = 0.015,
         threads: int = 4,
+        ort_sess=None,
+        meta: dict | None = None,
+        lexicon=None,
     ):
         self.lines = lines
         self.dz_ref = compute_session_dz_ref(lines)
@@ -394,15 +478,19 @@ class SessionTTAObjective:
         self.use_beam = bool(use_beam)
         self.n_evals = 0
 
-        meta = _safe_load_json(meta_path) if meta_path.exists() else {}
+        if meta is None:
+            meta = _safe_load_json(meta_path) if meta_path.exists() else {}
         self.max_steps = int((meta or {}).get("maxSteps", MAX_STEPS_STEREO_V5))
         self.step_ratio = float((meta or {}).get("stepRatio", STEP_RATIO_STEREO))
         self.dec_opts = dict((meta or {}).get("decoder") or {})
 
-        so = ort.SessionOptions()
-        so.intra_op_num_threads = max(1, int(threads))
-        so.inter_op_num_threads = 1
-        self.sess = ort.InferenceSession(str(onnx_path), so, providers=["CPUExecutionProvider"])
+        if ort_sess is not None:
+            self.sess = ort_sess
+        else:
+            so = ort.SessionOptions()
+            so.intra_op_num_threads = max(1, int(threads))
+            so.inter_op_num_threads = 1
+            self.sess = ort.InferenceSession(str(onnx_path), so, providers=["CPUExecutionProvider"])
         self.input_name = self.sess.get_inputs()[0].name
         self.output_name = self.sess.get_outputs()[0].name
 
@@ -410,9 +498,12 @@ class SessionTTAObjective:
         self._beam_nbest = None
         if self.use_beam:
             from beam_search import WordLexicon, beam_nbest
-            if not lexicon_path.exists():
-                raise FileNotFoundError(f"Lexicon not found for --use-beam: {lexicon_path}")
-            self.lexicon = WordLexicon(lexicon_path)
+            if lexicon is not None:
+                self.lexicon = lexicon
+            else:
+                if not lexicon_path.exists():
+                    raise FileNotFoundError(f"Lexicon not found for --use-beam: {lexicon_path}")
+                self.lexicon = WordLexicon(lexicon_path)
             self._beam_nbest = beam_nbest
 
         # Compute baseline active non-blank mass at identity theta=0 to guard against blank collapse
@@ -694,9 +785,368 @@ def _inject_calibration_bias(
     return biased, ideal_corr
 
 
+def _stereo_line_to_json_obj(
+    ln: StereoLine,
+    session_id: str,
+    saved_at: str = "2026-12-29T18:00:00Z",
+    is_letter_sheet: bool = False,
+) -> dict:
+    """Serialize a StereoLine into a PenTop stereo-3d JSON record (used by --self-test)."""
+    pts = []
+    for k in range(len(ln.xy)):
+        p = {
+            "xMm": round(float(ln.xy[k, 0]), 4),
+            "yMm": round(float(ln.xy[k, 1]), 4),
+            "zMm": round(float(ln.z[k]), 4),
+            "zValid": bool(ln.zv[k] > 0.5),
+            "t": round(float(ln.t_sec[k] * 1000.0), 2),
+            "penDown": bool(ln.z[k] < ln.z_thresh),
+        }
+        if ln.d_page is not None:
+            p["dxPage"] = round(float(ln.d_page[k, 0]), 6)
+            p["dyPage"] = round(float(ln.d_page[k, 1]), 6)
+            p["dzPage"] = round(float(ln.d_page[k, 2]), 6)
+        if ln.miss_mm is not None:
+            p["missMm"] = round(float(ln.miss_mm[k]), 4)
+        pts.append(p)
+    obj = {
+        "source": "stereo-3d",
+        "session": session_id,
+        "savedAt": saved_at,
+        "text": "a b c d e f g h i j" if is_letter_sheet else ln.ref_text,
+        "stereoCalib": {"zThreshMm": float(ln.z_thresh), "penLengthMm": float(ln.L_mm)},
+        "captureMeta": {"calibration": {"id": session_id, "penLengthMm": float(ln.L_mm)}},
+        "lines": [pts],
+    }
+    if is_letter_sheet:
+        obj["set"] = "letters"
+    return obj
+
+
+def run_session_tta_dir(
+    src_dir: Path,
+    *,
+    onnx_path: Path = DEFAULT_MODEL,
+    meta_path: Path = DEFAULT_META,
+    lexicon_path: Path = DEFAULT_LEXICON,
+    use_beam: bool = False,
+    entropy_kind: str = "shannon",
+    lambda_reg: float = 0.015,
+    optimizer: str = "auto",
+    max_evals: int = 140,
+    threads: int = 4,
+    min_lines: int = 5,
+    filter_day: str = "",
+    filter_session: str = "",
+    include_slipped: bool = False,
+    out_params: str = "",
+    apply_out: str = "",
+) -> tuple[int, dict]:
+    """Fit per-session TTA independently for every session in `src_dir` and optionally write `--apply-out`."""
+    src_dir = Path(src_dir).resolve()
+    dst_dir = None
+    if apply_out:
+        dst_dir = Path(apply_out).resolve()
+        if dst_dir == src_dir:
+            print("Error: --apply-out must differ from session_dir (originals are never overwritten).", file=sys.stderr)
+            return 2, {}
+
+    sessions, passthrough_files = load_sessions_dir(
+        src_dir,
+        filter_day=filter_day,
+        filter_session=filter_session,
+        include_slipped=include_slipped,
+    )
+    if not sessions:
+        print(f"Error: found 0 valid stereo files in {src_dir}.", file=sys.stderr)
+        return 1, {}
+
+    any_fittable = any(len(sdata["fit_lines"]) >= min_lines for sdata in sessions.values())
+    shared_sess = None
+    shared_meta = _safe_load_json(meta_path) if meta_path.exists() else {}
+    shared_lex = None
+    if any_fittable:
+        so = ort.SessionOptions()
+        so.intra_op_num_threads = max(1, int(threads))
+        so.inter_op_num_threads = 1
+        shared_sess = ort.InferenceSession(str(onnx_path), so, providers=["CPUExecutionProvider"])
+        if use_beam:
+            from beam_search import WordLexicon
+            if not lexicon_path.exists():
+                raise FileNotFoundError(f"Lexicon not found for --use-beam: {lexicon_path}")
+            shared_lex = WordLexicon(lexicon_path)
+
+    if dst_dir is not None:
+        dst_dir.mkdir(parents=True, exist_ok=True)
+
+    mode_str = "beam" if use_beam else entropy_kind
+    sessions_out: dict[str, dict] = {}
+    t_total0 = time.monotonic()
+    n_transformed_files = 0
+    n_transformed_letters = 0
+    n_copied_unchanged = 0
+    n_fitted = 0
+    total_fit_lines = 0
+
+    for sid, sdata in sessions.items():
+        fit_lines: list[StereoLine] = sdata["fit_lines"]
+        fit_files: list[tuple[Path, dict]] = sdata["fit_files"]
+        all_stereo_files: list[tuple[Path, dict]] = sdata["all_stereo_files"]
+        letter_files: list[tuple[Path, dict]] = sdata["letter_files"]
+        n_letters = len(letter_files)
+
+        if len(fit_lines) < min_lines:
+            print(
+                f"Note: session '{sid}' has only {len(fit_lines)} sentence line(s) (< --min-lines {min_lines}; "
+                f"{len(all_stereo_files)} stereo file(s), {n_letters} letter sheet(s)); "
+                f"leaving transform at identity [0, 0, 0, 1, 0].",
+                flush=True,
+            )
+            sess_payload = {
+                "session": sid,
+                "eps_L": 0.0,
+                "rot_deg": 0.0,
+                "shear": 0.0,
+                "aspect_y": 1.0,
+                "z_bias": 0.0,
+                "dz_ref": round(float(compute_session_dz_ref(fit_lines)), 6) if fit_lines else -0.85,
+                "lines": len(fit_lines),
+                "files": len(all_stereo_files),
+                "fit_files": len(fit_files),
+                "letter_files": n_letters,
+                "fitted": False,
+                "skipped_reason": f"fewer than --min-lines ({min_lines}) sentence lines",
+                "mode": mode_str,
+            }
+            sessions_out[sid] = sess_payload
+            if dst_dir is not None:
+                for src_path, _ in all_stereo_files:
+                    shutil.copy2(src_path, dst_dir / src_path.name)
+                    n_copied_unchanged += 1
+            continue
+
+        obj = SessionTTAObjective(
+            fit_lines,
+            onnx_path=onnx_path,
+            meta_path=meta_path,
+            use_beam=use_beam,
+            lexicon_path=lexicon_path,
+            entropy_kind=entropy_kind,
+            lambda_reg=lambda_reg,
+            threads=threads,
+            ort_sess=shared_sess,
+            meta=shared_meta,
+            lexicon=shared_lex,
+        )
+        t0 = time.monotonic()
+        best_theta, f_before, f_after, used_opt = optimize_session(obj, optimizer=optimizer, max_evals=max_evals)
+        elapsed = time.monotonic() - t0
+        n_fitted += 1
+        total_fit_lines += len(fit_lines)
+
+        sess_payload = {
+            "session": sid,
+            "eps_L": round(float(best_theta[0]), 5),
+            "rot_deg": round(float(best_theta[1]), 4),
+            "shear": round(float(best_theta[2]), 5),
+            "aspect_y": round(float(best_theta[3]), 5),
+            "z_bias": round(float(best_theta[4]), 5),
+            "dz_ref": round(float(obj.dz_ref), 6),
+            "lines": len(fit_lines),
+            "files": len(all_stereo_files),
+            "fit_files": len(fit_files),
+            "letter_files": n_letters,
+            "fitted": True,
+            "objective_before": round(float(f_before), 6),
+            "objective_after": round(float(f_after), 6),
+            "elapsed_s": round(float(elapsed), 3),
+            "evals": int(obj.n_evals),
+            "optimizer": used_opt,
+            "mode": mode_str,
+        }
+        sessions_out[sid] = sess_payload
+
+        letter_note = f", +{n_letters} letter sheet(s)" if n_letters else ""
+        print(
+            f"Session TTA [{sid}] ({len(fit_lines)} sentence lines across {len(fit_files)} file(s){letter_note}, "
+            f"{used_opt}, {mode_str}, {elapsed:.2f}s, {obj.n_evals} evals):\n"
+            f"  eps_L={sess_payload['eps_L']:+.4f}  rot_deg={sess_payload['rot_deg']:+.2f}  shear={sess_payload['shear']:+.4f}  "
+            f"aspect_y={sess_payload['aspect_y']:.4f}  z_bias={sess_payload['z_bias']:+.4f} mm\n"
+            f"  objective: {f_before:.4f} -> {f_after:.4f} (delta {f_after - f_before:+.4f})",
+            flush=True,
+        )
+
+        if dst_dir is not None:
+            for src_path, orig_obj in all_stereo_files:
+                transformed = apply_theta_to_json_obj(orig_obj, best_theta, obj.dz_ref, sess_payload)
+                (dst_dir / src_path.name).write_text(json.dumps(transformed), encoding="utf-8")
+                n_transformed_files += 1
+                if _is_letter_sheet(orig_obj):
+                    n_transformed_letters += 1
+
+    if dst_dir is not None:
+        for src_path in passthrough_files:
+            shutil.copy2(src_path, dst_dir / src_path.name)
+            n_copied_unchanged += 1
+        print(
+            f"Wrote {n_transformed_files} transformed stereo file(s) ({n_transformed_letters} letter sheet(s)) "
+            f"+ {n_copied_unchanged} unchanged file(s) -> {dst_dir}",
+            flush=True,
+        )
+
+    total_elapsed = time.monotonic() - t_total0
+    payload: dict = {
+        "n_sessions": len(sessions_out),
+        "fitted_sessions": n_fitted,
+        "total_lines": total_fit_lines,
+        "elapsed_s": round(float(total_elapsed), 3),
+        "mode": mode_str,
+        "sessions": sessions_out,
+    }
+    if len(sessions_out) == 1:
+        only = next(iter(sessions_out.values()))
+        for k in (
+            "eps_L",
+            "rot_deg",
+            "shear",
+            "aspect_y",
+            "z_bias",
+            "dz_ref",
+            "lines",
+            "fitted",
+            "objective_before",
+            "objective_after",
+            "optimizer",
+        ):
+            if k in only:
+                payload[k] = only[k]
+
+    if out_params:
+        out_p = Path(out_params)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        print(f"Wrote TTA params -> {out_p}", flush=True)
+
+    return 0, payload
+
+
+def _run_multisession_self_test(args, clean_pool: list[StereoLine]) -> bool:
+    """Verify per-session partitioning on a synthetic 2-session directory (+4° on A, -4° on B)
+    plus a Letter Sheet JSON in A, a < --min-lines session C, and a non-stereo passthrough JSON."""
+    n_each = max(5, min(6, len(clean_pool) // 2))
+    if len(clean_pool) < n_each + 2:
+        print("Multi-session self-test skipped: not enough synthetic lines generated.", flush=True)
+        return False
+
+    base_a = clean_pool[:n_each]
+    base_b = clean_pool[n_each : 2 * n_each] if len(clean_pool) >= 2 * n_each else clean_pool[:n_each]
+    letter_clean = clean_pool[0]
+
+    biased_a, _ = _inject_calibration_bias(base_a, eps_L_err=0.0, rot_deg_err=+4.0, shear_err=0.0, aspect_y_err=1.0, z_bias_err=0.0)
+    biased_b, _ = _inject_calibration_bias(base_b, eps_L_err=0.0, rot_deg_err=-4.0, shear_err=0.0, aspect_y_err=1.0, z_bias_err=0.0)
+    letter_biased_list, _ = _inject_calibration_bias([letter_clean], eps_L_err=0.0, rot_deg_err=+4.0, shear_err=0.0, aspect_y_err=1.0, z_bias_err=0.0)
+    letter_biased = letter_biased_list[0]
+
+    print(
+        f"\n=== Multi-Session Partitioning & Letter-Sheet Propagation Self-Test ===\n"
+        f"Session A: {len(biased_a)} sentence lines (+4.0 deg bias -> ideal -4.0 deg) + 1 Letter Sheet JSON\n"
+        f"Session B: {len(biased_b)} sentence lines (-4.0 deg bias -> ideal +4.0 deg)\n"
+        f"Session C: 2 sentence lines (< --min-lines 5 -> identity, copied unchanged) + 1 non-stereo JSON",
+        flush=True,
+    )
+
+    with tempfile.TemporaryDirectory(prefix="pentop_tta_multi_") as tmp:
+        tmp_p = Path(tmp)
+        src_dir = tmp_p / "src"
+        out_dir = tmp_p / "applied"
+        params_path = tmp_p / "params.json"
+        src_dir.mkdir()
+
+        for idx, ln in enumerate(biased_a):
+            (src_dir / f"sessA_{idx:02d}.json").write_text(
+                json.dumps(_stereo_line_to_json_obj(ln, "sess_A", saved_at="2026-12-27T15:00:00Z")),
+                encoding="utf-8",
+            )
+        letter_fname = "sessA_letters_00.json"
+        letter_orig = _stereo_line_to_json_obj(letter_biased, "sess_A", saved_at="2026-12-27T15:05:00Z", is_letter_sheet=True)
+        (src_dir / letter_fname).write_text(json.dumps(letter_orig), encoding="utf-8")
+
+        for idx, ln in enumerate(biased_b):
+            (src_dir / f"sessB_{idx:02d}.json").write_text(
+                json.dumps(_stereo_line_to_json_obj(ln, "sess_B", saved_at="2026-12-28T15:00:00Z")),
+                encoding="utf-8",
+            )
+        for idx in range(2):
+            (src_dir / f"sessC_{idx:02d}.json").write_text(
+                json.dumps(_stereo_line_to_json_obj(clean_pool[idx], "sess_C", saved_at="2026-12-29T15:00:00Z")),
+                encoding="utf-8",
+            )
+        mono_fname = "mono_passthrough.json"
+        mono_raw = json.dumps({"source": "mono", "text": "hello world", "lines": [[{"x": 0.1, "y": 0.2, "t": 0}]]})
+        (src_dir / mono_fname).write_text(mono_raw, encoding="utf-8")
+
+        rc, payload = run_session_tta_dir(
+            src_dir,
+            onnx_path=Path(args.model),
+            meta_path=Path(args.meta),
+            lexicon_path=Path(args.lexicon),
+            use_beam=args.use_beam,
+            entropy_kind=args.objective,
+            lambda_reg=args.lambda_reg,
+            optimizer=args.optimizer,
+            max_evals=min(int(args.max_evals), 100),
+            threads=args.threads,
+            min_lines=5,
+            out_params=str(params_path),
+            apply_out=str(out_dir),
+        )
+        assert rc == 0, f"run_session_tta_dir failed with rc={rc}"
+        assert params_path.exists(), "out-params JSON not written"
+        saved_params = json.loads(params_path.read_text(encoding="utf-8"))
+        sa = saved_params["sessions"]["sess_A"]
+        sb = saved_params["sessions"]["sess_B"]
+        sc = saved_params["sessions"]["sess_C"]
+
+        # Verify independent opposite signs recovered and Letter Sheet excluded from fit_lines
+        assert sa["fitted"] and sb["fitted"] and not sc["fitted"]
+        assert sa["lines"] == len(biased_a) and sa["letter_files"] == 1
+        assert sb["lines"] == len(biased_b) and sb["letter_files"] == 0
+        assert sc["rot_deg"] == 0.0 and sc["aspect_y"] == 1.0
+        assert sa["rot_deg"] < -1.0, f"Expected negative rot_deg for sess_A (+4 deg bias), got {sa['rot_deg']}"
+        assert sb["rot_deg"] > +1.0, f"Expected positive rot_deg for sess_B (-4 deg bias), got {sb['rot_deg']}"
+
+        # Verify Letter Sheet propagated & transformed cleanly by sess_A's (theta_A, dz_ref_A)
+        out_letter_p = out_dir / letter_fname
+        assert out_letter_p.exists(), "Letter Sheet JSON was dropped by --apply-out!"
+        out_letter = json.loads(out_letter_p.read_text(encoding="utf-8"))
+        assert out_letter.get("set") == "letters"
+        assert out_letter.get("sessionTta", {}).get("session") == "sess_A"
+        orig_pts = letter_orig["lines"][0]
+        new_pts = out_letter["lines"][0]
+        max_xy_shift = max(
+            math.hypot(float(np_["xMm"]) - float(op_["xMm"]), float(np_["yMm"]) - float(op_["yMm"]))
+            for op_, np_ in zip(orig_pts, new_pts)
+        )
+        assert max_xy_shift > 0.2, f"Letter Sheet coordinates were not transformed (max_xy_shift={max_xy_shift})"
+
+        # Verify < min-lines session C and non-stereo mono file were copied cleanly unchanged
+        assert (out_dir / "sessC_00.json").read_bytes() == (src_dir / "sessC_00.json").read_bytes()
+        assert (out_dir / mono_fname).read_text(encoding="utf-8") == mono_raw
+
+        print(
+            f"Multi-session self-test PASSED:\n"
+            f"  sess_A (+4.0 deg bias): recovered rot_deg={sa['rot_deg']:+.2f} deg (fit lines={sa['lines']}, letter sheets transformed=1, max_xy_shift={max_xy_shift:.2f} mm)\n"
+            f"  sess_B (-4.0 deg bias): recovered rot_deg={sb['rot_deg']:+.2f} deg (fit lines={sb['lines']})\n"
+            f"  sess_C (2 lines < 5):   fitted={sc['fitted']}, identity preserved & copied unchanged; non-stereo passthrough copied unchanged.",
+            flush=True,
+        )
+    return True
+
+
 def run_self_test(args) -> int:
     """Generate a 10-line synthetic stereo session via sim_stereo_v6 with known injected bias,
     run purely unsupervised TTA (zero labels), and report recovered params & before/after greedy CER.
+    Also runs the 2-session opposite-bias + Letter-Sheet propagation directory test.
     """
     import pickle
     import loader_v4
@@ -716,9 +1166,10 @@ def run_self_test(args) -> int:
     rng = np.random.default_rng(args.seed)
     order = rng.permutation(len(pool))
 
+    need_clean = max(n_lines, 12)
     clean_lines: list[StereoLine] = []
     for i in order:
-        if len(clean_lines) >= n_lines:
+        if len(clean_lines) >= need_clean:
             break
         text, draw = pool[int(i)]
         norm_t = normalize_target_text(text)
@@ -746,7 +1197,7 @@ def run_self_test(args) -> int:
         )
 
     inj = dict(eps_L_err=0.10, rot_deg_err=4.5, shear_err=0.10, aspect_y_err=0.90, z_bias_err=0.40)
-    biased_lines, ideal_corr = _inject_calibration_bias(clean_lines, **inj)
+    biased_lines, ideal_corr = _inject_calibration_bias(clean_lines[:n_lines], **inj)
 
     print(
         f"=== PenTop Session TTA Self-Test ({len(biased_lines)} synthetic sim_stereo_v6 lines, purely unsupervised) ===\n"
@@ -821,13 +1272,14 @@ def run_self_test(args) -> int:
         Path(args.out_params).write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
         print(f"Saved params to {args.out_params}", flush=True)
 
+    _run_multisession_self_test(args, clean_lines)
     return 0
 
 
 def main() -> int:
     p = argparse.ArgumentParser(description="Per-session unsupervised 5-parameter geometry TTA for PenTop Stereo 3D")
     p.add_argument("session_dir", nargs="?", default="", help="directory of recorded stereo session JSON files")
-    p.add_argument("--self-test", action="store_true", help="run 10-line synthetic sim_stereo_v6 bias-recovery test")
+    p.add_argument("--self-test", action="store_true", help="run synthetic sim_stereo_v6 bias-recovery + 2-session partitioning test")
     p.add_argument("--self-test-lines", type=int, default=10, help="number of synthetic lines for --self-test")
     p.add_argument("--seed", type=int, default=42, help="RNG seed for --self-test")
     p.add_argument("--model", default=str(DEFAULT_MODEL), help="path to stereo ONNX model")
@@ -853,77 +1305,25 @@ def main() -> int:
     if not args.session_dir:
         p.error("Provide a session_dir of stereo JSON files, or pass --self-test.")
 
-    src_dir = Path(args.session_dir).resolve()
-    if args.apply_out:
-        dst_dir = Path(args.apply_out).resolve()
-        if dst_dir == src_dir:
-            print("Error: --apply-out must differ from session_dir (originals are never overwritten).", file=sys.stderr)
-            return 2
-
-    lines, loaded_files = load_session_dir(
-        src_dir,
+    rc, _ = run_session_tta_dir(
+        Path(args.session_dir),
+        onnx_path=Path(args.model),
+        meta_path=Path(args.meta),
+        lexicon_path=Path(args.lexicon),
+        use_beam=args.use_beam,
+        entropy_kind=args.objective,
+        lambda_reg=args.lambda_reg,
+        optimizer=args.optimizer,
+        max_evals=args.max_evals,
+        threads=args.threads,
+        min_lines=args.min_lines,
         filter_day=args.day,
         filter_session=args.session,
         include_slipped=args.include_slipped,
+        out_params=args.out_params,
+        apply_out=args.apply_out,
     )
-    if len(lines) < args.min_lines:
-        print(
-            f"Error: found only {len(lines)} valid stereo line(s) in {src_dir} (need >= {args.min_lines}; session TTA never fits per-line).",
-            file=sys.stderr,
-        )
-        return 1
-
-    obj = SessionTTAObjective(
-        lines,
-        onnx_path=Path(args.model),
-        meta_path=Path(args.meta),
-        use_beam=args.use_beam,
-        lexicon_path=Path(args.lexicon),
-        entropy_kind=args.objective,
-        lambda_reg=args.lambda_reg,
-        threads=args.threads,
-    )
-
-    t0 = time.monotonic()
-    best_theta, f_before, f_after, used_opt = optimize_session(obj, optimizer=args.optimizer, max_evals=args.max_evals)
-    elapsed = time.monotonic() - t0
-
-    payload = {
-        "eps_L": round(float(best_theta[0]), 5),
-        "rot_deg": round(float(best_theta[1]), 4),
-        "shear": round(float(best_theta[2]), 5),
-        "aspect_y": round(float(best_theta[3]), 5),
-        "z_bias": round(float(best_theta[4]), 5),
-        "lines": len(lines),
-        "objective_before": round(float(f_before), 6),
-        "objective_after": round(float(f_after), 6),
-        "elapsed_s": round(float(elapsed), 3),
-        "optimizer": used_opt,
-        "mode": "beam" if args.use_beam else args.objective,
-    }
-    print(
-        f"Session TTA ({len(lines)} lines across {len(loaded_files)} files, {used_opt}, {payload['mode']}, {elapsed:.2f}s, {obj.n_evals} evals):\n"
-        f"  eps_L={payload['eps_L']:+.4f}  rot_deg={payload['rot_deg']:+.2f}  shear={payload['shear']:+.4f}  "
-        f"aspect_y={payload['aspect_y']:.4f}  z_bias={payload['z_bias']:+.4f} mm\n"
-        f"  objective: {f_before:.4f} -> {f_after:.4f} (delta {f_after - f_before:+.4f})",
-        flush=True,
-    )
-
-    if args.out_params:
-        out_p = Path(args.out_params)
-        out_p.parent.mkdir(parents=True, exist_ok=True)
-        out_p.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-        print(f"Wrote TTA params -> {out_p}", flush=True)
-
-    if args.apply_out:
-        dst_dir = Path(args.apply_out)
-        dst_dir.mkdir(parents=True, exist_ok=True)
-        for src_path, orig_obj in loaded_files:
-            transformed = apply_theta_to_json_obj(orig_obj, best_theta, obj.dz_ref, payload)
-            (dst_dir / src_path.name).write_text(json.dumps(transformed), encoding="utf-8")
-        print(f"Wrote {len(loaded_files)} transformed session file(s) -> {dst_dir}", flush=True)
-
-    return 0
+    return rc
 
 
 if __name__ == "__main__":

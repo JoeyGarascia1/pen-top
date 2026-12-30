@@ -48,7 +48,7 @@ export function splitWrittenLines(
     if (xs[i] > gHi) gHi = xs[i];
   }
   const globalSpan = gHi - gLo;
-  const minLineSweep = Math.max(minSweep, 0.42 * globalSpan);
+  const minLineSweep = Math.max(minSweep, 0.25 * globalSpan);
 
   const out = [];
   let start = 0, lo = xs[0], hi = xs[0], i = 1;

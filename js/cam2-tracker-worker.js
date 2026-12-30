@@ -16,6 +16,7 @@ let blindfoldRatio = 0.62;
 let mainTimeOrigin = self.performance.timeOrigin;
 let latestPrior = null;
 let latestMissMm = null;
+let latestPriorMs = 0;
 let activeReader = null;
 let loopToken = 0;
 
@@ -111,7 +112,10 @@ async function runReadLoop(readable, token) {
   let presented = 0;
   let prevTsMs = null;
   let baseDtMs = null;
-  const initDts = [];
+  const dtRing = new Float64Array(32);
+  const dtSort = new Float64Array(32);
+  let dtCount = 0;
+  let dtIdx = 0;
   let epochOffset = null;
   let epochSamples = 0;
   const originDeltaMs = self.performance.timeOrigin - mainTimeOrigin;
@@ -130,15 +134,18 @@ async function runReadLoop(readable, token) {
           : mainNow;
         if (prevTsMs !== null) {
           const dt = tsMs - prevTsMs;
-          if (dt > 4 && dt < 200) {
-            if (initDts.length < 24) {
-              initDts.push(dt);
-              if (initDts.length >= 6) {
-                const s = initDts.slice().sort((a, b) => a - b);
-                baseDtMs = s[Math.floor(s.length * 0.25)];
-              }
+          if (dt > 4 && dt < 90) {
+            dtRing[dtIdx] = dt;
+            dtIdx = (dtIdx + 1) & 31;
+            if (dtCount < 32) dtCount++;
+            if (dtCount >= 6) {
+              for (let k = 0; k < dtCount; k++) dtSort[k] = dtRing[k];
+              dtSort.subarray(0, dtCount).sort();
+              baseDtMs = dtSort[Math.floor(dtCount * 0.25)];
             }
-            presented += baseDtMs && dt > baseDtMs * 1.6 ? Math.max(1, Math.round(dt / baseDtMs)) : 1;
+          }
+          if (baseDtMs && dt > baseDtMs * 1.6 && dt < 2000) {
+            presented += Math.max(1, Math.round(dt / baseDtMs));
           } else {
             presented++;
           }
@@ -164,9 +171,10 @@ async function runReadLoop(readable, token) {
 
         let track2;
         if (tracker.active) {
+          const priorFresh = latestPriorMs > 0 && Math.abs(sharedMs - latestPriorMs) < 150;
           const opts = {
-            epipolarPrior: latestPrior,
-            stereoMissMm: latestMissMm,
+            epipolarPrior: priorFresh ? latestPrior : null,
+            stereoMissMm: priorFresh ? latestMissMm : null,
           };
           track2 = tracker.trackFrame(
             sharedMs,
@@ -196,6 +204,9 @@ async function runReadLoop(readable, token) {
             th: tracker.th,
             sv: tracker.sv,
             halfW: tracker.halfW,
+            endOk: tracker.endOk,
+            shaftUx: tracker.shaftUx,
+            shaftUy: tracker.shaftUy,
             lost: tracker.lost,
             lostFrames: tracker.lostFrames,
             lastScore: tracker.lastScore,
@@ -230,6 +241,7 @@ self.addEventListener('message', (e) => {
       if (typeof msg.smoothing === 'number') tracker.setSmoothing(msg.smoothing);
       latestPrior = null;
       latestMissMm = null;
+      latestPriorMs = 0;
       if (msg.readable) {
         const token = ++loopToken;
         runReadLoop(msg.readable, token);
@@ -241,17 +253,20 @@ self.addEventListener('message', (e) => {
     tracker.unlock();
     latestPrior = null;
     latestMissMm = null;
+    latestPriorMs = 0;
   } else if (msg.type === 'config') {
     if (typeof msg.blindfoldRatio === 'number') blindfoldRatio = msg.blindfoldRatio;
     if (typeof msg.smoothing === 'number') tracker.setSmoothing(msg.smoothing);
   } else if (msg.type === 'prior') {
     latestPrior = msg.epipolarPrior || null;
     latestMissMm = Number.isFinite(msg.stereoMissMm) ? msg.stereoMissMm : null;
+    latestPriorMs = Number.isFinite(msg.priorMs) ? msg.priorMs : 0;
   } else if (msg.type === 'stop') {
     stopLoop();
     tracker.unlock();
     latestPrior = null;
     latestMissMm = null;
+    latestPriorMs = 0;
     if (canvas) {
       canvas.width = 0;
       canvas.height = 0;
