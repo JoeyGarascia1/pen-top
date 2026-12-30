@@ -430,6 +430,10 @@ def apply_theta_to_json_obj(obj: dict, theta: np.ndarray, dz_ref: float, meta_re
             p = pts[idx]
             p["xMm"] = round(float(xy_new[k, 0]), 4)
             p["yMm"] = round(float(xy_new[k, 1]), 4)
+            if "x" in p:
+                p["x"] = round(float(xy_new[k, 0]) / 180.0, 7)
+            if "y" in p:
+                p["y"] = round(float(xy_new[k, 1]) / 180.0, 7)
             p["zMm"] = round(float(z_new[k]), 4)
             if dp_new is not None and "dxPage" in p:
                 p["dxPage"] = round(float(dp_new[k, 0]), 6)

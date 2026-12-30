@@ -319,8 +319,20 @@ def check(path, brief=False):
 if __name__ == "__main__":
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     saved = sorted((HERE / "ml/data/personal").glob("*.json"))
-    todo = args or (saved if "--all" in sys.argv else saved[-1:])
+    has_dir = False
+    if args:
+        todo = []
+        for a in args:
+            p = Path(a)
+            if p.is_dir():
+                has_dir = True
+                todo.extend(sorted(p.glob("*.json")))
+            else:
+                todo.append(p)
+    else:
+        todo = saved if "--all" in sys.argv else saved[-1:]
     if not todo:
-        sys.exit("No saved samples found. Run this from the project folder, or give a file.")
-    got = [check(p, brief="--all" in sys.argv) for p in todo]
+        sys.exit("No saved samples found. Run this from the project folder, or give a file or folder.")
+    brief = "--all" in sys.argv or has_dir
+    got = [check(p, brief=brief) for p in todo]
     sys.exit(1 if "BAD" in got else 0)

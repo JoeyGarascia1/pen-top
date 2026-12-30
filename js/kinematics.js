@@ -525,6 +525,28 @@ export class PassageKinematicsRecorder {
     const keepCount = Math.max(0, Math.min(line.samples.length, Number(startIdx) || 0));
     const prefix = line.samples.slice(0, keepCount);
     line.samples = prefix;
+    // Trim leading/trailing pure air-hover tails beyond a 150 ms buffer around first & last
+    // stereo-valid pen-down frames so pre/post pause hover never steals CTC feature steps.
+    let workSeries = series;
+    let firstDown = -1, lastDown = -1, downCnt = 0;
+    for (let i = 0; i < series.length; i++) {
+      const s = series[i];
+      if (s && s.valid && s.penDown && s.zValid !== false) {
+        if (firstDown < 0) firstDown = i;
+        lastDown = i;
+        downCnt++;
+      }
+    }
+    if (downCnt >= 8 && firstDown >= 0 && lastDown > firstDown) {
+      const tLo = series[firstDown].t - 150;
+      const tHi = series[lastDown].t + 150;
+      let lo = firstDown;
+      while (lo > 0 && (!series[lo - 1] || !series[lo - 1].valid || series[lo - 1].t >= tLo)) lo--;
+      let hi = lastDown;
+      while (hi < series.length - 1 && (!series[hi + 1] || !series[hi + 1].valid || series[hi + 1].t <= tHi)) hi++;
+      workSeries = series.slice(lo, hi + 1);
+    }
+
     if (prefix.length > 0 && !prefix[prefix.length - 1].gap) {
       line.samples.push({
         tx: 0,
@@ -532,14 +554,14 @@ export class PassageKinematicsRecorder {
         ux: 0,
         uy: 1,
         angleValid: false,
-        t: series[0]?.t ?? performance.now(),
+        t: workSeries[0]?.t ?? performance.now(),
         rawPenDown: false,
         liftPx: 0,
         gap: true,
         aspect: 1,
       });
     }
-    for (const s of series) {
+    for (const s of workSeries) {
       if (!s || !s.valid) continue;
       const tx = s.xMm / 180;
       const ty = s.yMm / 180;

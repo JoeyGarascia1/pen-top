@@ -29,6 +29,7 @@ import {
   matchBackgroundPatches,
   solveRotationFromMatches,
   applyCameraBumpRotation,
+  recoverClockDrift1D,
   add3,
   sub3,
   scale3,
@@ -1155,6 +1156,110 @@ function runOpticsDriftBumpSuite(quiet = false) {
   const f1_30 = (2 * tp30) / Math.max(1, 2 * tp30 + fp30 + fn30);
   const gate18Pass = plane30.sigmaZMm < 0.70 && plane30.zThreshMm < 1.55 && zRms30 < 0.42 && f1_30 >= 0.93;
 
+  // ── Gate 19: 0.7 deg full-page plane tilt (+-1.95 mm paper Z offset at y = +160 mm) ──
+  const testPaperZBias = (zBiasMm) => {
+    const biasedTruth = (t) => {
+      const tr = writeTruthD(t);
+      return {
+        T: [tr.T[0], tr.T[1], tr.T[2] + zBiasMm],
+        dDown: tr.dDown,
+        N: [tr.N[0], tr.N[1], tr.N[2] + zBiasMm],
+        penDown: tr.penDown,
+      };
+    };
+    const st = captureDualStreams(4.0, biasedTruth);
+    const reconOff = new StereoReconstructor(exactCalib);
+    const ser = reconOff.reconstructSeries(st.s1, st.s2);
+    let xySq = 0, zSq = 0, cnt = 0, tp = 0, fp = 0, fn = 0;
+    for (let i = 4; i < ser.length - 4; i++) {
+      const o = ser[i];
+      const tr = writeTruthD((o.t - TRUE_DT0_MS) / 1000);
+      xySq += (o.xMm - tr.N[0]) ** 2 + (o.yMm - tr.N[1]) ** 2;
+      zSq += (o.zMm - tr.N[2]) ** 2;
+      cnt++;
+      const pUp = !o.penDown, tUp = !tr.penDown;
+      if (pUp && tUp) tp++;
+      else if (pUp && !tUp) fp++;
+      else if (!pUp && tUp) fn++;
+    }
+    const xyRms = Math.sqrt(xySq / Math.max(1, cnt));
+    const zRms = Math.sqrt(zSq / Math.max(1, cnt));
+    const f1 = (2 * tp) / Math.max(1, 2 * tp + fp + fn);
+    // Also verify live mode converges bz on the second half without pre-seeding
+    const reconLive = new StereoReconstructor(exactCalib);
+    let liveLastBz = 0;
+    for (let i = 0; i < st.s2.length; i++) {
+      const s = reconLive.reconstructAt(st.s2[i].t, st.s1, st.s2);
+      if (s && Number.isFinite(s.bz)) liveLastBz = s.bz;
+    }
+    return { xyRms, zRms, f1, liveLastBz };
+  };
+  const tiltPlus = testPaperZBias(+1.95);
+  const tiltMinus = testPaperZBias(-1.95);
+  const gate19Pass =
+    tiltPlus.xyRms < 0.95 && tiltPlus.zRms < 0.50 && tiltPlus.f1 >= 0.92 && Math.abs(tiltPlus.liveLastBz - 1.95) < 0.65 &&
+    tiltMinus.xyRms < 0.95 && tiltMinus.zRms < 0.50 && tiltMinus.f1 >= 0.92 && Math.abs(tiltMinus.liveLastBz - (-1.95)) < 0.65;
+
+  // ── Gate 20: Step-2 pivot with 15% corrupted hover/slide tails + rejection of bad sliding pivot ──
+  const pivHoverPose = (t) => {
+    const p = pivotPoseD(t);
+    const u = t / 2.4;
+    if (u < 0.10) {
+      // Hovering 22 mm above paper during initial approach
+      return { T: [p.T[0] + 8, p.T[1] - 6, p.T[2] + 22], dDown: p.dDown };
+    }
+    if (u > 0.95) {
+      // Lifting & sliding away at end of capture
+      return { T: [p.T[0] - 18, p.T[1] + 14, p.T[2] + 16], dDown: p.dDown };
+    }
+    return p;
+  };
+  const pivHover = captureDualStreams(2.4, pivHoverPose);
+  const calPiv = new StereoCalibrator({ cam1, cam2, penLengthMm: TRUE_L_MM });
+  calPiv.solveExtrinsicsFromWave(wave30.s1, wave30.s2);
+  const psHover = calPiv.solvePenLengthFromPivot(pivHover.s1, pivHover.s2, TRUE_L_MM);
+  const pivHoverLenErr = Math.abs(psHover.Lu * TRUE_BASELINE_MM - TRUE_L_MM) / TRUE_L_MM;
+  // Genuine bad pivot (nib continuously sliding 35 mm across desk) must still be rejected
+  const badSlidePivot = captureDualStreams(2.4, (t) => {
+    const p = pivotPoseD(t);
+    const slide = 35 * (t / 2.4 - 0.5);
+    return { T: [p.T[0] + slide, p.T[1], p.T[2]], dDown: p.dDown };
+  });
+  let badPivotRejected = false;
+  try {
+    calPiv.solvePenLengthFromPivot(badSlidePivot.s1, badSlidePivot.s2, TRUE_L_MM);
+  } catch {
+    badPivotRejected = true;
+  }
+  const gate20Pass = pivHoverLenErr < 0.03 && psHover.pivotRmsMm < 2.2 && badPivotRejected;
+
+  // ── Gate 21: +38 ms Continuity Camera clock-jump 1D recovery (and cap-slide rejection) ──
+  const JUMP_MS = 38.0;
+  const jumpStreams = captureDualStreams(3.0, writeTruthD);
+  const s2Jumped = jumpStreams.s2.map((s) => ({ ...s, t: s.t + JUMP_MS }));
+  const recJump = recoverClockDrift1D(exactCalib, jumpStreams.s1, s2Jumped, null, 0);
+  // Pure 7 px cap slide with zero clock jump must NOT be misclassified as clock drift
+  const s2Slid = jumpStreams.s2.map((s) => ({ ...s, x: s.x + 7.0 * s.ux, y: s.y + 7.0 * s.uy }));
+  const recSlide = recoverClockDrift1D(exactCalib, jumpStreams.s1, s2Slid, null, 0);
+  const reconSnap = new StereoReconstructor(exactCalib);
+  reconSnap.setClockDriftMs(recJump.dt0DriftMs);
+  const snapSer = reconSnap.reconstructSeries(jumpStreams.s1, s2Jumped);
+  let snapSq = 0, snapCnt = 0;
+  for (let i = 4; i < snapSer.length - 4; i++) {
+    const o = snapSer[i];
+    const tr = writeTruthD((o.t - (TRUE_DT0_MS + recJump.dt0DriftMs)) / 1000);
+    snapSq += (o.xMm - tr.N[0]) ** 2 + (o.yMm - tr.N[1]) ** 2;
+    snapCnt++;
+  }
+  const snapXyRms = Math.sqrt(snapSq / Math.max(1, snapCnt));
+  const gate21Pass =
+    recJump.ok &&
+    Math.abs(recJump.dt0DriftMs - JUMP_MS) < 1.2 &&
+    recJump.medianMissMm < 0.7 &&
+    recJump.baselineMissMm > 1.5 &&
+    !recSlide.ok &&
+    snapXyRms < 0.90;
+
   const extraChecks = [
     {
       name: 'radial distortion round-trip <1e-10',
@@ -1191,10 +1296,25 @@ function runOpticsDriftBumpSuite(quiet = false) {
       val: `sigmaZ=${plane30.sigmaZMm.toFixed(2)}mm zThresh=${plane30.zThreshMm.toFixed(2)}mm Z=${zRms30.toFixed(3)}mm F1=${(f1_30 * 100).toFixed(1)}%`,
       pass: gate18Pass,
     },
+    {
+      name: '0.7° page tilt +-1.95mm bz track',
+      val: `+1.95:(XY=${tiltPlus.xyRms.toFixed(2)} Z=${tiltPlus.zRms.toFixed(2)} F1=${(tiltPlus.f1 * 100).toFixed(1)}% bz=${tiltPlus.liveLastBz.toFixed(2)}) -1.95:(XY=${tiltMinus.xyRms.toFixed(2)} Z=${tiltMinus.zRms.toFixed(2)} F1=${(tiltMinus.f1 * 100).toFixed(1)}% bz=${tiltMinus.liveLastBz.toFixed(2)})`,
+      pass: gate19Pass,
+    },
+    {
+      name: 'Step-2 pivot 15% hover IRLS trim',
+      val: `lenErr=${(pivHoverLenErr * 100).toFixed(2)}% rms=${psHover.pivotRmsMm.toFixed(2)}mm badRej=${badPivotRejected}`,
+      pass: gate20Pass,
+    },
+    {
+      name: '+38ms clock-jump 1D recovery',
+      val: `ok=${recJump.ok} dt=${recJump.dt0DriftMs.toFixed(2)}ms miss=${recJump.baselineMissMm.toFixed(2)}->${recJump.medianMissMm.toFixed(2)}mm slideRej=${!recSlide.ok} XY=${snapXyRms.toFixed(2)}mm`,
+      pass: gate21Pass,
+    },
   ];
 
   if (!quiet) {
-    console.log('\n=== Optics, Distortion, Clock-Drift & Bump-Recovery Gates (12–18) ===');
+    console.log('\n=== Optics, Distortion, Clock-Drift & Bump-Recovery Gates (12–21) ===');
     for (const c of extraChecks) {
       console.log(`  [${c.pass ? 'PASS' : 'FAIL'}] ${c.name.padEnd(36)} -> ${c.val}`);
     }
@@ -1223,5 +1343,5 @@ if (multiSeedMode) {
   if (passedSeeds < SEEDS_TO_RUN.length || !extraRes.allPass) process.exit(1);
 } else {
   if (passedSeeds === 0 || !extraRes.allPass) process.exit(1);
-  console.log('ALL 18 STEREO 3D GATES PASSED!');
+  console.log('ALL 21 STEREO 3D GATES PASSED!');
 }

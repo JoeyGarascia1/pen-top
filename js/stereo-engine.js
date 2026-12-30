@@ -1292,50 +1292,100 @@ export class StereoCalibrator {
     }
     if (Ts.length < 15) throw new Error('Not enough tracked pivot frames — keep pen cap visible in both cameras.');
 
-    const meanT = [0, 0, 0], meanD = [0, 0, 0];
-    for (let i = 0; i < Ts.length; i++) {
-      for (let k = 0; k < 3; k++) { meanT[k] += Ts[i][k]; meanD[k] += Ds[i][k]; }
+    // Trim leading/trailing 10% hover/landing tails when enough pivot frames exist
+    let tUse = Ts;
+    let dUse = Ds;
+    if (Ts.length >= 25) {
+      const cut = Math.floor(Ts.length * 0.10);
+      tUse = Ts.slice(cut, Ts.length - cut);
+      dUse = Ds.slice(cut, Ds.length - cut);
     }
-    for (let k = 0; k < 3; k++) { meanT[k] /= Ts.length; meanD[k] /= Ds.length; }
+    const nUse = tUse.length;
 
-    // Measure angular swing std (reject if user barely tilted the pen!)
-    const meanDHat = normalize3(meanD);
+    // Measure angular swing std on trimmed pivot core (reject if user barely tilted the pen!)
+    const meanDRaw = [0, 0, 0];
+    for (let i = 0; i < nUse; i++) {
+      meanDRaw[0] += dUse[i][0]; meanDRaw[1] += dUse[i][1]; meanDRaw[2] += dUse[i][2];
+    }
+    const meanDHat = normalize3(meanDRaw);
     let angSq = 0;
-    for (const d of Ds) {
+    for (const d of dUse) {
       const ang = Math.acos(Math.max(-1, Math.min(1, dot3(d, meanDHat)))) / DEG;
       angSq += ang * ang;
     }
-    const swingStdDeg = Math.sqrt(angSq / Ds.length);
+    const swingStdDeg = Math.sqrt(angSq / nUse);
     if (swingStdDeg < 3.0) {
       throw new Error(`Swirl angle too small (${swingStdDeg.toFixed(1)}°) — pivot the pen top in a wider ~15–20° circle.`);
     }
 
-    let num = 0, den = 0;
-    for (let i = 0; i < Ts.length; i++) {
-      const dT = sub3(Ts[i], meanT);
-      const dD = sub3(Ds[i], meanD);
-      num += dot3(dT, dD);
-      den += dot3(dD, dD);
-    }
-    const Lu = -num / Math.max(1e-12, den);
-    if (!(Lu > 1e-4)) {
-      throw new Error('Could not solve positive pen length — keep the nib planted on one spot while swirling the top.');
+    // 3-pass Huber IRLS (delta = 2.5 mm) so residual hover/slip frames cannot bias pen length Lu
+    const weights = new Float64Array(nUse).fill(1.0);
+    const huberDeltaMm = 2.5;
+    let Lu = 0;
+    let scaleMm = 0;
+    const resMm = new Float64Array(nUse);
+
+    for (let pass = 0; pass < 3; pass++) {
+      let sumW = 0;
+      const meanT = [0, 0, 0], meanD = [0, 0, 0];
+      for (let i = 0; i < nUse; i++) {
+        const w = weights[i];
+        sumW += w;
+        for (let k = 0; k < 3; k++) { meanT[k] += w * tUse[i][k]; meanD[k] += w * dUse[i][k]; }
+      }
+      if (!(sumW > 1e-9)) {
+        throw new Error('Could not solve positive pen length — keep the nib planted on one spot while swirling the top.');
+      }
+      for (let k = 0; k < 3; k++) { meanT[k] /= sumW; meanD[k] /= sumW; }
+
+      let num = 0, den = 0;
+      for (let i = 0; i < nUse; i++) {
+        const w = weights[i];
+        const dT = sub3(tUse[i], meanT);
+        const dD = sub3(dUse[i], meanD);
+        num += w * dot3(dT, dD);
+        den += w * dot3(dD, dD);
+      }
+      Lu = -num / Math.max(1e-12, den);
+      if (!(Lu > 1e-4)) {
+        throw new Error('Could not solve positive pen length — keep the nib planted on one spot while swirling the top.');
+      }
+
+      scaleMm = penLengthMm / Lu;
+      const meanN = [0, 0, 0];
+      const nibs = new Array(nUse);
+      for (let i = 0; i < nUse; i++) {
+        const n = add3(tUse[i], scale3(dUse[i], Lu));
+        nibs[i] = n;
+        const w = weights[i];
+        meanN[0] += w * n[0]; meanN[1] += w * n[1]; meanN[2] += w * n[2];
+      }
+      meanN[0] /= sumW; meanN[1] /= sumW; meanN[2] /= sumW;
+
+      for (let i = 0; i < nUse; i++) {
+        const r = dist3(nibs[i], meanN) * scaleMm;
+        resMm[i] = r;
+        weights[i] = r <= huberDeltaMm ? 1.0 : huberDeltaMm / r;
+      }
     }
 
-    const scaleMm = penLengthMm / Lu;
-    const nibs = Ts.map((T, i) => add3(T, scale3(Ds[i], Lu)));
-    const meanN = [0, 0, 0];
-    for (const n of nibs) { meanN[0] += n[0]; meanN[1] += n[1]; meanN[2] += n[2]; }
-    meanN[0] /= nibs.length; meanN[1] /= nibs.length; meanN[2] /= nibs.length;
-
-    let resSq = 0;
-    for (const n of nibs) {
-      const d = dist3(n, meanN) * scaleMm;
-      resSq += d * d;
+    // Score RMS on the inlier core (requiring >= 80% of trimmed frames to stay within 6.5 mm of the planted dot)
+    let inlierSq = 0;
+    let inlierCnt = 0;
+    let allSq = 0;
+    for (let i = 0; i < nUse; i++) {
+      const r = resMm[i];
+      allSq += r * r;
+      if (r <= 6.5) {
+        inlierSq += r * r;
+        inlierCnt++;
+      }
     }
-    const pivotRmsMm = Math.sqrt(resSq / nibs.length);
-    if (pivotRmsMm > 6.5) {
-      throw new Error(`Pivot nib residual too large (${pivotRmsMm.toFixed(1)} mm) — hold the nib firmly on one dot.`);
+    const inlierFrac = inlierCnt / nUse;
+    const pivotRmsMm = inlierCnt > 0 ? Math.sqrt(inlierSq / inlierCnt) : Math.sqrt(allSq / nUse);
+    if (inlierFrac < 0.80 || pivotRmsMm > 6.5) {
+      const reportRms = inlierFrac < 0.80 ? Math.sqrt(allSq / nUse) : pivotRmsMm;
+      throw new Error(`Pivot nib residual too large (${reportRms.toFixed(1)} mm) — hold the nib firmly on one dot.`);
     }
 
     this.penLengthMm = penLengthMm;
@@ -1784,7 +1834,7 @@ export class StereoCalibrator {
 const STATE_DIM = 11;
 const EKF_MAX_M = 9;
 const QUAD_IDX = new Int32Array([0, 1, 2, 6, 7]);
-const INIT_P_DIAG = new Float64Array([4.0, 4.0, 4.0, 25000.0, 25000.0, 4000.0, 0.02, 0.02, 25.0, 25.0, 0.005]);
+const INIT_P_DIAG = new Float64Array([4.0, 4.0, 4.0, 25000.0, 25000.0, 4000.0, 0.02, 0.02, 25.0, 25.0, 0.15]);
 
 /** Stereographic barrel map around straight-down [0, 0, -1] in paper frame (zero gimbal lock). */
 function dFromStereo(tx, ty) {
@@ -1935,7 +1985,7 @@ function buildTransitionFQInto(dt, F, Q) {
   };
   addCross(0, 3, 6, 8, qNT);
   addCross(1, 4, 7, 9, qNT);
-  Q[10 * STATE_DIM + 10] = 0.0005 * dt; // slow online paper Z-drift random walk
+  Q[10 * STATE_DIM + 10] = 0.015 * dt; // online paper Z-drift random walk (tracks ~0.7 deg plane tilt down page)
 }
 
 function setInitialP(P) {
@@ -2057,6 +2107,30 @@ export class StereoReconstructor {
     return this.dt0DriftMs;
   }
 
+  /**
+   * Snap online clock drift (e.g. after 1D Continuity Camera transport-jump recovery)
+   * while keeping ring buffers and writer grip-lean priors intact.
+   */
+  setClockDriftMs(driftMs) {
+    if (!Number.isFinite(driftMs)) return;
+    this.dt0DriftMs = Math.max(-90, Math.min(90, driftMs));
+    this.badMissStreak = 0;
+    this.bumpWarning = false;
+    this.bumpAlert = false;
+    this.lastMissMm = 0;
+    if (this._drift) {
+      this._resetDriftBatch(null);
+      this._drift.lastObs1 = null;
+    }
+    if (this._live) {
+      this._live.initialized = false;
+      this._live.lastT = null;
+      this._live.lastSample = null;
+      this._live.reacquireGrace = 0;
+      setInitialP(this._live.P);
+    }
+  }
+
   reset() {
     this.resetState();
   }
@@ -2074,7 +2148,7 @@ export class StereoReconstructor {
   }
 
   /**
-   * Slow online clock-drift estimator (bounded to [-25, +25] ms, <= +-0.15 ms per 2.0 s batch).
+   * Slow online clock-drift estimator (bounded to [-90, +90] ms, <= +-0.15 ms per 2.0 s batch).
    * Uses signed undistorted Cam 1 epipolar residual `e = a*x1u + b*y1u + c` and undistorted pixel
    * velocity `(vx1, vy1)` with derivative `de/d(dt_ms) = -(a*vx1 + b*vy1)/1000`.
    * Requires both positive and negative velocity projections (>= 5 each) in the same 2 s batch
@@ -2141,7 +2215,7 @@ export class StereoReconstructor {
         const varG = Math.max(0, d.sumG2 - n * meanG * meanG);
         const delta = Math.max(-0.15, Math.min(0.15, -covGE / (varG + 1e-4)));
         if (Number.isFinite(delta)) {
-          this.dt0DriftMs = Math.max(-25, Math.min(25, this.dt0DriftMs + delta));
+          this.dt0DriftMs = Math.max(-90, Math.min(90, this.dt0DriftMs + delta));
         }
       }
     };
@@ -2182,6 +2256,9 @@ export class StereoReconstructor {
       meanTy: 0,
       hasMeanTilt: false,
       reacquireGrace: 0,
+      seedBz: 0,
+      highDzStreak: 0,
+      highDzMin: Infinity,
     };
   }
 
@@ -2348,7 +2425,9 @@ export class StereoReconstructor {
       const { ex, ey, np } = this.calib;
       const dPage0 = normalize3([dot3(rawBar.d, ex), dot3(rawBar.d, ey), dot3(rawBar.d, np)]);
       const [tx0, ty0] = stereoFromD(dPage0);
-      const prevBz = state.initialized && Number.isFinite(state.x[10]) ? state.x[10] : 0;
+      const prevBz = state.initialized && Number.isFinite(state.x[10])
+        ? state.x[10]
+        : (Number.isFinite(state.seedBz) ? state.seedBz : 0);
 
       xPred.fill(0);
       xPred[0] = p0Page.xMm;
@@ -2554,8 +2633,9 @@ export class StereoReconstructor {
         rVec[row] = xCur[10] - xCur[2];
         Rdiag[row] = 0.8 * 0.8;
         row++;
-      } else if (!isOneCam && xCur[2] < xCur[10]) {
-        // Physical solid-desk non-penetration: soft one-sided surface contact only when nib goes below paper (never affects pen lifts!)
+      } else if (!isOneCam && xCur[2] < xCur[10] && (isStereoReacquire || xCur[10] - xCur[2] < 1.0)) {
+        // Physical solid-desk non-penetration for sub-mm stereo noise & occlusion re-acquisition
+        // (never pulls bz down via H[10], and steps aside when paper tilts > 1 mm below bz so XY never shears!)
         H[row * STATE_DIM + 2] = 1.0;
         rVec[row] = xCur[10] - xCur[2];
         Rdiag[row] = 0.25 * 0.25;
@@ -2685,16 +2765,45 @@ export class StereoReconstructor {
     const fallback = activeCamsUsed < 2;
     const zValid = !fallback;
 
-    // Online paper Z-drift `bz` update (conservative around desk contact so solid-desk clipping never biases bz upward)
+    // Online paper Z-drift `bz` update:
+    //  - Inside symmetric contact band |dz| < 0.85 mm: symmetric sigma avoids one-sided noise bias.
+    //  - Strongly below desk (-3.5 < dz <= -0.85 mm): nib cannot penetrate desk, pull bz down promptly.
+    //  - Sustained elevated floor (dz >= 0.85 mm for 24 consecutive moving low-|vz| frames): snap bz up.
     if (zValid && missMm <= 2.5 && !watchdog.bumpWarning) {
       const dz = xCur[2] - xCur[10];
-      if (Math.abs(dz) < 0.45 && Math.abs(xCur[5]) < 12.0) {
-        const sigBz = dz < -0.10 ? 2.2 : 4.0;
+      const latSpeed = Math.hypot(xCur[3], xCur[4]);
+      const bandMm = 0.85;
+      if (Math.abs(xCur[5]) < 12.0 && latSpeed > 8.0 && Math.abs(dz) < bandMm) {
+        const sigBz = 2.2;
         const rBz = sigBz * sigBz;
         const pBz = PUpd[10 * STATE_DIM + 10];
         const kBz = pBz / (pBz + rBz);
         xCur[10] = Math.max(-6.0, Math.min(6.0, xCur[10] + kBz * dz));
         PUpd[10 * STATE_DIM + 10] = Math.max(1e-6, (1 - kBz) * pBz);
+        state.highDzStreak = 0;
+        state.highDzMin = Infinity;
+      } else if (Math.abs(xCur[5]) < 12.0 && latSpeed > 8.0 && dz <= -bandMm && dz > -5.0) {
+        const sigLow = 1.1;
+        const rLow = sigLow * sigLow;
+        const pBz = Math.max(PUpd[10 * STATE_DIM + 10], 0.35);
+        const kBz = pBz / (pBz + rLow);
+        xCur[10] = Math.max(-6.0, Math.min(6.0, xCur[10] + kBz * dz));
+        PUpd[10 * STATE_DIM + 10] = Math.max(1e-6, (1 - kBz) * pBz);
+        state.highDzStreak = 0;
+        state.highDzMin = Infinity;
+      } else if (Math.abs(xCur[5]) < 12.0 && latSpeed > 8.0 && dz >= bandMm && dz < 5.0) {
+        state.highDzStreak++;
+        if (dz < state.highDzMin) state.highDzMin = dz;
+        if (state.highDzStreak >= 24) {
+          const floorDz = state.highDzMin;
+          xCur[10] = Math.max(-6.0, Math.min(6.0, xCur[10] + 0.85 * floorDz));
+          PUpd[10 * STATE_DIM + 10] = Math.min(PUpd[10 * STATE_DIM + 10], 0.15);
+          state.highDzStreak = 0;
+          state.highDzMin = Infinity;
+        }
+      } else if (dz < bandMm) {
+        state.highDzStreak = 0;
+        state.highDzMin = Infinity;
       }
       // Track writer's natural stereo-verified barrel lean for 1-cam occlusion branch disambiguation
       const aTilt = state.hasMeanTilt ? 0.08 : 1.0;
@@ -2871,6 +2980,52 @@ export class StereoReconstructor {
     const localState = this._createFilterState();
     const localWatchdog = { badMissStreak: 0, bumpWarning: false, lastMissMm: 0 };
     const steps = [];
+
+    // Pre-seed paper Z-offset `bz0` from the lower contact floor of stereo-valid low-|vz| frames
+    // so even a +-2 mm full-page plane tilt starts centered on paper before the first IEKF step.
+    {
+      const { R, t, Lu, scaleMm } = this.geo;
+      const du2Px = this.calib.du2Px ?? 0;
+      const rawPts = [];
+      for (let k = 0; k < timeline.length; k++) {
+        const { tTarget, s2Raw } = timeline[k];
+        if (!s2Raw || !s2Raw.valid) continue;
+        const s1 = resampleStreamAt(stream1, tTarget - dt0Ms, 120, rs1);
+        const s2 = resampleStreamAt(stream2, tTarget, 120, rs2);
+        if (!s1 || !s1.valid || !s2 || !s2.valid) continue;
+        const tri = triangulateCapRays(cam1, cam2, R, t, s1.x, s1.y, s2.x, s2.y, du2Px, s2.ux, s2.uy);
+        if (!tri.valid || tri.dMiss * scaleMm > 2.5) continue;
+        const bar = intersectBarrelPlanes(cam1, cam2, R, s1.x, s1.y, s1.ux, s1.uy, s2.x, s2.y, s2.ux, s2.uy, du2Px);
+        if (!bar) continue;
+        const nib = add3(tri.T, scale3(bar.d, Lu));
+        const pPage = this._projectNibToPage(nib);
+        if (Number.isFinite(pPage.zMm)) rawPts.push({ t: tTarget, z: pPage.zMm });
+      }
+      if (rawPts.length >= 12) {
+        const lowVz = [];
+        for (let i = 0; i < rawPts.length; i++) {
+          let vz = 0;
+          if (i > 0 && i < rawPts.length - 1) {
+            const dt = (rawPts[i + 1].t - rawPts[i - 1].t) / 1000;
+            if (dt > 0.002) vz = Math.abs((rawPts[i + 1].z - rawPts[i - 1].z) / dt);
+          } else if (i > 0) {
+            const dt = (rawPts[i].t - rawPts[i - 1].t) / 1000;
+            if (dt > 0.002) vz = Math.abs((rawPts[i].z - rawPts[i - 1].z) / dt);
+          }
+          if (vz < 18.0) lowVz.push(rawPts[i].z);
+        }
+        const zPool = lowVz.length >= 12 ? lowVz : rawPts.map((p) => p.z);
+        zPool.sort((a, b) => a - b);
+        const idx25 = Math.max(0, Math.min(zPool.length - 1, Math.floor((zPool.length - 1) * 0.25)));
+        const bz0 = Math.max(-5.0, Math.min(5.0, zPool[idx25]));
+        // Only shift bz0 away from 0 when a genuine plane offset (> 0.55 mm) exists,
+        // avoiding lower-tail bias on already-centered calibrated desks.
+        if (Math.abs(bz0) >= 0.55) {
+          localState.seedBz = bz0;
+          localState.x[10] = bz0;
+        }
+      }
+    }
 
     for (let k = 0; k < timeline.length; k++) {
       const { tTarget, s2Raw, srcIdx } = timeline[k];
@@ -3816,4 +3971,103 @@ export function applyCameraBumpRotation(calib, camIndex, dR) {
     { camIndex, dR: dR.map((row) => [...row]) },
   ];
   return next;
+}
+
+/**
+ * 1D cross-camera clock-jump recovery (`[-90, +90] ms`, 2 ms coarse + 0.25 ms fine sweep).
+ * Called when epipolar `d_miss` spikes while BOTH camera backgrounds remain static (< 0.5 px),
+ * separating Continuity Camera / macOS transport latency jumps from genuine pen-cap slides.
+ */
+export function recoverClockDrift1D(calib, stream1, stream2, currentMissMm = null, currentDriftMs = 0) {
+  if (!calib || !calib.R || !calib.t || !Array.isArray(stream1) || !Array.isArray(stream2)) {
+    return { ok: false, reason: 'invalid-args', dt0DriftMs: currentDriftMs, medianMissMm: Infinity, pairs: 0 };
+  }
+  const cam1 = normalizeCamIntrinsics(calib.cam1);
+  const cam2 = normalizeCamIntrinsics(calib.cam2);
+  const { R, t, scaleMm } = calib;
+  const du2Px = calib.du2Px ?? 0;
+  const baseDt0 = calib.dt0Ms ?? 0;
+  const tRead1Ms = clampTReadMs(calib.tRead1Ms ?? 0);
+  const tRead2Ms = clampTReadMs(calib.tRead2Ms ?? 0);
+  const rs1 = Math.abs(tRead1Ms) > 1e-6 ? { tReadMs: tRead1Ms, imgH: cam1.h } : null;
+  const normConf = (c) => (!Number.isFinite(c) ? 1.0 : c > 1.0 ? c / 100.0 : c);
+
+  // Collect moving Cam-2 observations so static pauses cannot produce degenerate zero-gradient fits
+  const moving2 = [];
+  let prevValid = null;
+  for (let i = 0; i < stream2.length; i++) {
+    const s = stream2[i];
+    if (!s || !s.valid || !Number.isFinite(s.t) || !Number.isFinite(s.x) || !Number.isFinite(s.y)) continue;
+    if (normConf(s.confidence) < 0.5) continue;
+    let spd = Number.isFinite(s.vx) && Number.isFinite(s.vy) ? Math.hypot(s.vx, s.vy) : NaN;
+    if (!Number.isFinite(spd) && prevValid) {
+      const dtS = (s.t - prevValid.t) / 1000;
+      if (dtS >= 0.004 && dtS <= 0.15) spd = Math.hypot(s.x - prevValid.x, s.y - prevValid.y) / dtS;
+    }
+    prevValid = s;
+    if (Number.isFinite(spd) && spd >= 45.0) {
+      const t2 = rowCapTimestamp(s.t, s.y, cam2.h, tRead2Ms);
+      moving2.push({ s, t2 });
+    }
+  }
+  if (moving2.length < 10) {
+    return { ok: false, reason: 'insufficient-motion', dt0DriftMs: currentDriftMs, medianMissMm: Infinity, pairs: moving2.length };
+  }
+
+  const evalDrift = (driftMs) => {
+    const dtTotal = baseDt0 + driftMs;
+    const misses = [];
+    for (let i = 0; i < moving2.length; i++) {
+      const { s, t2 } = moving2[i];
+      const s1 = resampleStreamAt(stream1, t2 - dtTotal, 150, rs1);
+      if (!s1 || !s1.valid || normConf(s1.confidence) < 0.5) continue;
+      const tri = triangulateCapRays(cam1, cam2, R, t, s1.x, s1.y, s.x, s.y, du2Px, s.ux, s.uy);
+      if (!tri.valid) continue;
+      const mm = tri.dMiss * scaleMm;
+      if (Number.isFinite(mm)) misses.push(mm);
+    }
+    if (misses.length < 10) return { count: misses.length, medianMissMm: Infinity };
+    return { count: misses.length, medianMissMm: medianSorted(misses) };
+  };
+
+  const baseEval = evalDrift(currentDriftMs);
+  const refMiss = Number.isFinite(currentMissMm) && currentMissMm > 0
+    ? Math.min(currentMissMm, Number.isFinite(baseEval.medianMissMm) ? baseEval.medianMissMm : currentMissMm)
+    : baseEval.medianMissMm;
+
+  let bestCoarseDrift = currentDriftMs;
+  let bestCoarseMiss = Infinity;
+  for (let d = -90; d <= 90; d += 2) {
+    const r = evalDrift(d);
+    if (r.medianMissMm < bestCoarseMiss) {
+      bestCoarseMiss = r.medianMissMm;
+      bestCoarseDrift = d;
+    }
+  }
+
+  let bestDrift = bestCoarseDrift;
+  let bestEval = { count: 0, medianMissMm: Infinity };
+  const lo = Math.max(-90, bestCoarseDrift - 2.5);
+  const hi = Math.min(90, bestCoarseDrift + 2.5);
+  for (let d = lo; d <= hi + 1e-9; d += 0.25) {
+    const r = evalDrift(d);
+    if (r.medianMissMm < bestEval.medianMissMm) {
+      bestEval = r;
+      bestDrift = d;
+    }
+  }
+
+  const ok =
+    bestEval.count >= 10 &&
+    bestEval.medianMissMm < 1.0 &&
+    Number.isFinite(refMiss) &&
+    bestEval.medianMissMm < 0.55 * refMiss;
+
+  return {
+    ok,
+    dt0DriftMs: bestDrift,
+    medianMissMm: bestEval.medianMissMm,
+    baselineMissMm: refMiss,
+    pairs: bestEval.count,
+  };
 }

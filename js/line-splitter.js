@@ -50,6 +50,20 @@ export function splitWrittenLines(
   const globalSpan = gHi - gLo;
   const minLineSweep = Math.max(minSweep, 0.25 * globalSpan);
 
+  const minSegSpan = 0.35 * minLineSweep;
+  const hasGenuineWriting = (segStart, segEnd) => {
+    if (segEnd - segStart < minSamples) return false;
+    let sLo = Infinity, sHi = -Infinity, downFrames = 0;
+    for (let k = segStart; k < segEnd; k++) {
+      const v = xs[k];
+      if (v < sLo) sLo = v;
+      if (v > sHi) sHi = v;
+      const samp = samples[k];
+      if (samp && !samp.gap && samp.rawPenDown !== false) downFrames++;
+    }
+    return sHi - sLo >= minSegSpan && downFrames >= 8;
+  };
+
   const out = [];
   let start = 0, lo = xs[0], hi = xs[0], i = 1;
   while (i < n) {
@@ -88,17 +102,28 @@ export function splitWrittenLines(
           if ((xs[sweepEnd - 1] - xs[sweepEnd]) / dt >= fastThr) break;
           sweepEnd--;
         }
-        out.push([start, Math.max(start + minSamples, sweepStart)]);
-        start = Math.min(n, sweepEnd + 1);
-        if (start >= n) break;
-        lo = hi = xs[start];
-        const nextI = Math.max(end, start + 1);
-        for (let k = start + 1; k < nextI && k < n; k++) {
-          if (xs[k] < lo) lo = xs[k];
-          if (xs[k] > hi) hi = xs[k];
+        const segEnd = Math.max(start + minSamples, sweepStart);
+        const nextStart = Math.min(n, sweepEnd + 1);
+        const prevHasWriting = hasGenuineWriting(start, segEnd);
+        const tailHasWriting = hasGenuineWriting(nextStart, n);
+        if (prevHasWriting && tailHasWriting) {
+          out.push([start, segEnd]);
+          start = nextStart;
+          if (start >= n) break;
+          lo = hi = xs[start];
+          const nextI = Math.max(end, start + 1);
+          for (let k = start + 1; k < nextI && k < n; k++) {
+            if (xs[k] < lo) lo = xs[k];
+            if (xs[k] > hi) hi = xs[k];
+          }
+          i = nextI;
+          continue;
+        } else if (prevHasWriting && !tailHasWriting) {
+          // Trailing return sweep back to left margin followed only by hover — trim sweep without emitting phantom line 2
+          out.push([start, segEnd]);
+          start = n;
+          break;
         }
-        i = nextI;
-        continue;
       }
       for (let k = i; k < j; k++) {
         if (xs[k] < lo) lo = xs[k];
@@ -109,8 +134,8 @@ export function splitWrittenLines(
       i++;
     }
   }
-  if (n - start >= minSamples || out.length === 0) {
-    if (start < n) out.push([start, n]);
+  if ((start < n && hasGenuineWriting(start, n)) || (out.length === 0 && start < n)) {
+    out.push([start, n]);
   }
   return out;
 }

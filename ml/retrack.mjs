@@ -460,7 +460,7 @@ async function redo(file, opt) {
       }
     }
   }
-  if (opt.tracks && solvedFromSteps && Number.isFinite(S.stereoCalib?.dt0DriftMs) && S.stereoCalib.dt0DriftMs !== 0) {
+  if (solvedFromSteps && Number.isFinite(S.stereoCalib?.dt0DriftMs) && S.stereoCalib.dt0DriftMs !== 0) {
     model = {
       ...model,
       dt0Ms: model.dt0Ms + S.stereoCalib.dt0DriftMs,
@@ -521,8 +521,17 @@ async function redo(file, opt) {
   for (const a of A) { while (j < B.length - 1 && Math.abs(B[j + 1].t - a.t) <= Math.abs(B[j].t - a.t)) j++; if (B[j] && Math.abs(B[j].t - a.t) < 6) d.push([B[j].xMm - a.xMm, B[j].yMm - a.yMm]); }
   const mx = med(d.map((v) => v[0])), my = med(d.map((v) => v[1])), off = d.map((v) => Math.hypot(v[0] - mx, v[1] - my));
   const out = { ...S, lines, stereoRawLines: kept.map((l) => ({ cam1: pack(l._stereoSegments.flatMap((s) => s.cam1)), cam2: pack(l._stereoSegments.flatMap((s) => s.cam2)) })), stereoCalib: model, captureMeta: { ...meta, takes: newTakes, ...(rec ? { calibration: rec } : {}) }, retracked: { at: new Date().toISOString(), from: opt.tracks ? 'saved tracks' : 'films', original: baseName } };
-  // rawLines are the one-camera view of the same line: rebuild them from camera 1
-  if (S.rawLines?.length) out.rawLines = lines.map((l) => l.map((p) => ({ tx: num(p.x, 7), ty: num(p.y, 7), ux: 0, uy: 1, av: false, t: p.t, gap: p.gap })));
+  // rawLines are the one-camera view of the same line: rebuild them from Cam 1's actual normalized track
+  if (S.rawLines?.length) {
+    const w1 = Math.max(1, Number(model.cam1?.w || S.procW || 1280));
+    out.rawLines = kept.map((l) =>
+      l._stereoSegments.flatMap((seg) => seg.cam1).map((s) => (
+        s.valid
+          ? { tx: num(s.x / w1, 6), ty: num(s.y / w1, 6), ux: num(s.ux, 5), uy: num(s.uy, 5), av: true, t: num(s.t, 2), gap: false }
+          : { tx: 0, ty: 0, ux: 0, uy: 1, av: false, t: num(s.t, 2), gap: true }
+      ))
+    );
+  }
   fs.writeFileSync(path.join(opt.out, baseName), JSON.stringify(out));
   const medMissB = med(B.map((p) => p.missMm).filter(Number.isFinite));
   const medMissA = med(A.map((p) => p.missMm).filter(Number.isFinite));

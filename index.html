@@ -33,6 +33,10 @@
       </nav>
 
       <div class="topbar-right">
+        <button id="btnToggleFilmingHud" class="btn btn-secondary btn-sm" type="button" aria-controls="filmingHud" aria-expanded="false" title="Show or hide the non-modal Filming Deck HUD strip">
+          <span>Filming Deck</span>
+        </button>
+
         <button id="btnThemeToggle" class="btn btn-icon" type="button" aria-label="Toggle dark mode" title="Toggle light or dark theme">
           <svg id="iconSun" class="theme-icon hidden" width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
             <circle cx="8" cy="8" r="3.2" stroke="currentColor" stroke-width="1.4"/>
@@ -342,6 +346,37 @@ NEVER THE PAPER</textarea>
           <div id="transcriptSecondary" class="transcript-secondary hidden"></div>
         </section>
 
+        <!-- NON-MODAL FILMING DECK HUD STRIP (stays clear of camera feeds & Record button!) -->
+        <section id="filmingHud" class="card filming-hud hidden" aria-label="Filming Deck HUD">
+          <div class="filming-hud-top">
+            <div class="filming-hud-meta">
+              <span class="filming-hud-tag">FILMING DECK</span>
+              <select id="selHudFtSet" class="select select-xs" aria-label="Filming prompt set">
+                <option value="sentences">Sentences (50)</option>
+                <option value="letters">Letters (25)</option>
+              </select>
+              <span id="hudFtIndex" class="status-mono">Prompt 1 / 50 · Train</span>
+              <span id="hudFtSaved" class="meta-caption">0 saved</span>
+            </div>
+            <div class="filming-hud-live">
+              <span id="hudInkStatus" class="hud-ink-pill" title="Live nib contact & height above paper">
+                <span id="hudInkDot" class="hud-ink-dot" aria-hidden="true"></span>
+                <span id="hudInkText">STANDBY</span>
+              </span>
+              <span id="hudRecTimer" class="status-mono hud-timer">0.0s</span>
+              <button id="btnCloseFilmingHud" class="btn btn-ghost btn-sm hud-close-btn" type="button" aria-label="Hide Filming Deck HUD" title="Hide Filming Deck HUD">×</button>
+            </div>
+          </div>
+          <div class="filming-hud-controls">
+            <input id="inpHudFtPrompt" class="input mono filming-hud-input" type="text" value="we should meet at the coffee shop" aria-label="Active filming prompt" />
+            <div class="filming-hud-actions">
+              <button id="btnHudFtPrev" class="btn btn-ghost btn-sm" type="button">Prev</button>
+              <button id="btnHudFtNext" class="btn btn-ghost btn-sm" type="button">Next</button>
+              <button id="btnHudFtSave" class="btn btn-primary btn-sm" type="button" title="Save recorded sample and advance to next prompt">Save &amp; Next</button>
+            </div>
+          </div>
+        </section>
+
         <!-- PASSAGE SHEET CARD -->
         <section class="card sheet-card" aria-labelledby="headingSheet">
           <div class="card-head card-head-wrap">
@@ -580,7 +615,7 @@ NEVER THE PAPER</textarea>
             Reads your full multi-line passage through your signed-in local <code>agy</code> CLI without needing a separate API key.
           </p>
           <label class="toggle-control">
-            <input id="chkUseNeon" type="checkbox" checked />
+            <input id="chkUseNeon" type="checkbox" />
             <span class="toggle-track" aria-hidden="true"></span>
             <span>Use Gemini 4 Neon when reading</span>
           </label>
@@ -598,7 +633,7 @@ NEVER THE PAPER</textarea>
         <div class="drawer-group">
           <h3>Local Neural CTC (ONNX)</h3>
           <p class="drawer-desc">
-            Runs custom continuous-ink neural networks locally in a Web Worker with a scrubbed 35.1k-word + char 5-gram entropy-gated beam search — automatically switching between 19-ch single-camera (<code>PenTop v4r</code>, 4.94M) and 18-ch dual-camera 3D (<code>PenTop v6-Stereo</code>, 6.14M SC-CTC + RoPE, retrained on realistic hand motion).
+            Runs custom continuous-ink neural networks locally in a Web Worker with a clean 30k prose lexicon + 450k word bigram + char 5-gram entropy-gated beam search — automatically switching between 19-ch single-camera (<code>PenTop v4r</code>, 4.94M) and 18-ch dual-camera 3D (<code>PenTop v6-Stereo</code>, 6.14M SC-CTC + RoPE, retrained on realistic hand motion).
           </p>
           <label class="toggle-control">
             <input id="chkUseNeuralCtc" type="checkbox" checked />

@@ -35,7 +35,7 @@ function extractStereoCore(
   for (let i = 0; i < N; i++) {
     if (zv[i] > 0.5 && z[i] < zThreshMm) downYs.push(y[i]);
   }
-  const yScale = downYs.length >= Math.max(8, Math.floor(N * 0.2)) ? downYs : y;
+  const yScale = downYs.length >= Math.max(10, Math.min(30, Math.floor(N * 0.06))) ? downYs : y;
   const yMed = pct(yScale, 0.5);
   let H = pct(yScale, 0.9) - pct(yScale, 0.1);
   if (!(H >= 1.0)) {
@@ -45,7 +45,7 @@ function extractStereoCore(
       if (x[i] > hi) hi = x[i];
     }
     const span = hi - lo;
-    H = Number.isFinite(span) ? Math.max(2.0, span * 0.15) : 2.0;
+    H = Number.isFinite(span) ? clip(span * 0.08, 2.5, 8.0) : 4.0;
   }
 
   const cum = new Float64Array(N);

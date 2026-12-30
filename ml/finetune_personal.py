@@ -437,6 +437,95 @@ def sample_session(obj, fname: str) -> str:
     return str(cal_id) if cal_id else sample_day(obj, fname)
 
 
+def _stitch_wrapped_lines(rec_lines, z_thresh: float = 1.0, is_stereo: bool = True, is_raw: bool = False, mirror_x: bool = True):
+    """Baseline-center and concatenate multiple sub-lines horizontally into one continuous line
+    when a single-line prompt was accidentally split across rows, preventing raw carriage-return
+    overlay/teleportation in CTC training."""
+    if not rec_lines:
+        return []
+    if len(rec_lines) == 1:
+        return rec_lines[0]
+
+    xk = "xMm" if is_stereo else ("tx" if is_raw else "x")
+    yk = "yMm" if is_stereo else ("ty" if is_raw else "y")
+    x_dir = -1.0 if (is_raw and mirror_x) else 1.0
+    min_h = 4.0 if is_stereo else 0.015
+
+    stitched = []
+    cur_x_edge = None
+    cur_h = min_h
+    cur_t_end = None
+
+    for ln in rec_lines:
+        valid = [
+            p for p in ln
+            if isinstance(p, dict)
+            and not p.get("gap")
+            and np.isfinite(p.get(xk, np.nan))
+            and np.isfinite(p.get(yk, np.nan))
+        ]
+        if len(valid) < 4:
+            continue
+
+        xs = np.asarray([float(p[xk]) * x_dir for p in valid], dtype=np.float64)
+        ys = np.asarray([float(p[yk]) for p in valid], dtype=np.float64)
+        if is_stereo:
+            down_ys = [
+                float(p[yk]) for p in valid
+                if p.get("zValid", True) and float(p.get("zMm", 0.0)) < z_thresh
+            ]
+            y_ref = np.asarray(down_ys if len(down_ys) >= 4 else ys, dtype=np.float64)
+        else:
+            y_ref = ys
+
+        y_med = float(np.median(y_ref))
+        h_est = max(min_h, float(np.percentile(y_ref, 90) - np.percentile(y_ref, 10)))
+        x_lo = float(xs.min())
+        x_hi = float(xs.max())
+        t_first = float(valid[0].get("t", 0.0))
+
+        if cur_x_edge is None:
+            x_shift = 0.0
+            t_shift = 0.0
+        else:
+            gap_x = 1.2 * max(cur_h, h_est)
+            x_shift = (cur_x_edge + gap_x) - x_lo
+            t_shift = (cur_t_end + 80.0) - t_first
+            # Insert clean air-lift bridge between stitched sub-lines
+            prev_p = stitched[-1]
+            bridge = dict(prev_p)
+            bridge[xk] = float(prev_p[xk]) + 0.5 * gap_x * x_dir
+            bridge[yk] = 0.0
+            if is_stereo:
+                bridge["x"] = bridge["xMm"] / 180.0
+                bridge["y"] = 0.0
+                bridge["zMm"] = max(3.5, z_thresh + 2.5)
+                bridge["zValid"] = True
+            bridge["penDown"] = False
+            bridge["gap"] = False
+            bridge["t"] = cur_t_end + 40.0
+            stitched.append(bridge)
+
+        for p in valid:
+            cp = dict(p)
+            new_x = (float(p[xk]) * x_dir + x_shift) * x_dir
+            new_y = float(p[yk]) - y_med
+            cp[xk] = new_x
+            cp[yk] = new_y
+            if is_stereo:
+                cp["x"] = new_x / 180.0
+                cp["y"] = new_y / 180.0
+            cp["t"] = float(p.get("t", t_first)) + t_shift
+            cp["gap"] = False
+            stitched.append(cp)
+
+        cur_x_edge = x_hi + x_shift
+        cur_h = h_est
+        cur_t_end = float(stitched[-1]["t"])
+
+    return stitched
+
+
 def load_personal_stereo_lines(src_dir: Path = PERSONAL_DIR, meta_out: dict | None = None):
     """Load recorded dual-camera Stereo 3D metric lines:
     (xy_mm, z_mm, z_valid, t_sec, d_page_or_None, miss_mm_or_None, z_thresh, norm_text, fkey).
@@ -460,7 +549,7 @@ def load_personal_stereo_lines(src_dir: Path = PERSONAL_DIR, meta_out: dict | No
             if len(text_lines) == len(rec_lines):
                 pairs = list(zip(text_lines, rec_lines))
             else:
-                pairs = [(" ".join(text_lines), [p for ln in rec_lines for p in ln])]
+                pairs = [(" ".join(text_lines), _stitch_wrapped_lines(rec_lines, z_thresh=z_thresh, is_stereo=True))]
             for raw_txt, pts in pairs:
                 norm = normalize_target_text(raw_txt)
                 if len(norm) < 2:
@@ -530,7 +619,7 @@ def load_personal_lines(prefer_raw_lever0: bool = False, src_dir: Path = PERSONA
             if len(text_lines) == len(src_lines):
                 pairs = list(zip(text_lines, src_lines))
             else:
-                pairs = [(" ".join(text_lines), [p for ln in src_lines for p in ln])]
+                pairs = [(" ".join(text_lines), _stitch_wrapped_lines(src_lines, is_stereo=False, is_raw=use_raw, mirror_x=mirror_x))]
             for raw_txt, pts in pairs:
                 norm = normalize_target_text(raw_txt)
                 if len(norm) < 2:
@@ -560,12 +649,12 @@ def load_personal_lines(prefer_raw_lever0: bool = False, src_dir: Path = PERSONA
     return out
 
 
-def saved_eval_texts():
+def saved_eval_texts(src_dir: Path = PERSONAL_DIR):
     """Texts of samples that the recording deck marked as its sealed test prompts."""
     out = set()
-    if not PERSONAL_DIR.exists():
+    if not src_dir.exists():
         return out
-    for f in PERSONAL_DIR.glob("*.json"):
+    for f in src_dir.glob("*.json"):
         obj = _safe_load_json(f)
         if obj is not None and obj.get("promptSplit") == "eval" and not is_letter_sheet(obj):
             out.add(normalize_target_text(str(obj.get("text", ""))))
@@ -1213,13 +1302,15 @@ def main():
     parser.add_argument("--stereo", action="store_true", help="fine-tune the Dual-Camera Stereo 3D model (12-ch or 18-ch)")
     parser.add_argument("--mono", action="store_true", help="force monocular 19-ch model fine-tuning")
     parser.add_argument("--refit-all", action="store_true", help="train on ALL non-holdout personal clips (never trains on --holdout-day / --holdout-dir)")
+    parser.add_argument("--data-dir", type=str, default="", help="folder of personal JSON samples (default: ml/data/personal/; pass e.g. ml/data/personal-retracked or session_tta output)")
     parser.add_argument("--holdout-day", type=str, default="", help="second-day test set YYYY-MM-DD (or 'latest') strictly excluded from training even under --refit-all")
     parser.add_argument("--holdout-dir", type=str, default="", help="optional directory of cross-day test samples never trained on (also auto-reads ml/data/personal_eval/ if present)")
     parser.add_argument("--force", action="store_true", help="install the model even if the acceptance gates did not pass")
     args = parser.parse_args()
 
+    data_dir = Path(args.data_dir) if args.data_dir else PERSONAL_DIR
     file_meta = {}
-    stereo_items = load_personal_stereo_lines(PERSONAL_DIR, file_meta)
+    stereo_items = load_personal_stereo_lines(data_dir, file_meta)
     default_stereo_ckpt = next(
         (p for p in [
             CKPT_DIR / "pentop_v6_stereo_best.pt",
@@ -1231,8 +1322,8 @@ def main():
     use_stereo = args.stereo or (not args.mono and len(stereo_items) >= (1 if args.score_only else 5) and default_stereo_ckpt.exists())
 
     sheets = off = 0
-    if PERSONAL_DIR.exists():
-        for _f in PERSONAL_DIR.glob("*.json"):
+    if data_dir.exists():
+        for _f in data_dir.glob("*.json"):
             _obj = _safe_load_json(_f)
             if _obj is None:
                 continue
@@ -1277,7 +1368,7 @@ def main():
         hidden = int(cfg["hidden"] if isinstance(cfg, dict) else cfg.hidden) if is_v4 else int(ckpt.get("hidden", 224))
         num_blocks = int(cfg["blocks"] if isinstance(cfg, dict) else cfg.blocks) if is_v4 else int(ckpt.get("num_blocks", 10))
         max_steps = V4_STEPS if is_v4 else 288
-        items = load_personal_lines(prefer_raw_lever0=is_v4, src_dir=PERSONAL_DIR, meta_out=file_meta)
+        items = load_personal_lines(prefer_raw_lever0=is_v4, src_dir=data_dir, meta_out=file_meta)
         text_idx, fname_idx = 4, 5
 
     # Item 4: Strict second-day / external holdout set — NEVER trained on, even with --refit-all or --folds!
@@ -1302,7 +1393,7 @@ def main():
     items = kept_items
 
     ext_dir = Path(args.holdout_dir) if args.holdout_dir else (ROOT / "data" / "personal_eval")
-    if ext_dir.exists() and ext_dir.resolve() != PERSONAL_DIR.resolve():
+    if ext_dir.exists() and ext_dir.resolve() != data_dir.resolve():
         ext_loaded = (
             load_personal_stereo_lines(ext_dir, file_meta)
             if use_stereo
@@ -1459,10 +1550,10 @@ def main():
 
     if len(items) < 5:
         if use_stereo:
-            print(f"Found only {len(items)} Stereo 3D personal samples in {PERSONAL_DIR}.")
+            print(f"Found only {len(items)} Stereo 3D personal samples in {data_dir}.")
             print("Record 20-50 dual-camera sentences in PenTop (3D Dual-Cam ON -> Personal Fine-Tuning Deck) first!")
         else:
-            print(f"Found only {len(items)} personal samples in {PERSONAL_DIR}.")
+            print(f"Found only {len(items)} personal samples in {data_dir}.")
             print("Record at least 10-50 real sentences in PenTop (Settings -> Decoding -> Personal Fine-Tuning Deck) first!")
         sys.exit(1)
 
@@ -1473,7 +1564,7 @@ def main():
         if not val_items:
             val_items = items[: max(2, len(items) // 5)]
     else:
-        sealed = SEALED_PERSONAL_EVAL_PROMPTS | saved_eval_texts()   # one prompt recorded twice stays on one side
+        sealed = SEALED_PERSONAL_EVAL_PROMPTS | saved_eval_texts(data_dir)   # one prompt recorded twice stays on one side
         sealed_hits = [it for it in items if it[text_idx] in sealed]
         non_sealed = [it for it in items if it[text_idx] not in sealed]
         if len(sealed_hits) >= 3 and len(non_sealed) >= 5:

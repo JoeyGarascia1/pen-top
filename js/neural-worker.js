@@ -393,6 +393,23 @@ class WordBigramLM {
     this.rowPtr = new Uint32Array(keepBuf, rowPtrOff, vocabSize + 1);
     this.colWid = new Uint16Array(keepBuf, colWidOff, numBigrams);
     this.biQ = new Uint8Array(keepBuf, biOff, numBigrams);
+
+    // Exact integer-histogram median of eosQ[1..V-1] so line-end OOV (-1) gets neutral EOS log-prob (not 0.0)
+    let eosOovQ = 0;
+    if (this.eosQ && vocabSize > 1) {
+      const hist = new Uint32Array(256);
+      for (let i = 1; i < vocabSize; i++) hist[this.eosQ[i]]++;
+      const target = (vocabSize - 1) >> 1;
+      let acc = 0;
+      for (let q = 0; q < 256; q++) {
+        acc += hist[q];
+        if (acc > target) {
+          eosOovQ = q;
+          break;
+        }
+      }
+    }
+    this.eosOovQ = eosOovQ;
   }
 
   popVocab() {
@@ -402,7 +419,8 @@ class WordBigramLM {
   }
 
   eosLogProb(lastWid) {
-    if (!this.eosQ || lastWid < 1 || lastWid >= this.vocabSize) return 0.0;
+    if (!this.eosQ || lastWid === 0) return 0.0;
+    if (lastWid < 0 || lastWid >= this.vocabSize) return -this.step * this.eosOovQ;
     return -this.step * this.eosQ[lastWid];
   }
 
@@ -583,7 +601,7 @@ class LineLanguageModel {
   }
 
   eosBonus(lastWid) {
-    if (this.eosW <= 0 || lastWid < 1) return 0.0;
+    if (this.eosW <= 0 || lastWid === 0) return 0.0;
     return this.eosW * this.wordlm.eosLogProb(lastWid);
   }
 
@@ -1328,7 +1346,12 @@ function analyzeLineUncertainty(reading, bestText, nbest, lm, o = {}) {
       if (locT >= 2) {
         const sliceLp = reading.lpData.subarray(f0 * C, f1 * C);
         const prevWid = wi === 0 ? BOS_WID : lm.wordId(refWords[wi - 1]);
-        const locNb = beamNBest(sliceLp, locT, C, lm, { ...o, width: 16, initPrevWid: prevWid });
+        const locNb = beamNBest(sliceLp, locT, C, lm, {
+          ...o,
+          width: 16,
+          initPrevWid: prevWid,
+          eosWeight: wi === N - 1 ? (o.eosWeight ?? 0) : 0,
+        });
         if (locNb.length > 0 && Number.isFinite(locNb[0].score)) {
           const ls0 = locNb[0].score;
           const locP = locNb.map((c) => (Number.isFinite(c.score) ? Math.exp(Math.max(-60, (c.score - ls0) / 1.5)) : 0));

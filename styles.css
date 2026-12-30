@@ -741,12 +741,146 @@ kbd {
   margin-top: 8px;
   padding: 10px 12px;
   border-radius: var(--radius-sm);
-  background: var(--surface-elevated, var(--surface));
+  background: var(--surface-raised);
   border: 1px solid var(--border-strong);
-  box-shadow: var(--shadow-md);
+  box-shadow: var(--shadow-toast);
   display: flex;
   flex-direction: column;
   gap: 8px;
+}
+
+/* ─── Non-Modal Filming Deck HUD Strip ─────────────────────────────────────── */
+.filming-hud {
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border-left: 3px solid var(--primary);
+}
+
+.filming-hud-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.filming-hud-meta,
+.filming-hud-live {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.filming-hud-tag {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: var(--primary);
+  background: var(--primary-soft);
+  padding: 2px 6px;
+  border-radius: var(--radius-xs);
+}
+
+.select-xs {
+  padding: 3px 24px 3px 8px;
+  font-size: var(--text-xs);
+  min-height: 24px;
+  width: auto;
+}
+
+.hud-ink-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: var(--radius-xs);
+  background: var(--surface-sunken);
+  border: 1px solid var(--border);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  color: var(--muted);
+}
+
+.hud-ink-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--muted);
+  transition: background-color 100ms var(--ease);
+}
+
+.hud-ink-pill.ink-down {
+  color: var(--signal-ok);
+  border-color: color-mix(in oklch, var(--signal-ok) 45%, var(--border));
+}
+
+.hud-ink-pill.ink-down .hud-ink-dot {
+  background: var(--signal-ok);
+}
+
+.hud-ink-pill.ink-up {
+  color: var(--primary);
+  border-color: color-mix(in oklch, var(--primary) 45%, var(--border));
+}
+
+.hud-ink-pill.ink-up .hud-ink-dot {
+  background: var(--primary);
+}
+
+.hud-ink-pill.ink-warn {
+  color: var(--accent);
+  border-color: color-mix(in oklch, var(--accent) 45%, var(--border));
+}
+
+.hud-ink-pill.ink-warn .hud-ink-dot {
+  background: var(--accent);
+}
+
+.hud-timer {
+  min-width: 38px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.hud-timer.rec-active {
+  color: var(--accent);
+  font-weight: 700;
+}
+
+.hud-close-btn {
+  padding: 2px 7px;
+  line-height: 1;
+  font-size: 15px;
+}
+
+.filming-hud-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.filming-hud-input {
+  flex: 1 1 220px;
+  min-width: 0;
+  font-size: var(--text-base);
+}
+
+.filming-hud-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+#btnToggleFilmingHud.active {
+  border-color: var(--primary);
+  color: var(--primary);
+  background: var(--primary-soft);
 }
 
 .word-picker-head {

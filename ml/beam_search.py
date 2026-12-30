@@ -168,14 +168,31 @@ class WordBigramLM:
         self.bi_q = raw_bytes[bi_off:str_off]
         self._vocab_tmp = raw_bytes[str_off : str_off + str_bytes].decode("utf-8").split("\n")
 
+        # Exact integer-histogram median of eos_q[1..V-1] so line-end OOV (-1) gets neutral EOS log-prob (not 0.0)
+        eos_oov_q = 0
+        if self.eos_q is not None and vocab_size > 1:
+            hist = [0] * 256
+            for i in range(1, vocab_size):
+                hist[self.eos_q[i]] += 1
+            target = (vocab_size - 1) >> 1
+            acc = 0
+            for q in range(256):
+                acc += hist[q]
+                if acc > target:
+                    eos_oov_q = q
+                    break
+        self.eos_oov_q = eos_oov_q
+
     def pop_vocab(self) -> list[str]:
         v = self._vocab_tmp
         self._vocab_tmp = []
         return v
 
     def eos_log_prob(self, last_wid: int) -> float:
-        if self.eos_q is None or last_wid < 1 or last_wid >= self.vocab_size:
+        if self.eos_q is None or last_wid == 0:
             return 0.0
+        if last_wid < 0 or last_wid >= self.vocab_size:
+            return -self.step * self.eos_oov_q
         return -self.step * self.eos_q[last_wid]
 
     def log_prob(self, prev_wid: int, cur_wid: int) -> float:
@@ -308,7 +325,7 @@ class WordLexicon:
         self.eos_w = float(eos_weight) if (self.wordlm is not None and self.wordlm.eos_q is not None and eos_weight > 0.0) else 0.0
 
     def eos_bonus(self, last_wid: int) -> float:
-        if self.eos_w <= 0.0 or last_wid < 1:
+        if self.eos_w <= 0.0 or last_wid == 0:
             return 0.0
         return self.eos_w * self.wordlm.eos_log_prob(last_wid)
 

@@ -62,11 +62,12 @@ def _extract_stereo_core(
 
     # Robust line height H from pen-down samples (falls back to all samples if too few)
     down_mask = (zv > 0.5) & (z < z_thresh_mm)
-    y_scale = y[down_mask] if int(down_mask.sum()) >= max(8, int(N * 0.2)) else y
+    y_scale = y[down_mask] if int(down_mask.sum()) >= max(10, min(30, int(N * 0.06))) else y
     y_med = pct(y_scale, 0.5)
     H = pct(y_scale, 0.9) - pct(y_scale, 0.1)
     if H < 1.0:
-        H = max(2.0, float(x.max() - x.min()) * 0.15)
+        span = float(x.max() - x.min())
+        H = float(np.clip(span * 0.08, 2.5, 8.0)) if math.isfinite(span) else 4.0
 
     # Arc-length resampling clock (cap giant inter-word jumps so they don't consume steps)
     seg_raw = np.hypot(np.diff(x), np.diff(y))

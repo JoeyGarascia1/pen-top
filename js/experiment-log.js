@@ -14,8 +14,8 @@ const LOG_STORAGE_KEY = 'penTopLab_passageTrials_v3';
 function normalizeText(str) {
   return (str || '')
     .toUpperCase()
-    .replace(/['’`]/g, '') // Strip apostrophes before splitting so "DON'T" stays 1 word ("DONT")
-    .replace(/[^A-Z0-9\s]/g, ' ')
+    .replace(/[’`]/g, "'")
+    .replace(/[^A-Z0-9' ]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -44,10 +44,9 @@ export function computeErrorRates(groundTruth, prediction) {
   const pred = normalizeText(prediction);
   if (!gt) return null;
 
-  const gtChars = gt.replace(/\s+/g, '');
-  const predChars = pred.replace(/\s+/g, '');
-  const charEdits = levenshtein(gtChars, predChars);
-  const refChars = Math.max(1, gtChars.length);
+  // Keep single spaces and internal apostrophes so merged words ("THECAT") are never scored as 0% CER
+  const charEdits = levenshtein(gt, pred);
+  const refChars = Math.max(1, gt.length);
   const cer = Math.round((charEdits / refChars) * 100);
 
   const gtWords = gt.split(' ');
