@@ -99,7 +99,25 @@ function monoFromStream(rows, w, h) {
   return out;
 }
 const mono = (d) => {
-  if (d.stereoRawLines?.length) return d.stereoRawLines.map((l) => monoFromStream(l.cam1, d.captureMeta?.cam1?.width || 1280, d.captureMeta?.cam1?.height || 720));
+  if (d.stereoRawLines?.length) {
+    const w = d.captureMeta?.cam1?.width || d.stereoCalib?.cam1?.w || 1280;
+    const h = d.captureMeta?.cam1?.height || d.stereoCalib?.cam1?.h || 720;
+    const dt0 = Number(d.stereoCalib?.dt0Ms || 0);
+    const multi = d.stereoRawLines.length > 1;
+    return d.stereoRawLines.map((l, i) => {
+      let rows = l.cam1 || [];
+      if (multi && Array.isArray(d.lines?.[i])) {
+        const own = d.lines[i].filter((p) => !p.gap && Number.isFinite(p.t));
+        if (own.length >= 2) {
+          const tLo = own[0].t - dt0 - 25;
+          const tHi = own.at(-1).t - dt0 + 25;
+          const clipped = rows.filter((s) => s.t >= tLo && s.t <= tHi);
+          if (clipped.length >= 8) rows = clipped;
+        }
+      }
+      return monoFromStream(rows, w, h);
+    });
+  }
   if (d.lines.some((l) => l.some((p) => Number.isFinite(p.xMm)))) return null;
   const aspect = d.captureMeta?.cam1?.width ? d.captureMeta.cam1.height / d.captureMeta.cam1.width : 0.5625;
   return (d.rawLines || []).map((l) => l.map((s) => (s.gap ? gap(s.t) : { ...s, angleValid: s.av !== 0 && s.av !== false, rawPenDown: true, liftPx: 0, gap: false, aspect })));
@@ -183,8 +201,11 @@ const localDay = (iso) => { const t = new Date(iso || NaN); return Number.isNaN(
 const dayOf = (d, f) => localDay(d.savedAt) || (f.match(/(\d{4}-\d{2}-\d{2})/)?.[1]) || 'unknown';
 const sessionOf = (d, f) => String(d.session || d.sessionId || d.captureMeta?.calibration?.id || dayOf(d, f));
 
-const rawAll = fs.readdirSync(DIR).filter((f) => f.startsWith('sample-') && f.endsWith('.json'))
-  .map((f) => ({ f, d: JSON.parse(fs.readFileSync(path.join(DIR, f))) }));
+const rawAll = fs.readdirSync(DIR).filter((f) => f.endsWith('.json'))
+  .map((f) => {
+    try { return { f, d: JSON.parse(fs.readFileSync(path.join(DIR, f))) }; } catch { return null; }
+  })
+  .filter((x) => x && x.d && Array.isArray(x.d.lines) && typeof x.d.text === 'string');
 const skippedLetters = rawAll.filter((s) => isLetterSheet(s.d)).length;
 const skippedSlipped = INCLUDE_SLIPPED ? 0 : rawAll.filter((s) => !isLetterSheet(s.d) && isSlipped(s.d)).length;
 let S = rawAll

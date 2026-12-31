@@ -5,7 +5,7 @@
 - **`models/pentop-v4-stereo.onnx` (`PenTop v6-Stereo`):** [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/) (non-commercial, ShareAlike — adopted conservatively because MathWriting 2024 is CC BY-NC-SA 4.0).
 - **`models/pentop-ctc.onnx` (`PenTop v4r` single-camera):** [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/) (non-commercial use only).
 
-Both models were trained in part on datasets whose terms prohibit commercial use. The same non-commercial (and, for `v5-Stereo`, ShareAlike) restriction applies to any model fine-tuned from these checkpoints. None of the upstream datasets are redistributed in this repository.
+Both models were trained in part on datasets whose terms prohibit commercial use. The same non-commercial (and, for `v6-Stereo`, ShareAlike) restriction applies to any model fine-tuned from these checkpoints. None of the upstream datasets are redistributed in this repository.
 
 ### BRUSH dataset
 
@@ -46,7 +46,7 @@ International Unipen Foundation — [Unipen data set of on-line (vectorial) hand
 
 ### MathWriting 2024 dataset
 
-Philippe Gervais, Anastasiia Fadeeva, and Andrii Maksai (Google Research) — [MathWriting: A Dataset For Handwritten Mathematical Expression Recognition](https://arxiv.org/abs/2404.10690) ([dataset](https://storage.googleapis.com/mathwriting_data/mathwriting-2024.tgz), [code](https://github.com/google-research/google-research/tree/master/mathwriting)), [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/). Used for isolated human-written digits (`0–9`) and Latin symbols in `v5-Stereo`.
+Philippe Gervais, Anastasiia Fadeeva, and Andrii Maksai (Google Research) — [MathWriting: A Dataset For Handwritten Mathematical Expression Recognition](https://arxiv.org/abs/2404.10690) ([dataset](https://storage.googleapis.com/mathwriting_data/mathwriting-2024.tgz), [code](https://github.com/google-research/google-research/tree/master/mathwriting)), [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/). Used for isolated human-written digits (`0–9`) and Latin symbols in `v6-Stereo`.
 
 ### UJIpenchars2 dataset
 

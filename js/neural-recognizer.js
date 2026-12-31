@@ -314,15 +314,24 @@ function packStereoLinePoints(pts, stride = 5) {
  * What camera 1 alone saw of a two-camera line, in the form ingestTracking() stores, so that the one-camera model can read it.
  * Null when the raw frames are missing or do not cover the line (for example while it is still being written).
  */
-export function cam1LineOf(line, { width = 1280, height = 720 } = {}) {
-  const rows = (line._stereoSegments || []).flatMap((s) => [...(s.cam1 || []), null]);
+export function cam1LineOf(line, { width = 1280, height = 720, dt0Ms = null } = {}) {
+  const segs = line._stereoSegments || [];
+  const rows = segs.flatMap((s) => [...(s.cam1 || []), null]);
   const seen = rows.filter((r) => r?.valid);
   const kept = line.samples.filter((s) => !s.gap);
   if (seen.length < 12 || kept.length < 4) return null;
   if (seen[0].t > kept[0].t + 700 || seen[seen.length - 1].t < kept[kept.length - 1].t - 700) return null;
+  // Clip multi-line carriage-return ±250 ms padding on Cam 1 to the stereo line's own time span
+  const dt0 = Number.isFinite(dt0Ms) ? dt0Ms : Number(segs[0]?.dt0Ms ?? 0);
+  const tLo = kept[0].t - dt0 - 25;
+  const tHi = kept[kept.length - 1].t - dt0 + 25;
+  const shouldClip = seen[0].t < tLo - 60 || seen[seen.length - 1].t > tHi + 60;
+  const clippedValid = shouldClip ? seen.filter((r) => r.t >= tLo && r.t <= tHi) : seen;
+  const useClip = shouldClip && clippedValid.length >= 12;
   const samples = [];
   for (const r of rows) {
     if (r?.valid) {
+      if (useClip && (r.t < tLo || r.t > tHi)) continue;
       samples.push({
         tx: r.x / width, ty: r.y / width, ux: r.ux, uy: r.uy, angleValid: r.angleValid !== false, t: r.t,
         rawPenDown: true, liftPx: 0, gap: false, aspect: height / width,
@@ -331,7 +340,7 @@ export function cam1LineOf(line, { width = 1280, height = 720 } = {}) {
       samples.push({ tx: 0, ty: 0, ux: 0, uy: 1, angleValid: false, t: r ? r.t : samples[samples.length - 1].t, rawPenDown: false, liftPx: 0, gap: true });
     }
   }
-  return { number: line.number, mode: 'mono', samples };
+  return samples.length >= 12 ? { number: line.number, mode: 'mono', samples } : null;
 }
 
 export class NeuralPassageRecognizer {

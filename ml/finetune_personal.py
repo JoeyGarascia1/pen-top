@@ -357,17 +357,31 @@ def _deskew(xy):
 
 
 def _cam1_as_raw(sample):
-    """Camera 1 of a two-camera sample in the `rawLines` layout. In those samples `rawLines` holds metric nib positions,
-    NOT camera data, so one-camera training must read stereoRawLines[].cam1."""
+    """Camera 1 of a two-camera sample in the `rawLines` layout. Reads stereoRawLines[].cam1 and
+    clips multi-line +-250 ms carriage-return padding to each line's own stereo time window."""
     w = float((((sample.get("captureMeta") or {}).get("cam1") or {}).get("width")) or ((sample.get("stereoCalib") or {}).get("cam1") or {}).get("w") or 1280)
+    dt0 = float((sample.get("stereoCalib") or {}).get("dt0Ms", 0.0))
+    raw_segs = sample.get("stereoRawLines") or []
+    rec_lines = sample.get("lines") or []
+    multi = len(raw_segs) > 1
     out = []
-    for seg in sample.get("stereoRawLines") or []:
+    for idx, seg in enumerate(raw_segs):
+        c1 = seg.get("cam1") or []
+        t_lo, t_hi = -1e18, 1e18
+        if multi and idx < len(rec_lines):
+            own = [p for p in rec_lines[idx] if isinstance(p, dict) and not p.get("gap") and np.isfinite(p.get("t", np.nan))]
+            if len(own) >= 2:
+                t_lo = float(own[0]["t"]) - dt0 - 25.0
+                t_hi = float(own[-1]["t"]) - dt0 + 25.0
         rows = []
-        for p in seg.get("cam1") or []:
-            if not p.get("v"):
-                rows.append({"gap": True, "t": p["t"]})
+        for p in c1:
+            t_val = float(p.get("t", 0.0))
+            if multi and (t_val < t_lo or t_val > t_hi):
                 continue
-            rows.append({"tx": p["x"] / w, "ty": p["y"] / w, "ux": p["ux"], "uy": p["uy"], "t": p["t"], "gap": False, "av": p.get("av", 1) != 0})
+            if not p.get("v"):
+                rows.append({"gap": True, "t": t_val})
+                continue
+            rows.append({"tx": p["x"] / w, "ty": p["y"] / w, "ux": p["ux"], "uy": p["uy"], "t": t_val, "gap": False, "av": p.get("av", 1) != 0})
         out.append(rows)
     return out
 
@@ -1937,7 +1951,7 @@ def main():
                 "--out", str(live),
                 "--steps", str(max_steps),
                 "--step-ratio", str(STEP_RATIO_STEREO),
-                "--version", base_ver,
+                "--version", f"{base_ver}-personal",
             ],
             check=True,
         )
@@ -1949,7 +1963,7 @@ def main():
                 "--ckpt", str(out_ckpt),
                 "--out", str(live),
                 "--steps", str(max_steps),
-                "--version", base_ver,
+                "--version", f"{base_ver}-personal",
             ],
             check=True,
         )

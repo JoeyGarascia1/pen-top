@@ -19,6 +19,10 @@ let latestMissMm = null;
 let latestPriorMs = 0;
 let activeReader = null;
 let loopToken = 0;
+let isRecording = false;
+let epochOffset = null;
+let epochSamples = 0;
+let stepDriftStreak = 0;
 
 function ensureCanvas(w, h) {
   if (!canvas) {
@@ -116,8 +120,9 @@ async function runReadLoop(readable, token) {
   const dtSort = new Float64Array(32);
   let dtCount = 0;
   let dtIdx = 0;
-  let epochOffset = null;
-  let epochSamples = 0;
+  epochOffset = null;
+  epochSamples = 0;
+  stepDriftStreak = 0;
   const originDeltaMs = self.performance.timeOrigin - mainTimeOrigin;
 
   try {
@@ -155,12 +160,25 @@ async function runReadLoop(readable, token) {
         prevTsMs = tsMs;
         // Anchor Chromium's VideoFrame capture clock onto main-thread performance.now() epoch
         // using a running minimum latency offset (stable deltas, sub-ms alignment with Cam 1 rVFC).
-        if (epochOffset === null || Math.abs((tsMs + epochOffset) - mainNow) > 4000) {
+        // Also re-anchor on sustained > 250 ms idle USB/Continuity Camera PTS steps (not mid-recording).
+        const curDiff = epochOffset === null ? Infinity : Math.abs((tsMs + epochOffset) - mainNow);
+        if (epochOffset === null || curDiff > 4000) {
           epochOffset = mainNow - tsMs;
           epochSamples = 1;
+          stepDriftStreak = 0;
         } else if (epochSamples < 40) {
           epochOffset = Math.min(epochOffset, mainNow - tsMs);
           epochSamples++;
+          stepDriftStreak = 0;
+        } else if (!isRecording && curDiff > 250) {
+          stepDriftStreak++;
+          if (stepDriftStreak >= 30) {
+            epochOffset = mainNow - tsMs;
+            epochSamples = 1;
+            stepDriftStreak = 0;
+          }
+        } else {
+          stepDriftStreak = 0;
         }
         const sharedMs = tsMs + epochOffset;
 
@@ -257,6 +275,11 @@ self.addEventListener('message', (e) => {
   } else if (msg.type === 'config') {
     if (typeof msg.blindfoldRatio === 'number') blindfoldRatio = msg.blindfoldRatio;
     if (typeof msg.smoothing === 'number') tracker.setSmoothing(msg.smoothing);
+    if (typeof msg.recording === 'boolean') isRecording = msg.recording;
+  } else if (msg.type === 'reanchorClock') {
+    epochOffset = null;
+    epochSamples = 0;
+    stepDriftStreak = 0;
   } else if (msg.type === 'prior') {
     latestPrior = msg.epipolarPrior || null;
     latestMissMm = Number.isFinite(msg.stereoMissMm) ? msg.stereoMissMm : null;

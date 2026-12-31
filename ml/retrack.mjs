@@ -171,24 +171,39 @@ function lockPicture(lock) {
   return g;
 }
 
+const copyEnd = (e) => (e ? { ...e, T: e.T?.slice() } : null);
+
+/** Immutable lock snapshot so carryLock across 30+ takes never mutates the initial anchor/end profile. */
+function cloneLockSnapshot(tr) {
+  return {
+    ...tr,
+    anchor: tr.anchor?.slice() ?? null,
+    tpl: tr.anchor?.slice() ?? tr.tpl?.slice() ?? null,
+    bank: tr.anchor ? [tr.anchor.slice()] : [],
+    end: copyEnd(tr.end),
+    endCosts: [],
+    filters: undefined,
+  };
+}
+
 /**
  * Puts a lock from an earlier film on the pen at the start of the next one. Between two films the pen came closer or moved away, so the
  * barrel width is tried in steps; the template is the one of the click, not the last look of the other film.
  * Returns the first-frame trackFrame result when the carried lock fits, or null otherwise.
  */
-function carryLock(tr, seed, t, bf, sample) {
-  const copyEnd = (e) => (e ? { ...e, T: e.T?.slice() } : null);
-  const was = { ...tr, end: copyEnd(tr.end) };
+function carryLock(tr, snap, seed, t, bf, sample) {
+  const was = cloneLockSnapshot(snap);
   const initEndOk = Boolean(was.useEnd && was.end && was.end.C >= 20);
   let best = null;
   let bestRes = null;
   for (const sv of [was.sv, 0.75, 0.85, 0.95, 1.05, 1.15, 1.3, 1.45]) {
     for (const f of tr.filters) f.reset();
     Object.assign(tr, was, {
+      filters: tr.filters,
       x: seed.x, y: seed.y, th: seed.th ?? was.th ?? 0,
       vx: 0, vy: 0, vth: 0, sv,
       tpl: was.anchor.slice(),
-      bank: [was.anchor],
+      bank: [was.anchor.slice()],
       end: copyEnd(was.end),
       endCosts: [],
       endOk: initEndOk,
@@ -203,18 +218,18 @@ function carryLock(tr, seed, t, bf, sample) {
     });
     const res = tr.trackFrame(t, bf, sample, 384, 216);
     if (res?.detected && (!best || tr.lastScore > best.lastScore + 0.002)) {
-      best = { ...tr, tpl: tr.tpl.slice(), bank: tr.bank.map((b) => b.slice()), end: copyEnd(tr.end), endCosts: tr.endCosts.slice() };
+      best = { ...tr, filters: undefined, tpl: tr.tpl.slice(), bank: tr.bank.map((b) => b.slice()), end: copyEnd(tr.end), endCosts: tr.endCosts.slice() };
       bestRes = res;
     }
   }
   if (best) {
-    Object.assign(tr, best);
+    Object.assign(tr, best, { filters: tr.filters });
     for (const f of tr.filters) f.reset();
     const tSec = t / 1000, W = tr.hdW, H = tr.hdH;
     [(tr.x / W) * 384, (tr.y / H) * 216, tr.shaftUx, tr.shaftUy].forEach((v, i) => tr.filters[i].filter(v, tSec));
   } else {
     for (const f of tr.filters) f.reset();
-    Object.assign(tr, was, { end: copyEnd(was.end) });
+    Object.assign(tr, was, { filters: tr.filters, end: copyEnd(was.end) });
   }
   return bestRes;
 }
@@ -234,13 +249,16 @@ async function trackTake(take, { root, meta, clicks, recon, keep = {} }) {
       if (at < 0) { film.close(); throw new Error(`${cam}: the pen was never tracked in ${c.clip}; give its place with --clicks`); }
       if (!seed) { const r = good.find((q) => Math.abs(q[0] - film.t[at]) < 6); seed = { x: r[1], y: r[2], th: Math.atan2(r[3], r[4]) }; }
       // The same picture of the pen has to serve for all films of a calibration, or each film gets its own spot on the pen, up to 5 px apart
-      let tr = hand ? null : keep[cam], from = tr ? 'same lock' : 'saved place';
-      if (!tr && !hand) {
+      let lockSnap = hand ? null : keep[cam], from = lockSnap ? 'same lock' : 'saved place';
+      if (!lockSnap && !hand) {
         const pic = lockPicture(lock);
-        if (pic && (tr = new PenPoseTracker()).lockAt(lock.normX, lock.normY, lock.blindfoldRatio ?? bf, sampler(pic, lock.hdW, lock.hdH))) from = 'click picture';
-        else tr = null;
+        const picTr = new PenPoseTracker();
+        if (pic && picTr.lockAt(lock.normX, lock.normY, lock.blindfoldRatio ?? bf, sampler(pic, lock.hdW, lock.hdH))) {
+          lockSnap = cloneLockSnapshot(picTr);
+          from = 'click picture';
+        }
       }
-      cams.push({ cam, film, saved: c.rows, bf, tr, at, seed, from, k: 0, rows: [], last: null, clip: c.clip });
+      cams.push({ cam, film, saved: c.rows, bf, tr: lockSnap ? new PenPoseTracker() : null, lockSnap, at, seed, from, k: 0, rows: [], last: null, clip: c.clip });
     }
     for (;;) {
       const c = cams.filter((q) => q.k < q.film.t.length).sort((a, b) => a.film.t[a.k] - b.film.t[b.k])[0];
@@ -262,9 +280,9 @@ async function trackTake(take, { root, meta, clicks, recon, keep = {} }) {
               }
             : undefined;
         if (c.k === c.at) {
-          r = c.tr ? carryLock(c.tr, c.seed, t, c.bf, S) : null;
+          r = c.lockSnap ? carryLock(c.tr, c.lockSnap, c.seed, t, c.bf, S) : null;
           if (!r) {
-            c.from = c.tr ? 'saved place, the earlier lock did not fit' : 'saved place';
+            c.from = c.lockSnap ? 'saved place, the earlier lock did not fit' : 'saved place';
             c.tr = new PenPoseTracker();
             if (!c.tr.lockAt(c.seed.x / W, c.seed.y / H, c.bf, S)) throw new Error(`${c.cam}: no pen found at its saved place in ${c.clip}`);
             r = c.tr.trackFrame(t, c.bf, S, 384, 216, prior);
@@ -295,7 +313,7 @@ async function trackTake(take, { root, meta, clicks, recon, keep = {} }) {
     }
   }
   for (const c of cams) {
-    keep[c.cam] ??= c.tr;
+    if (!keep[c.cam] && c.tr) keep[c.cam] = cloneLockSnapshot(c.tr);
     const late = filmShift(c.rows, c.saved);
     if (late) c.rows.forEach((r) => (r[0] = Number((r[0] + late).toFixed(2))));
     c.late = late;
@@ -478,9 +496,18 @@ async function redo(file, opt) {
     const all = ['cam1', 'cam2'].map((c) => toStream(rows[c].rows));
     k.startRecording();
     // Preserve multi-line splits both within a take and across separate takes
+    // (match by temporal overlap rather than strict +-50 ms containment because MediaRecorder
+    // routinely starts its first encoded frame 60-350 ms after startRecording()).
     const c1Rows = rows.cam1.rows;
+    const t0 = c1Rows.length ? c1Rows[0][0] : Infinity;
+    const t1 = c1Rows.length ? c1Rows[c1Rows.length - 1][0] : -Infinity;
     const here = segs.length > 1 && c1Rows.length
-      ? segs.filter(([a]) => a[0] >= c1Rows[0][0] - 50 && a[1] <= c1Rows[c1Rows.length - 1][0] + 50)
+      ? segs.filter(([a]) => {
+          const dur = Math.max(1, a[1] - a[0]);
+          const ov = Math.min(a[1], t1) - Math.max(a[0], t0);
+          const mid = 0.5 * (a[0] + a[1]);
+          return ov >= Math.min(120, 0.5 * dur) || (mid >= t0 - 450 && mid <= t1 + 450);
+        })
       : [];
     if (ti > 0 && ((segs.length === takes.length && takes.length > 1) || (segs.length > takes.length && here.length >= 1))) {
       k.startNewLine();

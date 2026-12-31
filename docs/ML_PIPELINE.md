@@ -22,7 +22,7 @@ pip install torch numpy onnx onnxruntime
 | [UNIPEN `train_r01_v07`](https://zenodo.org/records/1195803) | Real cursive/print lines, words & chars **with real `.PEN_UP` in-air strokes** | **804 writers**: 12,351 train lines, 71,020 words, 64,487 chars | Research NC |
 | [MathWriting 2024](https://storage.googleapis.com/mathwriting_data/mathwriting-2024.tgz) | Isolated human digits (`0–9`) & Latin symbols (streamed HTTP) | 2,886 clean train symbols + val split | CC BY-NC-SA 4.0 |
 | [UJIpenchars2](https://archive.ics.uci.edu/dataset/177/ujipenchars2) | Isolated online characters (`a–z`, `A–Z`, `0–9`) | **60 writers**: 4,960 train + 2,480 val chars | CC BY 4.0 |
-| Prose corpora + [FrequencyWords](https://github.com/hermitdave/FrequencyWords) | Clean 30k prose lexicon, 450k CSR word bigram LM (`models/wordlm.bin`), and 5-gram char LM (`models/charlm.json`) | **30,000** clean words (`480 KB`) + **450k** Kneser-Ney bigrams (`1.70 MB`) + `<NUM>` class (48.5M zero-leakage tokens) | CC BY-SA 3.0/4.0 + PD/NLTK/MIT |
+| Prose corpora + [FrequencyWords](https://github.com/hermitdave/FrequencyWords) | Clean 30k prose lexicon, 450k CSR word+EOS bigram LM (`models/wordlm.bin`), and 5-gram char LM (`models/charlm.json`) | **30,000** clean words (`480 KB`) + **450k** Kneser-Ney word+EOS bigrams (`1.73 MB`, `PTWLM002`) + `<NUM>` class (48.5M zero-leakage tokens) | CC BY-SA 3.0/4.0 + PD/NLTK/MIT |
 | Your own recordings (optional) | Personal fine-tuning (`ml/data/personal/`) | 50-prompt coverage deck (40 train + 10 sealed eval) | Private to you |
 
 - BRUSH writers `0–149` are used for training, `150–159` for dev validation, and **`160–169` are sealed for final testing only**.
@@ -80,7 +80,7 @@ Computed identically in Python and JavaScript (`max_abs_diff = 1.47e-14`) from t
 
 When a frame uses the 1-camera occlusion fallback (`z_valid = 0`), channels `9–11` mask to `(0, 0, 0.5)` and channel `17` masks to `0.0`.
 
-## Train and export (`PenTop v4` & `PenTop v5-Stereo`)
+## Train and export (`PenTop v4r` & `PenTop v6-Stereo`)
 
 Run from the repository root:
 
@@ -104,34 +104,35 @@ python3 ml/tune_stereo_decoder.py --sim sim_stereo_v6 && python3 ml/tune_stereo_
 # 3. Retrain PenTop v6-Stereo & v4r on realistic hand motion (checkpointed every 3 min, writes to models/candidates/)
 #    On 8 GB Apple Silicon M1, --accum 2 --min-batch 2 unlocks CR-CTC (--cr 0.2) + strong masking (--mask-share 0.35) inside ~1.1-2.8 GB Metal RAM!
 bash ml/retrain_real_motion.sh both
-# Example 8 GB M1 CR-CTC run:
-# python3 ml/train_v4.py --sim sim_stereo_v6 --arch stereo_v5 --warm ml/checkpoints/pentop_v5_stereo_best.pt --frames 1792 --accum 2 --min-batch 2 --cr 0.2 --mask-share 0.35 --minutes 240
+# Example 8 GB M1 CR-CTC run (architecture is read automatically from --warm checkpoint):
+# python3 ml/train_v4.py --sim sim_stereo_v6 --warm ml/checkpoints/pentop_v5_stereo_best.pt --frames 1792 --accum 2 --min-batch 2 --cr 0.2 --mask-share 0.35 --minutes 240
 ```
 
 ## Recording checks, letter test & personal fine-tuning (Mono & Stereo 3D)
 
 Fine-tuning adapts either `PenTop v4r` (single-camera) or `PenTop v6-Stereo` (dual-camera 3D) directly to your exact hand grip, pen, and desk setup in ~2–9 minutes on Apple Silicon MPS:
 
-1. Start the app (`node server.mjs`) and open **Settings → Decoding → Personal Fine-Tuning Deck**:
+1. Start the app (`node server.mjs`), optionally toggle the non-modal **Filming Deck** HUD strip in the top bar (or open **Settings → Decoding → Personal Fine-Tuning Deck**), and use **`Space`** to step through the 4-step 3D calibration hands-free:
    - **Sentences (50):** Prompts 1–20 alternate Train / Sealed Eval (covering all `a–z`, `0–9`, contractions, and 5 out-of-lexicon names); record at least 30 lines (20 train + 10 sealed eval) and optionally 5–10 lines on a **second day** for cross-day evaluation.
    - **Letter sheet (25 rows):** `a–z` × 10 and `0–9` × 5 (`set: "letters"`), automatically skipped during sentence tuning and used for the independent shape test below.
-2. After Line 1 (and after all lines), verify capture health, run the independent geometric letter test, and score baseline accuracy with session-grouped confidence intervals:
+2. After Line 1 (and after all lines), verify capture health, optionally retrack/calibrate intrinsics/apply unsupervised session TTA, run the independent geometric letter test, and score baseline accuracy with session-grouped confidence intervals:
 
    ```bash
-   python3 ml/check_sample.py                  # verify newest sample (clips, clocks, calibration, tracking slip; CAP_FFMPEG + H.264 PTS guard)
+   python3 ml/check_sample.py                  # verify newest sample (clips, clocks, calibration, tracking slip; accepts files or folders)
    python3 ml/check_sample.py --all            # verify all saved samples
-   node ml/retrack.mjs --all --intrinsics cam.json # redo saved lines from films with saved/measured lens intrinsics -> ml/data/personal-retracked
-   python3 ml/letter_test.py --mode both       # independent 1-NN DTW shape test (separates tracking vs. reader errors!)
-   python3 ml/session_tta.py ml/data/personal --out-params tta.json # optional: unsupervised 5-param per-session calibration TTA (eps_L, rot, shear, aspect_y, z_bias)
-   node ml/score_samples.mjs --json base.json  # score 1-cam, 2-cam & combined (session-grouped CIs)
    python3 ml/board_focal.py cam1.webm cam2.webm [--k2] # optional: measure true (f, cx, cy, k1, k2) JSON to paste into Settings or --intrinsics
+   node ml/retrack.mjs --all --intrinsics cam.json # optional: redo saved lines from films -> ml/data/personal-retracked
+   python3 ml/letter_test.py --mode both       # independent 1-NN DTW shape test (separates tracking vs. reader errors!)
+   python3 ml/session_tta.py ml/data/personal --out-params tta.json --apply-out ml/data/personal-tta # optional: unsupervised 5-param per-session TTA
+   node ml/score_samples.mjs --json base.json  # score 1-cam, 2-cam & combined (session-grouped CIs)
    ```
 
-3. Fine-tune (holding out any second-day recordings strictly from training even under `--refit-all` / `--folds`; use `--adapter film` or `film+stem` for low-shot 10–25 line sessions with zero-overhead algebraic folding into `ChannelLayerNorm`):
+3. Fine-tune (pass `--data-dir ml/data/personal-retracked` or `ml/data/personal-tta` to train on retracked/TTA folders; second-day recordings are held out strictly even under `--refit-all` / `--folds`; use `--adapter film` or `film+stem` for low-shot 10–25 line sessions with zero-overhead algebraic folding into `ChannelLayerNorm`):
 
    ```bash
    python3 ml/finetune_personal.py --stereo --score-only
    python3 ml/finetune_personal.py --stereo --adapter film --folds 5 --holdout-day latest   # low-shot 25.6k-param FiLM (folds into base ONNX)
+   python3 ml/finetune_personal.py --stereo --data-dir ml/data/personal-tta --adapter film --folds 5 --holdout-day latest
    python3 ml/finetune_personal.py --stereo --folds 5 --holdout-day latest                  # full-model discriminative-LR tuning
    python3 ml/finetune_personal.py --mono --folds 5 --holdout-day latest
    node ml/score_samples.mjs --compare base.json  # exact paired diff on the same lines & sessions!

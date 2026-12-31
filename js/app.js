@@ -282,8 +282,10 @@ class PenTopStudioApp {
     this.ftPromptIdx = 0;
     this.ftSet = 'sentences'; // 'sentences' (the 50 prompts) | 'letters' (the letter sheet)
     this.filmingHudOpen = false;
+    this.recStartPerfMs = null;
     this.savedCam1Label = '';
     this.savedCam2Label = '';
+    this.savedWebcamBlindfoldRatio = 0.90;
     this.simPendingWrite = false;
     this.simAutoDecoded = false;
 
@@ -463,7 +465,7 @@ class PenTopStudioApp {
     if (cam1Label) this.savedCam1Label = cam1Label;
     if (cam2Label) this.savedCam2Label = cam2Label;
     const payload = {
-      blindfoldRatio: Number((this.vision.config.blindfoldRatio ?? 0.90).toFixed(4)),
+      blindfoldRatio: Number((this.source === 'simulator' ? this.savedWebcamBlindfoldRatio : (this.vision.config.blindfoldRatio ?? 0.90)).toFixed(4)),
       stereoBlindfoldRatio: Number((this.stereoBlindfoldRatio ?? 0.85).toFixed(4)),
       stereoPenMm: penMm,
       notebookPose: this.notebookPose,
@@ -492,8 +494,8 @@ class PenTopStudioApp {
     if (!this.filmingHudOpen) return;
     const timerEl = $('hudRecTimer');
     if (timerEl) {
-      if (this.kinematics.recording && this.take?.startMs) {
-        const sec = Math.max(0, (performance.now() - this.take.startMs) / 1000);
+      if (this.kinematics.recording && Number.isFinite(this.recStartPerfMs)) {
+        const sec = Math.max(0, (performance.now() - this.recStartPerfMs) / 1000);
         timerEl.textContent = `${sec.toFixed(1)}s`;
         timerEl.classList.add('rec-active');
       } else {
@@ -528,6 +530,7 @@ class PenTopStudioApp {
   syncInitialUI() {
     const rig = this.loadRigSettings();
     const initBlindfold = Number.isFinite(rig.blindfoldRatio) ? Math.max(0.25, Math.min(0.98, rig.blindfoldRatio)) : 0.90;
+    this.savedWebcamBlindfoldRatio = initBlindfold;
     this.vision.setConfig({ blindfoldRatio: initBlindfold });
     const bfPct = Math.round(initBlindfold * 100);
     $('rngBlindfold').value = String(bfPct);
@@ -772,6 +775,7 @@ class PenTopStudioApp {
       const lbl = sel.selectedIndex > 0 ? this.normalizeCamLabel(sel.options[sel.selectedIndex]?.textContent) : '';
       if (lbl) this.savedCam2Label = lbl;
       this.saveRigSettings();
+      e.target.blur();
       if (this.stereoRunning) this.startStereoCamera();
     });
     $('inpStereoPenMm')?.addEventListener('change', () => this.saveRigSettings());
@@ -914,7 +918,7 @@ class PenTopStudioApp {
     // Camera / Simulator triggers
     $('btnStartCamera').addEventListener('click', () => this.toggleActiveSource());
     $('btnEmptyStartCam').addEventListener('click', () => {
-      this.switchSource('webcam');
+      if (this.source !== 'webcam') this.switchSource('webcam');
       this.startWebcam();
     });
     $('btnEmptyStartSim').addEventListener('click', () => {
@@ -1001,6 +1005,7 @@ class PenTopStudioApp {
       const rect = this.opticalCanvas.getBoundingClientRect();
       const ratio = Math.max(0.25, Math.min(0.98, (clientY - rect.top) / rect.height));
       this.vision.setConfig({ blindfoldRatio: ratio });
+      if (this.source !== 'simulator') this.savedWebcamBlindfoldRatio = ratio;
       this.lensDirty = true;
       const pct = Math.round(ratio * 100);
       $('rngBlindfold').value = String(pct);
@@ -1099,6 +1104,7 @@ class PenTopStudioApp {
       const lbl = sel.selectedIndex > 0 ? this.normalizeCamLabel(sel.options[sel.selectedIndex]?.textContent) : '';
       if (lbl) this.savedCam1Label = lbl;
       this.saveRigSettings();
+      e.target.blur();
       if (this.source === 'webcam' && this.running) {
         this.stopCurrentSource();
         this.startWebcam();
@@ -1123,6 +1129,7 @@ class PenTopStudioApp {
       const pct = Number(e.target.value);
       $('valBlindfold').textContent = `${pct}%`;
       this.vision.setConfig({ blindfoldRatio: pct / 100 });
+      if (this.source !== 'simulator') this.savedWebcamBlindfoldRatio = pct / 100;
     });
     $('rngBlindfold').addEventListener('change', () => this.saveRigSettings());
     $('rngSmoothing').addEventListener('input', (e) => {
@@ -1274,14 +1281,20 @@ class PenTopStudioApp {
     $('btnFtPrevPrompt')?.addEventListener('click', () => this.showFtPrompt(this.ftPromptIdx - 1));
     $('btnFtNextPrompt')?.addEventListener('click', () => this.advanceFtPrompt());
     $('btnFtRow1')?.addEventListener('click', () => this.showFtPrompt(0));
-    $('selFtSet')?.addEventListener('change', (e) => this.chooseFtSet(e.target.value));
+    $('selFtSet')?.addEventListener('change', (e) => {
+      this.chooseFtSet(e.target.value);
+      e.target.blur();
+    });
     $('btnFtSaveSample')?.addEventListener('click', () => this.savePersonalTrainingSample());
     $('inpFtPrompt')?.addEventListener('input', (e) => {
       if ($('inpHudFtPrompt')) $('inpHudFtPrompt').value = e.target.value;
     });
     $('btnHudFtPrev')?.addEventListener('click', () => this.showFtPrompt(this.ftPromptIdx - 1));
     $('btnHudFtNext')?.addEventListener('click', () => this.advanceFtPrompt());
-    $('selHudFtSet')?.addEventListener('change', (e) => this.chooseFtSet(e.target.value));
+    $('selHudFtSet')?.addEventListener('change', (e) => {
+      this.chooseFtSet(e.target.value);
+      e.target.blur();
+    });
     $('btnHudFtSave')?.addEventListener('click', () => this.savePersonalTrainingSample());
     $('inpHudFtPrompt')?.addEventListener('input', (e) => {
       if ($('inpFtPrompt')) $('inpFtPrompt').value = e.target.value;
@@ -1494,11 +1507,12 @@ class PenTopStudioApp {
       $('btnStartCamera').textContent = 'Run Demo';
     } else if (nextSource === 'clip') {
       $('chkMirrorX').checked = true;
-      this.vision.setConfig({ blindfoldRatio: 0.90 });
-      $('rngBlindfold').value = '90';
-      $('valBlindfold').textContent = '90%';
-      const info = this.kinematics.setCameraElevationDeg(Number($('rngCameraAngle').value) || 45);
-      this.updateAngleUI(info);
+      const bf = Math.max(0.25, Math.min(0.98, this.savedWebcamBlindfoldRatio ?? 0.90));
+      const bfPct = Math.round(bf * 100);
+      this.vision.setConfig({ blindfoldRatio: bf });
+      $('rngBlindfold').value = String(bfPct);
+      $('valBlindfold').textContent = `${bfPct}%`;
+      this.setNotebookPose(this.notebookPose, false, false);
       const lift = this.kinematics.calibration.model?.liftThresholdPx ?? 3.5;
       this.kinematics.setConfig({ mirrorX: true, leverLengthPx: 48, penUpMode: 'hmm', liftThresholdPx: lift });
       $('selPenUpMode').value = 'hmm';
@@ -1510,11 +1524,12 @@ class PenTopStudioApp {
       this.refreshSavedClips(true);
     } else {
       $('chkMirrorX').checked = true;
-      this.vision.setConfig({ blindfoldRatio: 0.90 });
-      $('rngBlindfold').value = '90';
-      $('valBlindfold').textContent = '90%';
-      const info = this.kinematics.setCameraElevationDeg(Number($('rngCameraAngle').value) || 45);
-      this.updateAngleUI(info);
+      const bf = Math.max(0.25, Math.min(0.98, this.savedWebcamBlindfoldRatio ?? 0.90));
+      const bfPct = Math.round(bf * 100);
+      this.vision.setConfig({ blindfoldRatio: bf });
+      $('rngBlindfold').value = String(bfPct);
+      $('valBlindfold').textContent = `${bfPct}%`;
+      this.setNotebookPose(this.notebookPose, false, false);
       const lift = this.kinematics.calibration.model?.liftThresholdPx ?? 3.5;
       this.kinematics.setConfig({ mirrorX: true, leverLengthPx: 48, penUpMode: 'hmm', liftThresholdPx: lift });
       $('selPenUpMode').value = 'hmm';
@@ -2538,8 +2553,11 @@ class PenTopStudioApp {
       if (endingTake?.offTrack) this.showToast(`This line is doubtful: the two cameras disagreed by ${endingTake.missMm.toFixed(1)} mm (good is under 1). Press Clear (C), click the pen top in both pictures, calibrate again and write the line again.`, 15000);
       this.stopSampleVideoCapture(false);
       this.kinematics.stopRecording({ dt0Ms: this.stereoReconstructor?.dt0Ms ?? this.stereoCalibModel?.dt0Ms ?? 0 });
+      this.recStartPerfMs = null;
+      this.cam2Worker?.postMessage({ type: 'config', recording: false });
       this.setStatus('Paused', 'ready');
       this.renderPassageCanvas();
+      this.updateFilmingHudTelemetry(null);
     } else {
       if (this.stereoCalib.capturing) return this.showToast('Finish or cancel the calibration step first.');
       // 3D is off while the calibration box is open: a line written now would be saved from one camera only
@@ -2569,7 +2587,10 @@ class PenTopStudioApp {
       this.stereoSegCam1 = [];
       this.stereoSegCam2 = [];
       this.kinematics.startRecording();
+      this.recStartPerfMs = performance.now();
+      this.cam2Worker?.postMessage({ type: 'config', recording: true });
       this.startSampleVideoCapture();
+      this.updateFilmingHudTelemetry(null);
       if (willRecordStereo && !(this.take?.problems?.length > 0)) {
         if (this.stereoCalibStale) {
           this.showToast(`Warning: ${this.stereoCalibStale} — recalibrate 3D before recording.`, 8000);
@@ -2601,7 +2622,12 @@ class PenTopStudioApp {
       this.stopSampleVideoCapture(true);
     }
     this.sampleTakes = [];
-    if (this.kinematics.recording && !this.stereoCalib.capturing) this.startSampleVideoCapture(); // Clear during a recording starts the line, and its film, afresh
+    if (this.kinematics.recording && !this.stereoCalib.capturing) {
+      this.recStartPerfMs = performance.now();
+      this.startSampleVideoCapture(); // Clear during a recording starts the line, and its film, afresh
+    } else {
+      this.recStartPerfMs = null;
+    }
     this.missWatch = null;
     $('stereoSlipBanner')?.classList.add('hidden');
     this.lastStereoCalibModel = this.stereoCalibModel;
@@ -2628,6 +2654,7 @@ class PenTopStudioApp {
     $('transcriptSecondary').classList.add('hidden');
     $('transcriptSecondary').textContent = '';
     this.renderPassageCanvas();
+    this.updateFilmingHudTelemetry(null);
   }
 
   setStatus(text, tone) {
@@ -3702,9 +3729,24 @@ class PenTopStudioApp {
         }
       }
       const w1Norm = Math.max(1, Number(this.video?.videoWidth || this.stereoCalibModel?.cam1?.w || 1280));
+      let cam1ForRaw = mergedCam1;
+      if (mergedCam1 && mergedCam1.length > 0 && compact.length >= 2) {
+        const validCompact = compact.filter((p) => !p.gap);
+        if (validCompact.length >= 2) {
+          const dt0 = Number(line._stereoSegments?.[0]?.dt0Ms ?? this.stereoReconstructor?.dt0Ms ?? this.stereoCalibModel?.dt0Ms ?? 0);
+          const tLo = validCompact[0].t - dt0 - 25;
+          const tHi = validCompact[validCompact.length - 1].t - dt0 + 25;
+          const c1First = mergedCam1[0].t;
+          const c1Last = mergedCam1[mergedCam1.length - 1].t;
+          if (this.kinematics.lines.length > 1 || c1First < tLo - 60 || c1Last > tHi + 60) {
+            const clipped = mergedCam1.filter((s) => s.t >= tLo && s.t <= tHi);
+            if (clipped.length >= 6) cam1ForRaw = clipped;
+          }
+        }
+      }
       const rawCompact =
-        mergedCam1 && mergedCam1.length > 0
-          ? mergedCam1.map((s) =>
+        cam1ForRaw && cam1ForRaw.length > 0
+          ? cam1ForRaw.map((s) =>
               s.valid
                 ? {
                     tx: Number((s.x / w1Norm).toFixed(7)),
@@ -4397,7 +4439,6 @@ class PenTopStudioApp {
     const now = performance.now();
     if (now - this.lastBumpCheckMs < 1800) return false;
     this.lastBumpCheckMs = now;
-    if (!this.bgRefCam1?.patches?.length && !this.bgRefCam2?.patches?.length) return false;
 
     const w1 = this.video?.videoWidth || this.stereoCalibModel.cam1?.w || 1280;
     const h1 = this.video?.videoHeight || this.stereoCalibModel.cam1?.h || 720;
@@ -4409,9 +4450,12 @@ class PenTopStudioApp {
     const m1 = g1 ? matchBackgroundPatches(this.bgRefCam1, g1, 320, 180, { fullW: w1, fullH: h1, cam: this.stereoCalibModel.cam1 }) : null;
     const m2 = g2 ? matchBackgroundPatches(this.bgRefCam2, g2, 320, 180, { fullW: w2, fullH: h2, cam: this.stereoCalibModel.cam2 }) : null;
 
-    // Both backgrounds static (< 0.5 px): first check for a Continuity Camera / USB transport clock jump
-    // via fast 1D sweep over [-90, +90] ms before blaming a tracker slide along the pen!
-    if (m1?.ok && m2?.ok && m1.medianShiftPx < 0.5 && m2.medianShiftPx < 0.5) {
+    const cam1Bumped = Boolean(m1?.ok && m1.medianShiftPx >= 0.8);
+    const cam2Bumped = Boolean(m2?.ok && m2.medianShiftPx >= 0.8);
+
+    // Neither camera shows a confirmed background shift (includes plain/bokeh-blurred walls where
+    // Shi-Tomasi corners are sparse): test self-verifying 1D clock-jump recovery over [-90, +90] ms!
+    if (!cam1Bumped && !cam2Bumped) {
       const curDriftMs = this.stereoReconstructor.getClockDriftMs();
       const driftRes = recoverClockDrift1D(
         this.stereoCalibModel,
@@ -4423,6 +4467,7 @@ class PenTopStudioApp {
       if (driftRes.ok) {
         this.stereoReconstructor.setClockDriftMs(driftRes.dt0DriftMs);
         this.missWatch = null;
+        if (this.take) this.take.bumpRecovered = true;
         $('stereoSlipBanner')?.classList.add('hidden');
         $('stereoBumpBanner')?.classList.add('hidden');
         if (this.kinematics.recording) this.setStatus('Recording 3D', 'recording');
@@ -4432,11 +4477,14 @@ class PenTopStudioApp {
         );
         return true;
       }
-      if (!this.kinematics.recording) {
-        this.showToast('3D calibration is still intact — tracker slid on the pen. Just re-click the pen top!', 7000);
+      if (m1?.ok && m2?.ok && m1.medianShiftPx < 0.5 && m2.medianShiftPx < 0.5) {
+        if (!this.kinematics.recording) {
+          this.showToast('3D calibration is still intact — tracker slid on the pen. Just re-click the pen top!', 7000);
+        }
+        return false;
       }
-      return false;
     }
+    if (!this.bgRefCam1?.patches?.length && !this.bgRefCam2?.patches?.length) return false;
 
     // Attempt 3-DOF pure-rotation recovery if exactly one camera shifted > 1.5 px (e.g. lid or phone stand tilt)
     const candidates = [];
@@ -4921,6 +4969,13 @@ class PenTopStudioApp {
     }
     this.lastStereoMissMm = null;
     this.clearCam2Prior();
+    // Re-anchor Cam-2 Worker clock epoch so any mid-session USB/Continuity Camera PTS jump
+    // (> 120 ms) is cleanly zeroed before the 10 s 3D wave calibration sweep!
+    this.cam2Worker?.postMessage({ type: 'reanchorClock' });
+    const focused = document.activeElement;
+    if (focused && ['INPUT', 'TEXTAREA', 'SELECT', 'BUTTON'].includes(focused.tagName)) {
+      focused.blur();
+    }
     const w1 = this.video.videoWidth || 1280, h1 = this.video.videoHeight || 720;
     const w2 = this.stereoVideo.videoWidth || 1280, h2 = this.stereoVideo.videoHeight || 720;
     const penMm = Math.max(90, Math.min(200, Number($('inpStereoPenMm')?.value) || 140));

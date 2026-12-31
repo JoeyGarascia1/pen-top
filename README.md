@@ -36,15 +36,15 @@ To use your own pen:
 2. Drag the horizon line down to the top edge of your notebook, so the paper sits below it.
 3. Click the top of your pen to lock the tracker onto it.
 4. Press **Record** (or `R`), write, then press **Stop**. *(Optional: **Settings → Camera → Calibrate Writing** aligns the visual Passage Sheet and Gemini PNG export; single-camera `PenTop v4` reads raw pen-top geometry directly and ignores that transform.)*
-5. Click **Read Passage**. If you have the `agy` command-line tool installed, this uses Gemini. To stay offline, first turn off **Use Gemini 4 Neon when reading** in **Settings → Decoding**.
+5. Click **Read Passage** (or `D`) to decode offline with the local neural reader and clickable Top-5 Word Picker. *(To use Gemini 4 Neon via your signed-in local `agy` CLI instead, enable **Use Gemini 4 Neon when reading** in **Settings → Decoding**.)*
 
-A 60 fps camera and a notebook tilted 45–60° give the best single-camera tracking. For flat, unpropped notebooks, enable **+ 2nd Cam (3D)** with an iPhone over USB-C in Chrome (turn **Center Stage OFF** and use the iPhone's main camera, placed 60°–75° to the side).
+A 60 fps camera and a notebook tilted 45–60° give the best single-camera tracking. For flat, unpropped notebooks, enable **+ 2nd Cam (3D)** with an iPhone over USB-C in Chrome (turn **Center Stage OFF** and use the iPhone's main camera, placed 60°–75° to the side; use **`Space`** to advance the 4 calibration steps hands-free, and toggle the non-modal **Filming Deck** HUD in the top bar for recording multi-line fine-tuning sessions).
 
 ## Privacy
 
 - The server listens only on `127.0.0.1`.
-- With the local reader, nothing leaves your computer.
-- **The Gemini reader is on by default if the `agy` command-line tool is installed.** It sends an image of the reconstructed pen strokes, not camera video, to Google. Without `agy`, the app uses the local reader.
+- **With the default local neural reader, nothing leaves your computer.**
+- **Gemini 4 Neon is off by default.** If you enable it in **Settings → Decoding** and have the `agy` CLI installed, it sends an image of the reconstructed pen strokes (not camera video) to Google.
 - Each image sent to Gemini is also saved in `captures/`. **Only the eight newest are kept**, and older ones are deleted automatically, so copy any you want to keep.
 - Saved clips contain the full camera picture, including anything below the horizon line. Clips, captures and personal training samples stay on your computer and are ignored by git.
 
@@ -88,7 +88,7 @@ js/
   app.js                 Main controller (HW H.264 capture, lens intrinsics, Top-5 word picker, bump recovery)
   cam2-tracker-worker.js Dedicated Cam-2 Web Worker (MediaStreamTrackProcessor + OffscreenCanvas offload)
   pen-pose-tracker.js    Barrel-patch (x, y, angle) pen-top tracker
-  direct-hd-tracker.js   Legacy 15x15 spot + barrel-edge tracker
+  direct-hd-tracker.js   Compatibility re-export shim for PenPoseTracker
   line-splitter.js       Post-recording multi-line return-sweep splitter
   vision-engine.js       Fallback tracker
   kinematics.js          Calibration, adaptive 3D rebuild, HMM lifts and sheet rendering

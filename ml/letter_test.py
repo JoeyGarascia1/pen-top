@@ -74,12 +74,72 @@ def sample_session(obj: dict, fname: str) -> str:
     return sample_day(obj, fname)
 
 
+def _stitch_stereo_letter_lines(rec_lines: list, z_thresh: float = 1.0) -> list:
+    """Baseline-center and stitch multi-row stereo letter-sheet takes horizontally so wrapped
+    rows never inject a backward X carriage-return jump into H normalization or Kadane DP cuts."""
+    valid_rows = [
+        [p for p in ln if isinstance(p, dict) and not p.get("gap") and np.isfinite(p.get("xMm", np.nan)) and np.isfinite(p.get("yMm", np.nan))]
+        for ln in (rec_lines or [])
+    ]
+    valid_rows = [r for r in valid_rows if len(r) >= 4]
+    if not valid_rows:
+        return []
+    if len(valid_rows) == 1:
+        return valid_rows[0]
+
+    stitched = []
+    cur_x_edge = None
+    cur_h = 4.0
+    cur_t_end = None
+    for row in valid_rows:
+        xs = np.asarray([float(p["xMm"]) for p in row], dtype=np.float64)
+        ys = np.asarray([float(p["yMm"]) for p in row], dtype=np.float64)
+        down_ys = [float(p["yMm"]) for p in row if p.get("zValid", True) and float(p.get("zMm", 0.0)) < z_thresh]
+        y_ref = np.asarray(down_ys if len(down_ys) >= 4 else ys, dtype=np.float64)
+        y_med = float(np.median(y_ref))
+        h_est = max(4.0, float(np.percentile(y_ref, 90) - np.percentile(y_ref, 10)))
+        x_lo, x_hi = float(xs.min()), float(xs.max())
+        t_first = float(row[0].get("t", 0.0))
+
+        if cur_x_edge is None:
+            x_shift = 0.0
+            t_shift = 0.0
+        else:
+            gap_x = 1.2 * max(cur_h, h_est)
+            x_shift = (cur_x_edge + gap_x) - x_lo
+            t_shift = (cur_t_end + 80.0) - t_first
+            prev_p = stitched[-1]
+            bridge = dict(prev_p)
+            bridge["xMm"] = float(prev_p["xMm"]) + 0.5 * gap_x
+            bridge["yMm"] = 0.0
+            bridge["zMm"] = max(3.5, z_thresh + 2.5)
+            bridge["zValid"] = True
+            bridge["penDown"] = False
+            bridge["gap"] = False
+            bridge["t"] = cur_t_end + 40.0
+            stitched.append(bridge)
+
+        for p in row:
+            cp = dict(p)
+            cp["xMm"] = float(p["xMm"]) + x_shift
+            cp["yMm"] = float(p["yMm"]) - y_med
+            cp["t"] = float(p.get("t", t_first)) + t_shift
+            cp["gap"] = False
+            stitched.append(cp)
+
+        cur_x_edge = x_hi + x_shift
+        cur_h = h_est
+        cur_t_end = float(stitched[-1]["t"])
+    return stitched
+
+
 def extract_row_series(obj: dict, mode: str):
     """Return (x, y, z, down, t_sec, z_thresh, is_metric) or None."""
     if mode == "stereo":
         if obj.get("source") != "stereo-3d":
             return None
-        pts = [p for ln in (obj.get("lines") or []) for p in ln if not p.get("gap") and np.isfinite(p.get("xMm", np.nan))]
+        z_thresh = max(0.95, float((obj.get("stereoCalib") or {}).get("zThreshMm", 1.0)))
+        pts = _stitch_stereo_letter_lines(obj.get("lines") or [], z_thresh=z_thresh)
         if len(pts) < 20:
             return None
         x = np.asarray([float(p["xMm"]) for p in pts], dtype=np.float64)
@@ -87,7 +147,6 @@ def extract_row_series(obj: dict, mode: str):
         z = np.asarray([float(p.get("zMm", 0.0)) for p in pts], dtype=np.float64)
         t = np.asarray([float(p.get("t", 0.0)) for p in pts], dtype=np.float64)
         t = (t - t[0]) / 1000.0
-        z_thresh = max(0.95, float((obj.get("stereoCalib") or {}).get("zThreshMm", 1.0)))
         down = z < z_thresh
         return x, y, z, down, t, z_thresh, True
 
@@ -395,11 +454,13 @@ def segment_row_with_reader(obj: dict, chars: list, x, y, z, t):
     if reader is None:
         return None
     net, extract, encode = reader
-    pts = [p for ln in (obj.get("lines") or []) for p in ln if not p.get("gap") and np.isfinite(p.get("xMm", np.nan))]
-    val = lambda key, d: np.asarray([float(p[key]) if p.get(key) is not None else d for p in pts], dtype=np.float64)
-    zv = np.asarray([1.0 if p.get("zValid", True) else 0.0 for p in pts], dtype=np.float64)
     z_thresh_raw = float((obj.get("stereoCalib") or {}).get("zThreshMm", 1.0))
     z_thresh = max(0.95, z_thresh_raw)
+    pts = _stitch_stereo_letter_lines(obj.get("lines") or [], z_thresh=z_thresh)
+    if len(pts) != len(x):
+        return None
+    val = lambda key, d: np.asarray([float(p[key]) if p.get(key) is not None else d for p in pts], dtype=np.float64)
+    zv = np.asarray([1.0 if p.get("zValid", True) else 0.0 for p in pts], dtype=np.float64)
     text = " ".join(chars)
     feats, cum, grid = extract(
         np.stack([x, y], axis=1), z, t, d_page=np.stack([val("dxPage", 0.0), val("dyPage", 0.0), val("dzPage", -1.0)], axis=1),
